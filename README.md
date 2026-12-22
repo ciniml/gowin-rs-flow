@@ -1,0 +1,143 @@
+# gowin-rs-flow
+
+[日本語](README.ja.md)
+
+An FPGA toolchain written in Rust that turns [Veryl](https://veryl-lang.org/) designs into bitstreams for
+GOWIN FPGAs. Synthesis, packing, placement, routing, static timing analysis and bitstream generation all run
+in Rust, with no vendor tools and no Yosys or nextpnr on the main path.
+
+> **Status: experimental.** The flow runs real designs on real boards. For example, it builds a RV32IMAC SoC
+> with a DDR3 controller and HDMI output for the Tang Primer 20K, and that SoC boots Linux. Expect rough edges,
+> though: the command-line interface, the messages and the docs are still mostly in Japanese, and options change
+> without notice.
+
+## What it does
+
+- **Front end.** Reads the elaborated IR of the Veryl analyzer directly, without going through SystemVerilog,
+  and lowers it to a word-level netlist (WIR).
+- **Synthesis.** Infers ALUs, DSP multipliers, BSRAM and SSRAM, does area- or delay-oriented LUT mapping and
+  FF optimizations, and maps clock enables and set/reset.
+- **Place and route.** Packing, simulated-annealing placement, PathFinder routing including the global clock
+  network, and IO logic (OSER/IDES/IODELAY), PLL (rPLL), differential IO and JTAG.
+- **Static timing analysis.** Delay models built from Apicula's timing tables. It reports fmax per clock.
+- **Bitstream generation.** Writes `.fs` files that `openFPGALoader` can load.
+- **SystemVerilog IP, optional.** Modules listed in `sv_sources` are synthesized with Yosys (yosys-slang if
+  it is available) and imported.
+
+## Supported devices
+
+| Family | Boards checked on hardware |
+|---|---|
+| GW1N-9C (GW1NR-9) | Tang Nano 9K |
+| GW2A-18C (GW2A-18, GW2AR-18) | Tang Nano 20K, Tang Primer 20K |
+| GW1NS-4 | builds and passes equivalence checking, not yet tried on hardware (PLLVR is not supported yet) |
+
+GW5A and other families are not supported yet.
+
+## Requirements
+
+- Rust (stable, edition 2024)
+- **Project Apicula** (the `apycula` Python package), for the chip databases. The databases are read at run time
+  from your installation; this repository does not contain them. The tool looks in `APYCULA_DIR`, then
+  `OSS_CAD_SUITE`, then `~/opt/oss-cad-suite*`, then the `python3` on `PATH`. It is tested with Apicula 0.36,
+  the version shipped in OSS CAD Suite 2026-11-21.
+- Optional:
+  - **Yosys** (from OSS CAD Suite) for SystemVerilog IP (`sv_sources`) and for the verification scripts.
+  - `openFPGALoader` to load bitstreams.
+
+## Build and use
+
+```sh
+cargo build --release
+target/release/veryl-gowin build examples/blink      # -> examples/blink/build/gowin/Top.fs
+openFPGALoader -b tangnano9k examples/blink/build/gowin/Top.fs
+```
+
+Settings go in the `[metadata.gowin]` table of the project's `Veryl.toml`:
+
+```toml
+[metadata.gowin]
+top = "Top"
+device = "GW1NR-LV9QN88PC6/I5"
+family = "GW1N-9C"
+constraints = ["constraints/tangnano9k.cst", "constraints/tangnano9k.sdc"]
+# sv_sources = ["ip/foo.v"]   # SystemVerilog IP synthesized with Yosys
+```
+
+Gowin primitives (rPLL, BSRAM, OSER10, ...) are instantiated through the Veryl wrappers in `lib/gowin`.
+Other subcommands:
+
+| Subcommand | What it does |
+|---|---|
+| `front` | Lowers Veryl to a pre-synthesis netlist (Yosys JSON) |
+| `synth` | Synthesizes to Gowin cells |
+| `pnr` | Places and routes a synthesized netlist |
+| `sta` | Runs timing analysis on a routed netlist |
+| `pack` | Writes a bitstream from a routed netlist |
+| `check-route` | Checks a routed netlist against the routing model |
+
+`--help` on each subcommand lists its options.
+
+## Synthesis examples
+
+Results of `veryl-gowin build` with default options for some of the examples in `examples/`
+(2026-12-22). LUT counts logic LUTs only: route-through LUTs in front of FFs and the LUTs that SSRAM uses are
+excluded. The fmax figures are this tool's own timing analysis, and they change a little with the placement seed.
+
+| Example | Device (board) | LUT | ALU | FF | BSRAM / DSP | fmax |
+|---|---|---|---|---|---|---|
+| `blink` | GW1NR-9 (Tang Nano 9K) | 45 | 0 | 30 | | 119.9 MHz |
+| `hdmi_hw`: 1280x720 color bars over HDMI (OSER10, ELVDS) | GW1NR-9 (Tang Nano 9K) | 391 | 46 | 191 | | pclk 121.8 MHz |
+| `mem2r_hw`: memory with two read ports (BSRAM duplication) | GW1NR-9 (Tang Nano 9K) | 294 | 26 | 272 | SDPB 3 | 103.2 MHz |
+| `padd_hw`: DSP pre-adders | GW1NR-9 (Tang Nano 9K) | 427 | 84 | 322 | MULT18X18 3, MULT9X9 2 | 91.5 MHz |
+| `mul36_hw`: 36-bit DSP multipliers | GW1NR-9 (Tang Nano 9K) | 462 | 26 | 322 | MULT36X36 2, MULTALU36X18 4 | 95.5 MHz |
+| `sha256_tp20k`: one SHA-256 round per cycle | GW2A-18 (Tang Primer 20K) | 2323 | 646 | 1845 | | 101.2 MHz |
+
+## Verification
+
+Each stage is checked against an independent reference:
+
+- **Synthesis.** Formal equivalence and bounded model checking against the front end's netlist with Yosys
+  (`scripts/equiv_front.sh`, `scripts/equiv_synth.sh`, `scripts/bmc_synth.sh`).
+- **Whole flow.** The bitstream is decoded with Apicula's `gowin_unpack` and proven equivalent to the
+  synthesized netlist (`scripts/equiv_unpack.py`).
+- **Timing.** Compared with nextpnr's timing analysis (`scripts/cmp_sta.py`).
+- **Hardware.** The examples in `examples/` are checked on real boards.
+
+The scripts in `scripts/hw_bsram_be/` run GOWIN EDA to observe its output while studying the bitstream
+format. They need a GOWIN EDA installation of your own, and they are not
+needed to use the tool.
+
+## Documentation
+
+- [Usage](doc/usage.md): project settings, constraints, primitives, inference, options
+- [Architecture](doc/architecture.md): the stages, the crates and how each stage is verified
+- [Apicula and vendor data](doc/apicula-and-vendor-data.md): what comes from Apicula and how the rest was studied
+
+## Relationship to other projects
+
+- **[Project Apicula](https://github.com/YosysHQ/apicula).** This toolchain depends on Apicula's chip
+  databases, which are read at run time. The bitstream generator is a Rust port of the GW1N/GW2A parts of
+  Apicula's `gowin_pack.py`.
+- **[nextpnr](https://github.com/YosysHQ/nextpnr).** The routing-graph rules, the delay rules and some packing
+  rules follow nextpnr's Gowin architecture.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for their licenses and the list of ported parts.
+
+On vendor data:
+
+- This repository does not contain GOWIN's software, its data files or chip databases derived from them.
+- The documentation records how the bitstream format and the timing were studied. That work observed the
+  output of the official tools (black-box fuzzing); it did not decompile vendor binaries.
+
+This project is not affiliated with or endorsed by GOWIN Semiconductor.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. Parts derived from other projects keep their original notices; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

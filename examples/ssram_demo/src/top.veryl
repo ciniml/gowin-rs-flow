@@ -1,0 +1,200 @@
+/// SSRAM（RAM16SDP4。M タイルの LUT を 16 語 × 4 ビットの RAM として使う）の実機確認（自己検査）。
+/// リセットは同期（Veryl.toml の reset_type = "sync_low"）。
+///
+/// 番地 addr（0〜63）を相 0・相 1 の 2 回まわり、相 1 の終わりで周回 rnd を進める。メモリごとに語数以上の番地では書かず、検査もしない。
+/// - 相 0: 番地 addr に模様 F(addr, rnd) を書く。非同期読み出しのメモリは 1 つ前の番地（書いたばかり）を読む
+/// - 相 1: 読むだけ（E は上位 4 ビットだけ模様 G を書き、相によらず 1 つ前の番地を読む）。番地 addr の F が読めるはず
+/// 読んだ値を期待値と比べ、一度でも違えばその LED を消す。
+///
+/// LED（負論理）:
+/// - LED0 = A（16 語 × 8 ビット、非同期読み出し → SSRAM 2 個）
+/// - LED1 = B（64 語 × 4 ビット、非同期読み出し → 4 バンク。番地の上位 2 ビットで書き込みと読み出しのバンクを選ぶ）
+/// - LED2 = C（32 語 × 4 ビット、非同期読み出し 2 個 → 読み出しポートごとに複製）
+/// - LED3 = D と F（D: 8 語 × 6 ビット、読み出しを FF で受ける → 同期読み出し。
+///   F: 8 語 × 4 ビット、読み出しの番地をレジスタに入れる → 透過の同期読み出し）
+/// - LED4 = E（16 語 × 8 ビット、上位・下位 4 ビットを別々に書く → 書き込みの許可ごとに SSRAM）
+/// - LED5 = 動作中の点滅
+/// ボタン S2（ピン 3）を押している間は書く値を反転する（検査が働いていれば LED0〜4 が消える）。S1 でリセット。
+module Top (
+    i_clk  : input  clock         ,
+    i_rst_n: input  reset_sync_low,
+    i_btn_n: input  logic         ,
+    o_led  : output logic      <6>,
+) {
+    var addr : logic<6>;
+    var phase: logic   ;
+    var rnd  : logic<8>;
+    always_ff {
+        if_reset {
+            addr  = 0;
+            phase = 0;
+            rnd   = 0;
+        } else {
+            addr += 1;
+            if addr == 63 {
+                phase = ~phase;
+                if phase {
+                    rnd += 1;
+                }
+            }
+        }
+    }
+
+    var btn_s: logic<2>;
+    always_ff {
+        if_reset {
+            btn_s = 2'b11;
+        } else {
+            btn_s = {btn_s[0], i_btn_n};
+        }
+    }
+    var inj: logic;
+    assign inj = ~btn_s[1];
+
+    // 非同期読み出しの番地: 相 0 は 1 つ前の番地（書いたばかり）、相 1 は今の番地
+    var ra: logic<6>;
+    assign ra = if phase ? addr : addr - 1;
+
+    // ---- 模様 ----
+    // 書く値（a = 番地、r = 周回）。bank を取り違えると必ず値が変わるように上位の番地のビットも混ぜる
+    var wa8: logic<8>;
+    var wb4: logic<4>;
+    var wc4: logic<4>;
+    var wd6: logic<6>;
+    var wf4: logic<4>;
+    var we8: logic<8>;
+    var wg4: logic<4>;
+    assign wa8 = {addr[3:0] ^ rnd[3:0], ~addr[3:0] ^ rnd[7:4]} ^ {inj repeat 8};
+    assign wb4 = (addr[3:0] ^ {addr[5:4], addr[5:4]} ^ rnd[3:0]) ^ {inj repeat 4};
+    assign wc4 = (addr[3:0] ^ {addr[4] repeat 4} ^ rnd[5:2]) ^ {inj repeat 4};
+    assign wd6 = {addr[2:0] ^ rnd[2:0], ~addr[2:0] ^ rnd[5:3]} ^ {inj repeat 6};
+    assign wf4 = ({addr[2:0], addr[0]} ^ rnd[7:4]) ^ {inj repeat 4};
+    assign we8 = {addr[3:0] ^ rnd[7:4], addr[3:0] ^ rnd[3:0] ^ 4'h9} ^ {inj repeat 8};
+    assign wg4 = (~addr[3:0] ^ rnd[6:3]) ^ {inj repeat 4};
+
+    // 期待値（番地 x の値。inj は含めない）
+    var xa8: logic<8>;
+    var xb4: logic<4>;
+    var xc4: logic<4>;
+    var xc4b: logic<4>;
+    var xe8: logic<8>;
+    assign xa8  = {ra[3:0] ^ rnd[3:0], ~ra[3:0] ^ rnd[7:4]};
+    assign xb4  = ra[3:0] ^ {ra[5:4], ra[5:4]} ^ rnd[3:0];
+    assign xc4  = ra[3:0] ^ {ra[4] repeat 4} ^ rnd[5:2];
+    var rc2: logic<6>;
+    assign rc2  = ra ^ 6'd5;
+    assign xc4b = rc2[3:0] ^ {rc2[4] repeat 4} ^ rnd[5:2];
+    // E は相によらず 1 つ前の番地 re を読む。相 1 ではその番地の上位 4 ビットが 1 クロック前に G に書き換わっている
+    var re: logic<6>;
+    assign re  = addr - 1;
+    assign xe8 = {if phase ? ~re[3:0] ^ rnd[6:3] : re[3:0] ^ rnd[7:4], re[3:0] ^ rnd[3:0] ^ 4'h9};
+
+    // ---- メモリ ----
+    var mem_a: logic<8> [16];
+    var mem_b: logic<4> [64];
+    var mem_c: logic<4> [32];
+    var mem_d: logic<6> [8];
+    var mem_f: logic<4> [8];
+    var mem_e: logic<8> [16];
+    always_ff (i_clk) {
+        if !phase {
+            if addr <: 16 {
+                mem_a[addr[3:0]] = wa8;
+                mem_e[addr[3:0]] = we8;
+            }
+            mem_b[addr] = wb4;
+            if addr <: 32 {
+                mem_c[addr[4:0]] = wc4;
+            }
+            if addr <: 8 {
+                mem_d[addr[2:0]] = wd6;
+                mem_f[addr[2:0]] = wf4;
+            }
+        } else {
+            if addr <: 16 {
+                mem_e[addr[3:0]][7:4] = wg4;
+            }
+        }
+    }
+
+    // 非同期読み出し
+    var qa : logic<8>;
+    var qb : logic<4>;
+    var qc : logic<4>;
+    var qc2: logic<4>;
+    var qe : logic<8>;
+    assign qa  = mem_a[ra[3:0]];
+    assign qb  = mem_b[ra];
+    assign qc  = mem_c[ra[4:0]];
+    assign qc2 = mem_c[rc2[4:0]];
+    assign qe  = mem_e[re[3:0]];
+
+    // D: 読み出しを FF で受ける（今の番地。相 0 では書く前の値なので、相 1 だけ調べる）
+    var qd : logic<6>;
+    always_ff (i_clk) {
+        qd = mem_d[addr[2:0]];
+    }
+    // F: 読み出しの番地をレジスタに入れる（透過: 相 0 では同じクロックで書いた値が読める）
+    var fa: logic<3>;
+    always_ff (i_clk) {
+        fa = addr[2:0];
+    }
+    var qf: logic<4>;
+    assign qf = mem_f[fa];
+
+    // D・F の期待値（1 クロック前の番地と周回から）
+    var pa : logic<6>;
+    var pr : logic<8>;
+    var pph: logic   ;
+    var pv : logic   ;
+    always_ff {
+        if_reset {
+            pa  = 0;
+            pr  = 0;
+            pph = 0;
+            pv  = 0;
+        } else {
+            pa  = addr;
+            pr  = rnd;
+            pph = phase;
+            pv  = 1;
+        }
+    }
+    var xd6: logic<6>;
+    var xf4: logic<4>;
+    assign xd6 = {pa[2:0] ^ pr[2:0], ~pa[2:0] ^ pr[5:3]};
+    assign xf4 = {pa[2:0], pa[0]} ^ pr[7:4];
+
+    // ---- 検査 ----
+    // 相 0 の番地 0 は 1 つ前の番地が前の相のものなので調べない
+    var k: logic;
+    assign k = phase || addr != 0;
+    var bad: logic<5>;
+    assign bad = {
+        re <: 16 && qe != xe8,
+        pv && pa <: 8 && ((pph && qd != xd6) || qf != xf4),
+        k && ((ra <: 32 && qc != xc4) || (phase && rc2 <: 32 && qc2 != xc4b)),
+        k && qb != xb4,
+        k && ra <: 16 && qa != xa8
+    };
+
+    var ok: logic<5>;
+    always_ff {
+        if_reset {
+            ok = 5'b11111;
+        } else {
+            ok = ok & ~bad;
+        }
+    }
+
+    var blink: logic<24>;
+    always_ff {
+        if_reset {
+            blink = 0;
+        } else {
+            blink += 1;
+        }
+    }
+
+    assign o_led = ~{blink[23], ok};
+}

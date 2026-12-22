@@ -1,0 +1,12 @@
+[project]
+name = "misc"
+version = "0.1.0"
+
+[build]
+clock_type = "posedge"
+reset_type = "sync_high"
+sources = ["src"]
+target = { type = "directory", path = "build/sv" }
+
+[metadata.gowin]
+top = "Top"

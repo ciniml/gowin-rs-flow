@@ -1,0 +1,107 @@
+/// BSRAM の動作確認。ROM（pROM）に入れた 16 個の LED の模様を 1/8 秒ごとに順に表示する。
+/// リセットの直後に、ROM の各語のビットの並びを左右反転したものを RAM（SDPB）に書き込んでおき、
+/// ボタン S2（ピン 3）を押している間は RAM から読んだ方を表示する（模様が左右反転して見える）。
+/// RAM は READ_MODE = 1（出力レジスタ）で使う（GW1N-9C では外付けの FF に置き換わる）。LED は負論理。
+module Top (
+    i_clk  : input  clock          ,
+    i_rst_n: input  reset_async_low,
+    i_btn_n: input  logic          ,
+    o_led  : output logic       <6>,
+) {
+    // 模様: 01 02 04 08 10 20 10 08 04 02 01 03 07 0F 1F 3F（番地 0 が最下位のバイト）
+    const PATTERN: bit<256> = 256'h3F1F0F07_03010204_08102010_08040201;
+    // 1/8 秒（27 MHz）
+    const TICK: u32 = 3_375_000;
+
+    var tick_cnt: logic<22>;
+    var tick    : logic    ;
+    var addr    : logic<4> ;
+    var fill    : logic    ;
+    var fill_d  : logic    ;
+    var addr_d  : logic<4> ;
+    var rom_q   : logic<32>;
+    var ram_q   : logic<32>;
+    var btn_s   : logic<2> ;
+
+    always_ff {
+        if_reset {
+            tick_cnt = 0;
+            tick     = 0;
+        } else if tick_cnt == TICK - 1 {
+            tick_cnt = 0;
+            tick     = 1;
+        } else {
+            tick_cnt += 1;
+            tick     =  0;
+        }
+    }
+
+    // リセットの直後は毎クロック番地を進めて RAM に書き込み、番地 15 を読んだら通常の表示に移る
+    always_ff {
+        if_reset {
+            addr   = 0;
+            fill   = 1;
+            fill_d = 0;
+            addr_d = 0;
+        } else {
+            if fill {
+                addr += 1;
+                if addr == 15 {
+                    fill = 0;
+                }
+            } else if tick {
+                addr += 1;
+            }
+            // ROM の読み出しは 1 クロック後なので、書き込みの番地と許可も 1 クロック遅らせる
+            fill_d = fill;
+            addr_d = addr;
+        }
+    }
+
+    always_ff {
+        if_reset {
+            btn_s = 2'b11;
+        } else {
+            btn_s = {btn_s[0], i_btn_n};
+        }
+    }
+
+    inst u_rom: gowin::pROM #(
+        READ_MODE  : 0      ,
+        BIT_WIDTH  : 8      ,
+        INIT_RAM_00: PATTERN,
+    ) (
+        CLK  : i_clk               ,
+        CE   : 1                   ,
+        OCE  : 1                   ,
+        RESET: 0                   ,
+        AD   : {7'b0, addr, 3'b000},
+        DO   : rom_q               ,
+    );
+
+    // 6 ビットの左右反転
+    var rom_rev: logic<6>;
+    assign rom_rev = {rom_q[0], rom_q[1], rom_q[2], rom_q[3], rom_q[4], rom_q[5]};
+
+    inst u_ram: gowin::SDPB #(
+        READ_MODE  : 1,
+        BIT_WIDTH_0: 8,
+        BIT_WIDTH_1: 8,
+    ) (
+        CLKA   : i_clk                 ,
+        CEA    : fill_d                ,
+        RESETA : 0                     ,
+        ADA    : {7'b0, addr_d, 3'b000},
+        DI     : {26'b0, rom_rev}      ,
+        BLKSELA: 0                     ,
+        CLKB   : i_clk                 ,
+        CEB    : 1                     ,
+        OCE    : 1                     ,
+        RESETB : 0                     ,
+        ADB    : {7'b0, addr, 3'b000}  ,
+        BLKSELB: 0                     ,
+        DO     : ram_q                 ,
+    );
+
+    assign o_led = ~(if btn_s[1] ? rom_q[5:0] : ram_q[5:0]);
+}

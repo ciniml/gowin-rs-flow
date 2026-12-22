@@ -1,0 +1,91 @@
+/// 置き場所: lib/gowin（共有の Veryl ライブラリ）。使う側の Veryl.toml に
+/// `[dependencies]` `gowin = { path = "<このリポジトリ>/lib/gowin" }` を書き、`gowin::SDPB` のように参照する。
+/// Gowin の rPLL プリミティブのラッパー（GW1N/GW2A）。
+/// veryl-gowin は、本体が `$sv::` のインスタンス 1 個だけのモジュールをそのプリミティブのセルとして扱う。
+/// `veryl build` の SV も中で rPLL をインスタンスするので、Gowin EDA や Yosys でもそのまま合成できる。
+/// パラメータとポートは Gowin の rPLL と同じ名前（UG286）。
+/// クロックドメイン: 'i = 入力、'o = CLKOUT と LOCK、'p = CLKOUTP、'd = CLKOUTD、'e = CLKOUTD3。
+pub module rPLL #(
+    param FCLKIN          : string = "100.0"   ,
+    param DYN_IDIV_SEL    : string = "false"   ,
+    param IDIV_SEL        : u32    = 0         ,
+    param DYN_FBDIV_SEL   : string = "false"   ,
+    param FBDIV_SEL       : u32    = 0         ,
+    param DYN_ODIV_SEL    : string = "false"   ,
+    param ODIV_SEL        : u32    = 8         ,
+    param PSDA_SEL        : string = "0000"    ,
+    param DYN_DA_EN       : string = "false"   ,
+    param DUTYDA_SEL      : string = "1000"    ,
+    param CLKOUT_FT_DIR   : bit    = 1         ,
+    param CLKOUTP_FT_DIR  : bit    = 1         ,
+    param CLKOUT_DLY_STEP : u32    = 0         ,
+    param CLKOUTP_DLY_STEP: u32    = 0         ,
+    param CLKFB_SEL       : string = "internal",
+    param CLKOUT_BYPASS   : string = "false"   ,
+    param CLKOUTP_BYPASS  : string = "false"   ,
+    param CLKOUTD_BYPASS  : string = "false"   ,
+    param DYN_SDIV_SEL    : u32    = 2         ,
+    param CLKOUTD_SRC     : string = "CLKOUT"  ,
+    param CLKOUTD3_SRC    : string = "CLKOUT"  ,
+    param DEVICE          : string = "GW1NR-9C",
+) (
+    CLKIN   : input  'i clock   ,
+    CLKFB   : input  'i logic   ,
+    RESET   : input  'i logic   ,
+    RESET_P : input  'i logic   ,
+    FBDSEL  : input  'i logic<6>,
+    IDSEL   : input  'i logic<6>,
+    ODSEL   : input  'i logic<6>,
+    PSDA    : input  'i logic<4>,
+    DUTYDA  : input  'i logic<4>,
+    FDLY    : input  'i logic<4>,
+    CLKOUT  : output 'o clock   ,
+    LOCK    : output 'o logic   ,
+    CLKOUTP : output 'p clock   ,
+    CLKOUTD : output 'd clock   ,
+    CLKOUTD3: output 'e clock   ,
+) {
+    // 出力ごとにクロックドメインが違うので、プリミティブへの接続は cdc として扱う
+    unsafe (cdc) {
+        inst u_prim: $sv::rPLL #(
+            FCLKIN            ,
+            DYN_IDIV_SEL      ,
+            IDIV_SEL          ,
+            DYN_FBDIV_SEL     ,
+            FBDIV_SEL         ,
+            DYN_ODIV_SEL      ,
+            ODIV_SEL          ,
+            PSDA_SEL          ,
+            DYN_DA_EN         ,
+            DUTYDA_SEL        ,
+            CLKOUT_FT_DIR     ,
+            CLKOUTP_FT_DIR    ,
+            CLKOUT_DLY_STEP   ,
+            CLKOUTP_DLY_STEP  ,
+            CLKFB_SEL         ,
+            CLKOUT_BYPASS     ,
+            CLKOUTP_BYPASS    ,
+            CLKOUTD_BYPASS    ,
+            DYN_SDIV_SEL      ,
+            CLKOUTD_SRC       ,
+            CLKOUTD3_SRC      ,
+            DEVICE            ,
+        ) (
+            CLKIN     ,
+            CLKFB     ,
+            RESET     ,
+            RESET_P   ,
+            FBDSEL    ,
+            IDSEL     ,
+            ODSEL     ,
+            PSDA      ,
+            DUTYDA    ,
+            FDLY      ,
+            CLKOUT    ,
+            LOCK      ,
+            CLKOUTP   ,
+            CLKOUTD   ,
+            CLKOUTD3  ,
+        );
+    }
+}

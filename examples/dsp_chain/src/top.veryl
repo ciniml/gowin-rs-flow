@@ -1,0 +1,117 @@
+/// 3 つ以上の積の和（DSP の演算子の鎖 CASO → CASI でつないだ積和）を実機で確かめる。ホストが JTAG（ER1）でオペランドを書き、
+/// 結果を読む（scripts/dsp_chain_test.py。期待値は Python で計算）。DR は examples/dsp_alu と同じ形（読むと {8'h5e, 値 64 ビット}）。
+/// 番地: 1〜4 = a0・b0・a1・b1、5 = c、7 = ctrl（bit 2 = acl）、8 = 1 歩、9・10 = a2・b2。
+module Top (
+    i_clk  : input  'a clock          ,
+    i_rst_n: input  'a reset_async_low,
+    o_led  : output 'a logic       <6>,
+) {
+    var cnt: 'a logic<25>;
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            cnt = 0;
+        } else {
+            cnt += 1;
+        }
+    }
+    assign o_led = ~{cnt[24], 5'd0};
+
+    var cap    : 'a logic<72>;
+    var upd    : 'a logic<72>;
+    var updated: 'a logic    ;
+
+    var a0  : 'a logic<18>;
+    var b0  : 'a logic<18>;
+    var a1  : 'a logic<18>;
+    var b1  : 'a logic<18>;
+    var a2  : 'a logic<18>;
+    var b2  : 'a logic<18>;
+    var c   : 'a logic<54>;
+    var ctrl: 'a logic<8> ;
+    var sel : 'a logic<7> ;
+    var stp : 'a logic    ;
+
+    always_ff (i_clk) {
+        stp = 0;
+        if updated {
+            sel = upd[70:64];
+            if upd[71] {
+                case upd[70:64] {
+                    7'd1   : a0   = upd[17:0];
+                    7'd2   : b0   = upd[17:0];
+                    7'd3   : a1   = upd[17:0];
+                    7'd4   : b1   = upd[17:0];
+                    7'd5   : c    = upd[53:0];
+                    7'd7   : ctrl = upd[7:0];
+                    7'd8   : stp  = 1;
+                    7'd9   : a2   = upd[17:0];
+                    7'd10  : b2   = upd[17:0];
+                    default: {}
+                }
+            }
+        }
+    }
+
+    var acl: 'a logic;
+    assign acl = ctrl[2];
+
+    var sa0: 'a logic<54>;
+    var sb0: 'a logic<54>;
+    var sa1: 'a logic<54>;
+    var sb1: 'a logic<54>;
+    var sa2: 'a logic<54>;
+    var sb2: 'a logic<54>;
+    assign sa0 = {a0[17] repeat 36, a0};
+    assign sb0 = {b0[17] repeat 36, b0};
+    assign sa1 = {a1[17] repeat 36, a1};
+    assign sb1 = {b1[17] repeat 36, b1};
+    assign sa2 = {a2[17] repeat 36, a2};
+    assign sb2 = {b2[17] repeat 36, b2};
+
+    var r0: 'a logic<54>;
+    var r1: 'a logic<54>;
+    var r2: 'a logic<54>;
+    var r3: 'a logic<54>;
+
+    // 3 つの積（MULTADDALU18X18 → MULTALU18X18 のモード 1）
+    assign r0 = a0 * b0 + a1 * b1 + a2 * b2;
+    // 符号付き、足す積と引く積と C（MULTADDALU18X18 のモード 0 → モード 2）
+    assign r1 = sa0 * sb0 - sa1 * sb1 + sa2 * sb2 - a0 * b2 + c;
+    // 積を全部引く（MULTALU18X18 3 つ）
+    assign r2 = c - a0 * b0 - sa1 * b1 - a2 * sb2;
+    // 累算（最後は MULTALU18X18 のモード 1 の ACC）
+    always_ff (i_clk) {
+        if stp {
+            r3 = (if acl ? r3 : 54'd0) + sa0 * sb0 + a1 * b1 - a2 * b2;
+        }
+    }
+
+    var rd: 'a logic<64>;
+    always_comb {
+        case sel {
+            7'd1   : rd = {46'd0, a0};
+            7'd2   : rd = {46'd0, b0};
+            7'd3   : rd = {46'd0, a1};
+            7'd4   : rd = {46'd0, b1};
+            7'd5   : rd = {10'd0, c};
+            7'd7   : rd = {56'd0, ctrl};
+            7'd9   : rd = {46'd0, a2};
+            7'd10  : rd = {46'd0, b2};
+            7'h10  : rd = {10'd0, r0};
+            7'h11  : rd = {10'd0, r1};
+            7'h12  : rd = {10'd0, r2};
+            7'h13  : rd = {10'd0, r3};
+            default: rd = 64'h0123_4567_89ab_cdef;
+        }
+    }
+    assign cap = {8'h5e, rd};
+
+    inst u_dr: gowin::JtagDr #(
+        W: 72,
+    ) (
+        i_clk             ,
+        i_capture: cap    ,
+        o_update : upd    ,
+        o_updated: updated,
+    );
+}

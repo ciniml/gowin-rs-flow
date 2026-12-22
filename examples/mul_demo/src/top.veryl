@@ -1,0 +1,249 @@
+/// 乗算の実機確認（自己検査）。リセットは同期（Veryl.toml の reset_type = "sync_low"）。
+///
+/// 64 クロックを 1 回の試行とし、試行の始めに LFSR から被乗数 x・乗数 y（18 ビット）を取り込む。
+/// 組合せの積（`*`）と、1 クロックに 1 ビットずつ足していく逐次の乗算器（36 クロック）の結果を試行の終わりに比べ、
+/// 一度でも違えばその LED を消す。
+///
+/// LED（負論理）:
+/// - LED0 = 符号なし 18 × 18 → 36 ビット
+/// - LED1 = 符号付き 8 × 8 → 16 ビット
+/// - LED2 = 16 × 16 の下位 16 ビット（切り捨て）
+/// - LED3 = 定数倍（x[11:0] × 1000 → 22 ビット）と 6 × 5 → 11 ビット
+/// - LED4 = 符号付き 18 × 18 → 36 ビット
+/// - LED5 = 動作中の点滅
+/// ボタン S2（ピン 3）を押している間は逐次の乗算器の結果を反転する（検査が働いていれば LED0〜4 が消える）。S1 でリセット。
+module Top (
+    i_clk  : input  clock            ,
+    i_rst_n: input  reset_sync_low   ,
+    i_btn_n: input  logic            ,
+    o_led  : output logic         <6>,
+) {
+    var cnt : logic<6> ;
+    var lfsr: logic<32>;
+    var x   : logic<18>;
+    var y   : logic<18>;
+    always_ff {
+        if_reset {
+            cnt  = 0;
+            lfsr = 32'h1234_5678;
+            x    = 0;
+            y    = 0;
+        } else {
+            cnt  += 1;
+            lfsr =  {lfsr[30:0], lfsr[31] ^ lfsr[21] ^ lfsr[1] ^ lfsr[0]};
+            if cnt == 63 {
+                x = lfsr[17:0];
+                y = lfsr[31:14] ^ {lfsr[3:0], lfsr[13:0]};
+            }
+        }
+    }
+
+    var btn_s: logic<2>;
+    always_ff {
+        if_reset {
+            btn_s = 2'b11;
+        } else {
+            btn_s = {btn_s[0], i_btn_n};
+        }
+    }
+    var inj: logic;
+    assign inj = ~btn_s[1];
+
+    // ---- 組合せの積 ----
+    var sx8 : signed logic<8> ;
+    var sy8 : signed logic<8> ;
+    var sx18: signed logic<18>;
+    var sy18: signed logic<18>;
+    assign sx8  = x[7:0];
+    assign sy8  = y[7:0];
+    assign sx18 = x;
+    assign sy18 = y;
+
+    var p0 : logic       <36>;
+    var p1 : signed logic<16>;
+    var p2 : logic       <16>;
+    var p3 : logic       <22>;
+    var p3b: logic       <11>;
+    var p4 : signed logic<36>;
+    assign p0  = x * y;
+    assign p1  = sx8 * sy8;
+    assign p2  = x[15:0] * y[15:0];
+    assign p3  = x[11:0] * 22'd1000;
+    assign p3b = x[5:0] * y[4:0];
+    assign p4  = sx18 * sy18;
+
+    // ---- 逐次の乗算器（36 ビットに拡張した被乗数を 1 ビットずつ足す） ----
+    var ea0: logic<36>;
+    var eb0: logic<36>;
+    var ac0: logic<36>;
+    always_ff {
+        if_reset {
+            ea0 = 0;
+            eb0 = 0;
+            ac0 = 0;
+        } else if cnt == 0 {
+            ea0 = {18'd0, x};
+            eb0 = {18'd0, y};
+            ac0 = 0;
+        } else {
+            if eb0[0] {
+                ac0 = ac0 + ea0;
+            }
+            ea0 = {ea0[34:0], 1'b0};
+            eb0 = {1'b0, eb0[35:1]};
+        }
+    }
+
+    var ea1: logic<36>;
+    var eb1: logic<36>;
+    var ac1: logic<36>;
+    always_ff {
+        if_reset {
+            ea1 = 0;
+            eb1 = 0;
+            ac1 = 0;
+        } else if cnt == 0 {
+            ea1 = {x[7] repeat 28, x[7:0]};
+            eb1 = {y[7] repeat 28, y[7:0]};
+            ac1 = 0;
+        } else {
+            if eb1[0] {
+                ac1 = ac1 + ea1;
+            }
+            ea1 = {ea1[34:0], 1'b0};
+            eb1 = {1'b0, eb1[35:1]};
+        }
+    }
+
+    var ea2: logic<36>;
+    var eb2: logic<36>;
+    var ac2: logic<36>;
+    always_ff {
+        if_reset {
+            ea2 = 0;
+            eb2 = 0;
+            ac2 = 0;
+        } else if cnt == 0 {
+            ea2 = {20'd0, x[15:0]};
+            eb2 = {20'd0, y[15:0]};
+            ac2 = 0;
+        } else {
+            if eb2[0] {
+                ac2 = ac2 + ea2;
+            }
+            ea2 = {ea2[34:0], 1'b0};
+            eb2 = {1'b0, eb2[35:1]};
+        }
+    }
+
+    var ea3: logic<36>;
+    var eb3: logic<36>;
+    var ac3: logic<36>;
+    always_ff {
+        if_reset {
+            ea3 = 0;
+            eb3 = 0;
+            ac3 = 0;
+        } else if cnt == 0 {
+            ea3 = {24'd0, x[11:0]};
+            eb3 = 36'd1000;
+            ac3 = 0;
+        } else {
+            if eb3[0] {
+                ac3 = ac3 + ea3;
+            }
+            ea3 = {ea3[34:0], 1'b0};
+            eb3 = {1'b0, eb3[35:1]};
+        }
+    }
+
+    var ea4: logic<36>;
+    var eb4: logic<36>;
+    var ac4: logic<36>;
+    always_ff {
+        if_reset {
+            ea4 = 0;
+            eb4 = 0;
+            ac4 = 0;
+        } else if cnt == 0 {
+            ea4 = {x[17] repeat 18, x};
+            eb4 = {y[17] repeat 18, y};
+            ac4 = 0;
+        } else {
+            if eb4[0] {
+                ac4 = ac4 + ea4;
+            }
+            ea4 = {ea4[34:0], 1'b0};
+            eb4 = {1'b0, eb4[35:1]};
+        }
+    }
+
+    var ea5: logic<36>;
+    var eb5: logic<36>;
+    var ac5: logic<36>;
+    always_ff {
+        if_reset {
+            ea5 = 0;
+            eb5 = 0;
+            ac5 = 0;
+        } else if cnt == 0 {
+            ea5 = {30'd0, x[5:0]};
+            eb5 = {31'd0, y[4:0]};
+            ac5 = 0;
+        } else {
+            if eb5[0] {
+                ac5 = ac5 + ea5;
+            }
+            ea5 = {ea5[34:0], 1'b0};
+            eb5 = {1'b0, eb5[35:1]};
+        }
+    }
+
+    // ---- 検査（試行の終わり。cnt == 63 のとき x・y はまだこの試行のもの） ----
+    var r0 : logic<36>;
+    var r1 : logic<16>;
+    var r2 : logic<16>;
+    var r3 : logic<22>;
+    var r3b: logic<11>;
+    var r4 : logic<36>;
+    assign r0  = ac0 ^ {inj repeat 36};
+    assign r1  = ac1[15:0] ^ {inj repeat 16};
+    assign r2  = ac2[15:0] ^ {inj repeat 16};
+    assign r3  = ac3[21:0] ^ {inj repeat 22};
+    assign r3b = ac5[10:0] ^ {inj repeat 11};
+    assign r4  = ac4 ^ {inj repeat 36};
+
+    var valid: logic;
+    always_ff {
+        if_reset {
+            valid = 0;
+        } else if cnt == 63 {
+            valid = 1;
+        }
+    }
+    var chk: logic;
+    assign chk = valid && cnt == 63;
+
+    var bad: logic<5>;
+    assign bad = {chk && p4 != r4, chk && (p3 != r3 || p3b != r3b), chk && p2 != r2, chk && p1 != r1, chk && p0 != r0};
+
+    var ok: logic<5>;
+    always_ff {
+        if_reset {
+            ok = 5'b11111;
+        } else {
+            ok = ok & ~bad;
+        }
+    }
+
+    var blink: logic<24>;
+    always_ff {
+        if_reset {
+            blink = 0;
+        } else {
+            blink += 1;
+        }
+    }
+
+    assign o_led = ~{blink[23], ok};
+}

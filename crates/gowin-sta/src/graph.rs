@@ -1,0 +1,399 @@
+//! タイミンググラフと解析。
+//!
+//! ノードはセルのピン。辺はセル内の組み合わせ遅延と、ネットの配線遅延。クロックの領域は (CLK につながるネット, 端) で区別する。
+
+use std::collections::HashMap;
+
+use crate::delay::{CellTiming, Delay, DelayModel, Edge};
+
+pub type PinId = usize;
+
+#[derive(Clone, Debug)]
+pub struct CellIn {
+    pub name: String,
+    pub typ: String,
+    /// (ポート名, 出力か, ネット)
+    pub ports: Vec<(String, bool, usize)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pin {
+    pub cell: usize,
+    pub port: String,
+    pub out: bool,
+    pub net: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Launch {
+    q: PinId,
+    clk: PinId,
+    domain: usize,
+    delay: Delay,
+}
+
+#[derive(Clone, Debug)]
+struct Capture {
+    pin: PinId,
+    clk: PinId,
+    domain: usize,
+    setup: i64,
+    hold: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Domain {
+    pub net: usize,
+    pub edge: Edge,
+}
+
+pub struct TimingGraph {
+    pub cell_names: Vec<String>,
+    pub cell_types: Vec<String>,
+    pub pins: Vec<Pin>,
+    pub pin_index: HashMap<(usize, String), PinId>,
+    /// ネット → ドライバのピン。
+    pub driver: Vec<Option<PinId>>,
+    /// ネット → シンクのピン。
+    pub sinks: Vec<Vec<PinId>>,
+    /// 組み合わせ遅延の辺（入力ピンごと）。
+    comb: Vec<Vec<(PinId, Delay)>>,
+    launches: Vec<Launch>,
+    captures: Vec<Capture>,
+    pub domains: Vec<Domain>,
+    topo: Vec<PinId>,
+    /// 組み合わせループに含まれるなどで順序の決まらなかったピンの数。
+    pub loop_pins: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Arr {
+    max: i64,
+    min: i64,
+    prev: Option<PinId>,
+}
+
+/// クロックごとの結果。
+#[derive(Clone, Debug)]
+pub struct ClockReport {
+    pub net: usize,
+    /// 必要な周期（ps）。逆の端どうしの経路は 2 倍してある。
+    pub min_period: i64,
+    pub fmax_mhz: f64,
+    /// 制約の周期（ps）。
+    pub period: Option<i64>,
+    pub path: Path,
+    /// ホールドの余裕の最小（ps）。
+    pub hold_slack: i64,
+    pub endpoints: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Path {
+    pub from: Domain,
+    pub to: Domain,
+    /// 起点・終点を含むピンの列と、各ピンへの到着時刻（起点のクロックの遅延を含む）。
+    pub pins: Vec<(PinId, i64)>,
+    pub launch_latency: i64,
+    pub capture_latency: i64,
+    pub setup: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct CrossReport {
+    pub from: Domain,
+    pub to: Domain,
+    pub max_delay: i64,
+    pub endpoints: usize,
+}
+
+/// 終点ごとの到着時刻（検証用）。
+#[derive(Clone, Debug)]
+pub struct Endpoint {
+    pub pin: PinId,
+    pub from: Domain,
+    pub to: Domain,
+    pub arrival: i64,
+}
+
+pub struct Analysis {
+    pub clocks: Vec<ClockReport>,
+    pub cross: Vec<CrossReport>,
+    pub endpoints: Vec<Endpoint>,
+    /// ピンごとの重要度（0〜1）。同じクロックの経路で、最悪の経路上なら 1。
+    pub crit: Vec<f32>,
+    /// 複数の IO ロジックのリセットに届くネットの到着（[`crate::pnr::PnrTiming::analyze`] が埋める）。
+    pub iologic: Vec<crate::pnr::IologicSpread>,
+}
+
+impl TimingGraph {
+    pub fn build(cells: &[CellIn], num_nets: usize, dm: &DelayModel) -> TimingGraph {
+        let mut g = TimingGraph {
+            cell_names: cells.iter().map(|c| c.name.clone()).collect(),
+            cell_types: cells.iter().map(|c| c.typ.clone()).collect(),
+            pins: Vec::new(),
+            pin_index: HashMap::new(),
+            driver: vec![None; num_nets],
+            sinks: vec![Vec::new(); num_nets],
+            comb: Vec::new(),
+            launches: Vec::new(),
+            captures: Vec::new(),
+            domains: Vec::new(),
+            topo: Vec::new(),
+            loop_pins: 0,
+        };
+        for (ci, c) in cells.iter().enumerate() {
+            for (port, out, net) in &c.ports {
+                let p = g.pins.len();
+                g.pins.push(Pin { cell: ci, port: port.clone(), out: *out, net: *net });
+                g.pin_index.insert((ci, port.clone()), p);
+                if *out {
+                    g.driver[*net] = Some(p);
+                } else {
+                    g.sinks[*net].push(p);
+                }
+            }
+        }
+        g.comb = vec![Vec::new(); g.pins.len()];
+        let empty = CellTiming::default();
+        for (ci, c) in cells.iter().enumerate() {
+            let owned = dm.cell_timing(&c.typ);
+            let t: &CellTiming = owned.as_deref().unwrap_or(&empty);
+            let pin = |g: &TimingGraph, p: &str| g.pin_index.get(&(ci, p.to_string())).copied();
+            for (a, b, d) in &t.comb {
+                if let (Some(a), Some(b)) = (pin(&g, a), pin(&g, b)) {
+                    g.comb[a].push((b, *d));
+                }
+            }
+            for (q, clk, edge, d) in &t.clk_to_q {
+                if let (Some(q), Some(clk)) = (pin(&g, q), pin(&g, clk)) {
+                    let domain = g.domain(clk, *edge);
+                    g.launches.push(Launch { q, clk, domain, delay: *d });
+                }
+            }
+            for (p, clk, edge, setup, hold) in &t.setup_hold {
+                if let (Some(pin), Some(clk)) = (pin(&g, p), pin(&g, clk)) {
+                    let domain = g.domain(clk, *edge);
+                    g.captures.push(Capture { pin, clk, domain, setup: *setup, hold: *hold });
+                }
+            }
+        }
+        g.sort();
+        g
+    }
+
+    fn domain(&mut self, clk: PinId, edge: Edge) -> usize {
+        let d = Domain { net: self.pins[clk].net, edge };
+        self.domains.iter().position(|x| *x == d).unwrap_or_else(|| {
+            self.domains.push(d);
+            self.domains.len() - 1
+        })
+    }
+
+    /// ピンの次のピン（出力なら配線先、入力ならセル内の組み合わせ経路の先）。
+    fn succ(&self, p: PinId) -> Vec<PinId> {
+        if self.pins[p].out { self.sinks[self.pins[p].net].clone() } else { self.comb[p].iter().map(|a| a.0).collect() }
+    }
+
+    fn sort(&mut self) {
+        let n = self.pins.len();
+        let mut indeg = vec![0usize; n];
+        for p in 0..n {
+            for s in self.succ(p) {
+                indeg[s] += 1;
+            }
+        }
+        let mut q: Vec<PinId> = (0..n).filter(|&p| indeg[p] == 0).collect();
+        let mut i = 0;
+        while i < q.len() {
+            let p = q[i];
+            i += 1;
+            for s in self.succ(p) {
+                indeg[s] -= 1;
+                if indeg[s] == 0 {
+                    q.push(s);
+                }
+            }
+        }
+        self.loop_pins = n - q.len();
+        self.topo = q;
+    }
+
+    /// 各ネットのドライバでの到着時刻（領域を区別しない最大。到着のないネットは 0）。
+    pub fn net_arrivals(&self, route: &[Delay]) -> Vec<i64> {
+        let mut arr = vec![0i64; self.pins.len()];
+        for l in &self.launches {
+            arr[l.q] = arr[l.q].max(l.delay.max);
+        }
+        for &p in &self.topo {
+            if self.pins[p].out {
+                for &s in &self.sinks[self.pins[p].net] {
+                    arr[s] = arr[s].max(arr[p] + route[s].max);
+                }
+            } else {
+                for &(s, dl) in &self.comb[p] {
+                    arr[s] = arr[s].max(arr[p] + dl.max);
+                }
+            }
+        }
+        self.driver.iter().map(|d| d.map_or(0, |p| arr[p])).collect()
+    }
+
+    /// `route[pin]` = そのシンクまでの配線遅延、`period(net)` = クロックの制約（ps）。
+    pub fn analyze(&self, route: &[Delay], period: &dyn Fn(usize) -> Option<i64>) -> Analysis {
+        let nd = self.domains.len();
+        let np = self.pins.len();
+        let at = |p: PinId, d: usize| p * nd + d;
+        let mut arr: Vec<Option<Arr>> = vec![None; np * nd];
+        let mut launch_of: HashMap<(PinId, usize), i64> = HashMap::new();
+        fn relax(slot: &mut Option<Arr>, max: i64, min: i64, prev: Option<PinId>) {
+            match slot {
+                None => *slot = Some(Arr { max, min, prev }),
+                Some(a) => {
+                    if max > a.max {
+                        a.max = max;
+                        a.prev = prev;
+                    }
+                    a.min = a.min.min(min);
+                }
+            }
+        }
+        for l in &self.launches {
+            let lat = route[l.clk].max;
+            launch_of.insert((l.q, l.domain), lat);
+            relax(&mut arr[at(l.q, l.domain)], lat + l.delay.max, lat + l.delay.min, None);
+        }
+        for &p in &self.topo {
+            for d in 0..nd {
+                let Some(a) = arr[at(p, d)] else { continue };
+                if self.pins[p].out {
+                    for &s in &self.sinks[self.pins[p].net] {
+                        relax(&mut arr[at(s, d)], a.max + route[s].max, a.min + route[s].min, Some(p));
+                    }
+                } else {
+                    for &(s, dl) in &self.comb[p] {
+                        relax(&mut arr[at(s, d)], a.max + dl.max, a.min + dl.min, Some(p));
+                    }
+                }
+            }
+        }
+
+        // 領域の組ごとに最悪の終点
+        let mut worst: HashMap<(usize, usize), (i64, usize, i64, usize)> = HashMap::new(); // (遅延, capture, hold, 終点数)
+        let mut endpoints = Vec::new();
+        for (ci, c) in self.captures.iter().enumerate() {
+            let lat = route[c.clk].max;
+            for d in 0..nd {
+                let Some(a) = arr[at(c.pin, d)] else { continue };
+                endpoints.push(Endpoint { pin: c.pin, from: self.domains[d], to: self.domains[c.domain], arrival: a.max });
+                let need = a.max + c.setup - lat;
+                let hold = a.min - (c.hold + lat);
+                let e = worst.entry((d, c.domain)).or_insert((i64::MIN, ci, i64::MAX, 0));
+                if need > e.0 {
+                    e.0 = need;
+                    e.1 = ci;
+                }
+                e.2 = e.2.min(hold);
+                e.3 += 1;
+            }
+        }
+
+        let trace = |launch: usize, cap: &Capture| -> Path {
+            let mut pins = Vec::new();
+            let mut p = Some(cap.pin);
+            while let Some(q) = p {
+                let a = arr[at(q, launch)].unwrap();
+                pins.push((q, a.max));
+                p = a.prev;
+            }
+            pins.reverse();
+            Path {
+                from: self.domains[launch],
+                to: self.domains[cap.domain],
+                launch_latency: launch_of.get(&(pins[0].0, launch)).copied().unwrap_or(0),
+                capture_latency: route[cap.clk].max,
+                setup: cap.setup,
+                pins,
+            }
+        };
+        let mut keys: Vec<(usize, usize)> = worst.keys().copied().collect();
+        keys.sort();
+        let mut clocks: Vec<ClockReport> = Vec::new();
+        let mut cross = Vec::new();
+        for (l, c) in keys {
+            let (need, ci, hold, n) = worst[&(l, c)];
+            let (dl, dc) = (self.domains[l], self.domains[c]);
+            if dl.net != dc.net {
+                cross.push(CrossReport { from: dl, to: dc, max_delay: need, endpoints: n });
+                continue;
+            }
+            let min_period = if dl.edge == dc.edge { need } else { need * 2 };
+            // 逆の端で受ける経路のホールドには半周期の余裕があるので数えない
+            let hold = if dl.edge == dc.edge { hold } else { i64::MAX };
+            let r = ClockReport {
+                net: dl.net,
+                min_period,
+                fmax_mhz: 1e6 / min_period.max(1) as f64,
+                period: period(dl.net),
+                path: trace(l, &self.captures[ci]),
+                hold_slack: hold,
+                endpoints: n,
+            };
+            match clocks.iter_mut().find(|x| x.net == dl.net) {
+                None => clocks.push(r),
+                Some(x) => {
+                    let (h, n) = (x.hold_slack.min(hold), x.endpoints + n);
+                    if min_period > x.min_period {
+                        *x = r;
+                    }
+                    x.hold_slack = h;
+                    x.endpoints = n;
+                }
+            }
+        }
+
+        // 重要度（後ろ向きに、終点までの残りの遅延の最大を求める）
+        let mut req: Vec<i64> = vec![i64::MIN; np * nd]; // 残り + セットアップ − 受け側のクロック遅延
+        for c in &self.captures {
+            let v = c.setup - route[c.clk].max;
+            let r = &mut req[at(c.pin, c.domain)];
+            *r = (*r).max(v);
+        }
+        for &p in self.topo.iter().rev() {
+            for d in 0..nd {
+                let mut best = req[at(p, d)];
+                if self.pins[p].out {
+                    for &s in &self.sinks[self.pins[p].net] {
+                        if req[at(s, d)] != i64::MIN {
+                            best = best.max(req[at(s, d)] + route[s].max);
+                        }
+                    }
+                } else {
+                    for &(s, dl) in &self.comb[p] {
+                        if req[at(s, d)] != i64::MIN {
+                            best = best.max(req[at(s, d)] + dl.max);
+                        }
+                    }
+                }
+                req[at(p, d)] = best;
+            }
+        }
+        let mut crit = vec![0f32; np];
+        for (p, cr) in crit.iter_mut().enumerate() {
+            for l in 0..nd {
+                let Some(a) = arr[at(p, l)] else { continue };
+                for c in 0..nd {
+                    let r = req[at(p, c)];
+                    let (dl, dc) = (self.domains[l], self.domains[c]);
+                    if r == i64::MIN || dl.net != dc.net {
+                        continue;
+                    }
+                    let need = (a.max + r) * if dl.edge == dc.edge { 1 } else { 2 };
+                    let w = clocks.iter().find(|x| x.net == dl.net).map_or(1, |x| x.min_period).max(1);
+                    *cr = cr.max((need as f32 / w as f32).clamp(0.0, 1.0));
+                }
+            }
+        }
+        Analysis { clocks, cross, endpoints, crit, iologic: Vec::new() }
+    }
+}

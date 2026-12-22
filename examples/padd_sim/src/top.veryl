@@ -1,0 +1,43 @@
+/// 前置加算器（PADD9・PADD18）を使う (a ± b) * c を sim_compare.py で確かめる（実機では使わない）。
+module Top (
+    i_clk  : input  'a clock              ,
+    i_rst_n: input  'a reset_async_low    ,
+    i_a8   : input  'a logic        <8>   ,
+    i_b8   : input  'a logic        <8>   ,
+    i_c9   : input  'a logic        <9>   ,
+    i_a16  : input  'a logic        <16>  ,
+    i_b16  : input  'a logic        <17>  ,
+    i_c18  : input  'a logic        <18>  ,
+    i_sa   : input  'a signed logic <12>  ,
+    i_sb   : input  'a signed logic <15>  ,
+    i_sc   : input  'a signed logic <16>  ,
+    o_p9   : output 'a logic        <18>  ,
+    o_p18  : output 'a logic        <36>  ,
+    o_sub  : output 'a signed logic <36>  ,
+    o_ss   : output 'a signed logic <34>  ,
+    o_reg  : output 'a logic        <40>  ,
+    o_wide : output 'a logic        <48>  ,
+) {
+    // PADD9 + MULT9X9（符号なしの和）
+    assign o_p9 = (i_a8 + i_b8) * i_c9;
+    // PADD18 + MULT18X18
+    assign o_p18 = (i_a16 + i_b16) * i_c18;
+    // 符号なしの差（符号付きの 18 ビットになる）
+    var d16: 'a signed logic<36>;
+    var c36: 'a signed logic<36>;
+    assign d16   = {20'd0, i_a16} - {19'd0, i_b16};
+    assign c36   = {18'd0, i_c18};
+    assign o_sub = d16 * c36;
+    // 符号付きの和
+    assign o_ss = (i_sa + i_sb) * i_sc;
+    // 出力のレジスタ（OUT_REG に取り込む）
+    always_ff {
+        if_reset {
+            o_reg = 0;
+        } else {
+            o_reg = (i_a16 - i_b16) * i_c18;
+        }
+    }
+    // 和が 18 ビットに収まらない（前置加算器を使わない）
+    assign o_wide = ({16'd0, i_b16, 1'b0} + {24'd0, i_a16}) * i_c18;
+}

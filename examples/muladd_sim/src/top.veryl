@@ -1,0 +1,93 @@
+/// 合成での DSP の積和の推論を sim_compare.py で確かめる（実機では使わない。入出力はポートに直接出す）。
+module Top (
+    i_clk  : input  'a clock          ,
+    i_rst_n: input  'a reset_async_low,
+    i_a    : input  'a logic       <16>,
+    i_b    : input  'a logic       <12>,
+    i_c    : input  'a logic       <18>,
+    i_d    : input  'a logic       <18>,
+    i_e    : input  'a logic       <40>,
+    i_f    : input  'a logic       <8> ,
+    i_g    : input  'a logic       <8> ,
+    i_s    : input  'a logic       <4> ,
+    o_0    : output 'a logic       <40>,
+    o_1    : output 'a logic       <32>,
+    o_2    : output 'a logic       <36>,
+    o_3    : output 'a logic       <40>,
+    o_4    : output 'a logic       <40>,
+    o_5    : output 'a logic       <40>,
+    o_6    : output 'a logic       <36>,
+    o_7    : output 'a logic       <40>,
+    o_8    : output 'a logic       <44>,
+    o_9    : output 'a logic       <30>,
+) {
+    var sa: 'a logic<32>;
+    var sb: 'a logic<32>;
+    var se: 'a logic<32>;
+    assign sa = {i_a[15] repeat 16, i_a};
+    assign sb = {i_b[11] repeat 20, i_b};
+    assign se = i_e[31:0];
+
+    // 組合せ
+    assign o_0 = i_a * i_b + i_e;
+    assign o_1 = sa * sb - se;
+    // 3 つの積（3 つ目は乗算器）
+    assign o_7 = i_a * i_b + i_c * i_d + i_f * i_g + i_e;
+    // 両方の積を引く（2 つ目はほかの項になる）
+    assign o_9 = i_e[29:0] - i_a * i_b - i_c * i_d;
+
+    var ra: 'a logic<16>;
+    var rb: 'a logic<12>;
+    var r2 : 'a logic<36>;
+    var acc3: 'a logic<40>;
+    var acc4: 'a logic<40>;
+    var acc5: 'a logic<40>;
+    var acc6: 'a logic<36>;
+    var acc8: 'a logic<44>;
+    // 非同期リセット付き
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            r2   = 0;
+            acc3 = 0;
+            acc6 = 0;
+        } else {
+            // 出力のレジスタ（2 つの積の差 + C）
+            r2 = i_c * i_d - i_a * i_b + {i_e[35:0]};
+            // CE 付きの累算
+            if i_s[0] {
+                acc3 = acc3 + i_a * i_b;
+            }
+            // 2 つの積の累算（積の和 − ）
+            if i_s[1] {
+                acc6 = acc6 + i_c * i_d - i_a * i_b;
+            }
+        }
+    }
+    // リセットなし
+    always_ff (i_clk) {
+        // 積から始め直す
+        if i_s[2] {
+            acc4 = i_a * i_b;
+        } else {
+            acc4 = acc4 + i_a * i_b;
+        }
+        // 0 に戻す（CE 付き → RESET = clr & CE）、引いていく
+        if i_s[0] {
+            if i_s[3] {
+                acc5 = 0;
+            } else {
+                acc5 = acc5 - sa[15:0] * {i_b[11] repeat 4, i_b} + i_e;
+            }
+        }
+        // C も足す累算（MULTALU のモード 0 は ACC ± A*B ± C）、入力のレジスタも
+        acc8 = acc8 + ra * rb + {4'd0, i_e};
+        ra   = i_a;
+        rb   = i_b;
+    }
+    assign o_2 = r2;
+    assign o_3 = acc3;
+    assign o_4 = acc4;
+    assign o_5 = acc5;
+    assign o_6 = acc6;
+    assign o_8 = acc8;
+}

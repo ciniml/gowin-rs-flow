@@ -1,0 +1,290 @@
+/// BSRAM の使い方の追加分（バイトイネーブル、出力レジスタ = READ_MODE 1、同期リセット付きの番地のレジスタ）の
+/// 実機確認（自己検査）。このファイルは gen.py で作る。リセットは同期（Veryl.toml の reset_type = "sync_low"）。
+///
+/// 番地 0〜2047 を 4 回まわる。メモリごとに語数より大きい番地では書かず、検査もしない。書き分けの模様 m は番地と周回で変わる 4 ビット。
+/// - 相 0: 模様 F を語全体に書く
+/// - 相 1: 模様 G を m が 1 のバイトにだけ書き、同じ番地を読む
+/// - 相 2: 模様 H を m が 0 のバイトにだけ書き、1 つ前の番地を読む（R は同じ番地）
+/// - 相 3: 読むだけ（m が 1 のバイトは G、0 のバイトは H が読めるはず）
+/// 読んだ値を期待値と比べ、一度でも違えばその LED を消す。
+///
+/// LED（負論理）:
+/// - LED0 = P（SDPB 32 ビット × 512。バイトごとに別の if で書く → バイトイネーブル。番地のレジスタに同期リセット → 透過の読み出し）
+/// - LED1 = Q（SDPB 16 ビット × 1024。バイトイネーブル。読み出しの FF の後ろに CE 付きの 2 段目 → 出力レジスタ）
+/// - LED2 = R（SP 16 ビット × 1024。読み書きが同じ番地。バイトイネーブル、出力レジスタ）
+/// - LED3 = S（定数の配列 32 ビット × 512 → pROM。出力レジスタ）
+/// - LED5 = 動作中の点滅
+/// ボタン S2（ピン 3）を押している間は書く値と S の期待値を反転する（検査が働いていれば LED0〜3 が消える）。S1 でリセット。
+module Top (
+    i_clk  : input  clock         ,
+    i_rst_n: input  reset_sync_low,
+    i_btn_n: input  logic         ,
+    o_led  : output logic      <6>,
+) {
+    var addr : logic<11>;
+    var phase: logic<2> ;
+    var rnd  : logic<8> ;
+    always_ff {
+        if_reset {
+            addr  = 0;
+            phase = 0;
+            rnd   = 0;
+        } else {
+            addr += 1;
+            if addr == 2047 {
+                phase += 1;
+                if phase == 3 {
+                    rnd += 1;
+                }
+            }
+        }
+    }
+
+    var btn_s: logic<2>;
+    always_ff {
+        if_reset {
+            btn_s = 2'b11;
+        } else {
+            btn_s = {btn_s[0], i_btn_n};
+        }
+    }
+    var inj: logic;
+    assign inj = ~btn_s[1];
+
+    var raddr: logic<11>;
+    assign raddr = if phase == 2 ? addr - 1 : addr;
+
+    var f_w: logic<32>;
+    assign f_w = {addr[7:0] ^ rnd, ~addr[10:3], rnd, addr[7:0] ^ 8'h96};
+    var g_w: logic<32>;
+    assign g_w = {rnd ^ 8'h3C, addr[7:0], ~rnd, addr[10:3] ^ 8'hA5};
+    var h_w: logic<32>;
+    assign h_w = {~addr[7:0], rnd ^ addr[10:3], addr[7:0] ^ 8'h5A, rnd};
+    var m_w: logic<4>;
+    assign m_w = (addr[5:2] ^ rnd[3:0]);
+    var wd: logic<32>;
+    assign wd = (case phase {
+        0      : f_w,
+        1      : g_w,
+        default: h_w,
+    }) ^ {inj repeat 32};
+    // バイトごとの書き込みの許可
+    var we: logic<4>;
+    assign we = case phase {
+        0      : 4'b1111,
+        1      : m_w,
+        2      : ~m_w,
+        default: 4'b0000,
+    };
+    // 2 段目の FF の CE（ときどき止める）
+    var ce2: logic;
+    assign ce2 = addr[2] ^ addr[6];
+
+    // ---- メモリ ----
+    var mem_p: logic<32> [512];
+    var mem_q: logic<16> [1024];
+    var mem_r: logic<16> [1024];
+    const ROM_S: logic<32> [512] = '{32'hc3ff3c00, 32'hc2ff2c01, 32'hc1fe1c02, 32'hc0fe0c03, 32'hc7fd7c04, 32'hc6fd6c05, 32'hc5fc5c06, 32'hc4fc4c07, 32'hcbfbbc08, 32'hcafbac09, 32'hc9fa9c0a, 32'hc8fa8c0b, 32'hcff9fc0c, 32'hcef9ec0d, 32'hcdf8dc0e, 32'hccf8cc0f, 32'hd3f73c10, 32'hd2f72c11, 32'hd1f61c12, 32'hd0f60c13, 32'hd7f57c14, 32'hd6f56c15, 32'hd5f45c16, 32'hd4f44c17, 32'hdbf3bc18, 32'hdaf3ac19, 32'hd9f29c1a, 32'hd8f28c1b, 32'hdff1fc1c, 32'hdef1ec1d, 32'hddf0dc1e, 32'hdcf0cc1f, 32'he3ef3d20, 32'he2ef2d21, 32'he1ee1d22, 32'he0ee0d23, 32'he7ed7d24, 32'he6ed6d25, 32'he5ec5d26, 32'he4ec4d27, 32'hebebbd28, 32'heaebad29, 32'he9ea9d2a, 32'he8ea8d2b, 32'hefe9fd2c, 32'heee9ed2d, 32'hede8dd2e, 32'hece8cd2f, 32'hf3e73d30, 32'hf2e72d31, 32'hf1e61d32, 32'hf0e60d33, 32'hf7e57d34, 32'hf6e56d35, 32'hf5e45d36, 32'hf4e44d37, 32'hfbe3bd38, 32'hfae3ad39, 32'hf9e29d3a, 32'hf8e28d3b, 32'hffe1fd3c, 32'hfee1ed3d, 32'hfde0dd3e, 32'hfce0cd3f, 32'h83df3e40, 32'h82df2e41, 32'h81de1e42, 32'h80de0e43, 32'h87dd7e44, 32'h86dd6e45, 32'h85dc5e46, 32'h84dc4e47, 32'h8bdbbe48, 32'h8adbae49, 32'h89da9e4a, 32'h88da8e4b, 32'h8fd9fe4c, 32'h8ed9ee4d, 32'h8dd8de4e, 32'h8cd8ce4f, 32'h93d73e50, 32'h92d72e51, 32'h91d61e52, 32'h90d60e53, 32'h97d57e54, 32'h96d56e55, 32'h95d45e56, 32'h94d44e57, 32'h9bd3be58, 32'h9ad3ae59, 32'h99d29e5a, 32'h98d28e5b, 32'h9fd1fe5c, 32'h9ed1ee5d, 32'h9dd0de5e, 32'h9cd0ce5f, 32'ha3cf3f60, 32'ha2cf2f61, 32'ha1ce1f62, 32'ha0ce0f63, 32'ha7cd7f64, 32'ha6cd6f65, 32'ha5cc5f66, 32'ha4cc4f67, 32'habcbbf68, 32'haacbaf69, 32'ha9ca9f6a, 32'ha8ca8f6b, 32'hafc9ff6c, 32'haec9ef6d, 32'hadc8df6e, 32'hacc8cf6f, 32'hb3c73f70, 32'hb2c72f71, 32'hb1c61f72, 32'hb0c60f73, 32'hb7c57f74, 32'hb6c56f75, 32'hb5c45f76, 32'hb4c44f77, 32'hbbc3bf78, 32'hbac3af79, 32'hb9c29f7a, 32'hb8c28f7b, 32'hbfc1ff7c, 32'hbec1ef7d, 32'hbdc0df7e, 32'hbcc0cf7f, 32'h43bf3880, 32'h42bf2881, 32'h41be1882, 32'h40be0883, 32'h47bd7884, 32'h46bd6885, 32'h45bc5886, 32'h44bc4887, 32'h4bbbb888, 32'h4abba889, 32'h49ba988a, 32'h48ba888b, 32'h4fb9f88c, 32'h4eb9e88d, 32'h4db8d88e, 32'h4cb8c88f, 32'h53b73890, 32'h52b72891, 32'h51b61892, 32'h50b60893, 32'h57b57894, 32'h56b56895, 32'h55b45896, 32'h54b44897, 32'h5bb3b898, 32'h5ab3a899, 32'h59b2989a, 32'h58b2889b, 32'h5fb1f89c, 32'h5eb1e89d, 32'h5db0d89e, 32'h5cb0c89f, 32'h63af39a0, 32'h62af29a1, 32'h61ae19a2, 32'h60ae09a3, 32'h67ad79a4, 32'h66ad69a5, 32'h65ac59a6, 32'h64ac49a7, 32'h6babb9a8, 32'h6aaba9a9, 32'h69aa99aa, 32'h68aa89ab, 32'h6fa9f9ac, 32'h6ea9e9ad, 32'h6da8d9ae, 32'h6ca8c9af, 32'h73a739b0, 32'h72a729b1, 32'h71a619b2, 32'h70a609b3, 32'h77a579b4, 32'h76a569b5, 32'h75a459b6, 32'h74a449b7, 32'h7ba3b9b8, 32'h7aa3a9b9, 32'h79a299ba, 32'h78a289bb, 32'h7fa1f9bc, 32'h7ea1e9bd, 32'h7da0d9be, 32'h7ca0c9bf, 32'h039f3ac0, 32'h029f2ac1, 32'h019e1ac2, 32'h009e0ac3, 32'h079d7ac4, 32'h069d6ac5, 32'h059c5ac6, 32'h049c4ac7, 32'h0b9bbac8, 32'h0a9baac9, 32'h099a9aca, 32'h089a8acb, 32'h0f99facc, 32'h0e99eacd, 32'h0d98dace, 32'h0c98cacf, 32'h13973ad0, 32'h12972ad1, 32'h11961ad2, 32'h10960ad3, 32'h17957ad4, 32'h16956ad5, 32'h15945ad6, 32'h14944ad7, 32'h1b93bad8, 32'h1a93aad9, 32'h19929ada, 32'h18928adb, 32'h1f91fadc, 32'h1e91eadd, 32'h1d90dade, 32'h1c90cadf, 32'h238f3be0, 32'h228f2be1, 32'h218e1be2, 32'h208e0be3, 32'h278d7be4, 32'h268d6be5, 32'h258c5be6, 32'h248c4be7, 32'h2b8bbbe8, 32'h2a8babe9, 32'h298a9bea, 32'h288a8beb, 32'h2f89fbec, 32'h2e89ebed, 32'h2d88dbee, 32'h2c88cbef, 32'h33873bf0, 32'h32872bf1, 32'h31861bf2, 32'h30860bf3, 32'h37857bf4, 32'h36856bf5, 32'h35845bf6, 32'h34844bf7, 32'h3b83bbf8, 32'h3a83abf9, 32'h39829bfa, 32'h38828bfb, 32'h3f81fbfc, 32'h3e81ebfd, 32'h3d80dbfe, 32'h3c80cbff, 32'hc37f3400, 32'hc27f2401, 32'hc17e1402, 32'hc07e0403, 32'hc77d7404, 32'hc67d6405, 32'hc57c5406, 32'hc47c4407, 32'hcb7bb408, 32'hca7ba409, 32'hc97a940a, 32'hc87a840b, 32'hcf79f40c, 32'hce79e40d, 32'hcd78d40e, 32'hcc78c40f, 32'hd3773410, 32'hd2772411, 32'hd1761412, 32'hd0760413, 32'hd7757414, 32'hd6756415, 32'hd5745416, 32'hd4744417, 32'hdb73b418, 32'hda73a419, 32'hd972941a, 32'hd872841b, 32'hdf71f41c, 32'hde71e41d, 32'hdd70d41e, 32'hdc70c41f, 32'he36f3520, 32'he26f2521, 32'he16e1522, 32'he06e0523, 32'he76d7524, 32'he66d6525, 32'he56c5526, 32'he46c4527, 32'heb6bb528, 32'hea6ba529, 32'he96a952a, 32'he86a852b, 32'hef69f52c, 32'hee69e52d, 32'hed68d52e, 32'hec68c52f, 32'hf3673530, 32'hf2672531, 32'hf1661532, 32'hf0660533, 32'hf7657534, 32'hf6656535, 32'hf5645536, 32'hf4644537, 32'hfb63b538, 32'hfa63a539, 32'hf962953a, 32'hf862853b, 32'hff61f53c, 32'hfe61e53d, 32'hfd60d53e, 32'hfc60c53f, 32'h835f3640, 32'h825f2641, 32'h815e1642, 32'h805e0643, 32'h875d7644, 32'h865d6645, 32'h855c5646, 32'h845c4647, 32'h8b5bb648, 32'h8a5ba649, 32'h895a964a, 32'h885a864b, 32'h8f59f64c, 32'h8e59e64d, 32'h8d58d64e, 32'h8c58c64f, 32'h93573650, 32'h92572651, 32'h91561652, 32'h90560653, 32'h97557654, 32'h96556655, 32'h95545656, 32'h94544657, 32'h9b53b658, 32'h9a53a659, 32'h9952965a, 32'h9852865b, 32'h9f51f65c, 32'h9e51e65d, 32'h9d50d65e, 32'h9c50c65f, 32'ha34f3760, 32'ha24f2761, 32'ha14e1762, 32'ha04e0763, 32'ha74d7764, 32'ha64d6765, 32'ha54c5766, 32'ha44c4767, 32'hab4bb768, 32'haa4ba769, 32'ha94a976a, 32'ha84a876b, 32'haf49f76c, 32'hae49e76d, 32'had48d76e, 32'hac48c76f, 32'hb3473770, 32'hb2472771, 32'hb1461772, 32'hb0460773, 32'hb7457774, 32'hb6456775, 32'hb5445776, 32'hb4444777, 32'hbb43b778, 32'hba43a779, 32'hb942977a, 32'hb842877b, 32'hbf41f77c, 32'hbe41e77d, 32'hbd40d77e, 32'hbc40c77f, 32'h433f3080, 32'h423f2081, 32'h413e1082, 32'h403e0083, 32'h473d7084, 32'h463d6085, 32'h453c5086, 32'h443c4087, 32'h4b3bb088, 32'h4a3ba089, 32'h493a908a, 32'h483a808b, 32'h4f39f08c, 32'h4e39e08d, 32'h4d38d08e, 32'h4c38c08f, 32'h53373090, 32'h52372091, 32'h51361092, 32'h50360093, 32'h57357094, 32'h56356095, 32'h55345096, 32'h54344097, 32'h5b33b098, 32'h5a33a099, 32'h5932909a, 32'h5832809b, 32'h5f31f09c, 32'h5e31e09d, 32'h5d30d09e, 32'h5c30c09f, 32'h632f31a0, 32'h622f21a1, 32'h612e11a2, 32'h602e01a3, 32'h672d71a4, 32'h662d61a5, 32'h652c51a6, 32'h642c41a7, 32'h6b2bb1a8, 32'h6a2ba1a9, 32'h692a91aa, 32'h682a81ab, 32'h6f29f1ac, 32'h6e29e1ad, 32'h6d28d1ae, 32'h6c28c1af, 32'h732731b0, 32'h722721b1, 32'h712611b2, 32'h702601b3, 32'h772571b4, 32'h762561b5, 32'h752451b6, 32'h742441b7, 32'h7b23b1b8, 32'h7a23a1b9, 32'h792291ba, 32'h782281bb, 32'h7f21f1bc, 32'h7e21e1bd, 32'h7d20d1be, 32'h7c20c1bf, 32'h031f32c0, 32'h021f22c1, 32'h011e12c2, 32'h001e02c3, 32'h071d72c4, 32'h061d62c5, 32'h051c52c6, 32'h041c42c7, 32'h0b1bb2c8, 32'h0a1ba2c9, 32'h091a92ca, 32'h081a82cb, 32'h0f19f2cc, 32'h0e19e2cd, 32'h0d18d2ce, 32'h0c18c2cf, 32'h131732d0, 32'h121722d1, 32'h111612d2, 32'h101602d3, 32'h171572d4, 32'h161562d5, 32'h151452d6, 32'h141442d7, 32'h1b13b2d8, 32'h1a13a2d9, 32'h191292da, 32'h181282db, 32'h1f11f2dc, 32'h1e11e2dd, 32'h1d10d2de, 32'h1c10c2df, 32'h230f33e0, 32'h220f23e1, 32'h210e13e2, 32'h200e03e3, 32'h270d73e4, 32'h260d63e5, 32'h250c53e6, 32'h240c43e7, 32'h2b0bb3e8, 32'h2a0ba3e9, 32'h290a93ea, 32'h280a83eb, 32'h2f09f3ec, 32'h2e09e3ed, 32'h2d08d3ee, 32'h2c08c3ef, 32'h330733f0, 32'h320723f1, 32'h310613f2, 32'h300603f3, 32'h370573f4, 32'h360563f5, 32'h350453f6, 32'h340443f7, 32'h3b03b3f8, 32'h3a03a3f9, 32'h390293fa, 32'h380283fb, 32'h3f01f3fc, 32'h3e01e3fd, 32'h3d00d3fe, 32'h3c00c3ff};
+    always_ff (i_clk) {
+        if addr <: 512 {
+            if we[0] {
+                mem_p[addr[8:0]][7:0] = wd[7:0];
+            }
+            if we[1] {
+                mem_p[addr[8:0]][15:8] = wd[15:8];
+            }
+            if we[2] {
+                mem_p[addr[8:0]][23:16] = wd[23:16];
+            }
+            if we[3] {
+                mem_p[addr[8:0]][31:24] = wd[31:24];
+            }
+        }
+        if addr <: 1024 {
+            if we[0] {
+                mem_q[addr[9:0]][7:0] = wd[7:0];
+            }
+            if we[1] {
+                mem_q[addr[9:0]][15:8] = wd[15:8];
+            }
+            if we[0] {
+                mem_r[addr[9:0]][7:0] = wd[7:0];
+            }
+            if we[1] {
+                mem_r[addr[9:0]][15:8] = wd[15:8];
+            }
+        }
+    }
+    // P: 番地のレジスタ（同期リセット付き）
+    var ra_p: logic<9>;
+    always_ff {
+        if_reset {
+            ra_p = 0;
+        } else {
+            ra_p = raddr[8:0];
+        }
+    }
+    var q_p: logic<32>;
+    assign q_p = mem_p[ra_p];
+    // Q・R・S: 読み出しの FF と、CE 付きの 2 段目
+    // R はリセットなし（SP の RESET は書き込み中に 1 にできないので、リセット付きの読み出しは SDPB になる）
+    var q1_q: logic<16>;
+    var q2_q: logic<16>;
+    var q1_r: logic<16>;
+    var q2_r: logic<16>;
+    var q1_s: logic<32>;
+    var q2_s: logic<32>;
+    always_ff {
+        if_reset {
+            q1_q = 0;
+            q2_q = 0;
+            q1_s = 0;
+            q2_s = 0;
+        } else {
+            q1_q = mem_q[raddr[9:0]];
+            q1_s = ROM_S[addr[8:0]];
+            if ce2 {
+                q2_q = q1_q;
+                q2_s = q1_s;
+            }
+        }
+    }
+    always_ff (i_clk) {
+        q1_r = mem_r[addr[9:0]];
+        if ce2 {
+            q2_r = q1_r;
+        }
+    }
+
+    // ---- 期待値 ----
+    // P: 番地のレジスタの値と、そのレジスタが変わったときの相で決まる（透過: 同じ番地に書いた値が読める）
+    var ph_p: logic<2>;
+    var a_p : logic<11>;
+    var r_p : logic<8>;
+    var v_p : logic;
+    var hi_p: logic;
+    always_ff {
+        if_reset {
+            ph_p = 0;
+            a_p  = 0;
+            r_p  = 0;
+            v_p  = 0;
+            hi_p = 0;
+        } else {
+            ph_p = phase;
+            a_p  = addr;
+            r_p  = rnd;
+            v_p  = 1;
+            hi_p = raddr >= 512;
+        }
+    }
+    var ext_p: logic<11>;
+    assign ext_p = {2'b0, ra_p};
+    var f_p: logic<32>;
+    assign f_p = {ext_p[7:0] ^ r_p, ~ext_p[10:3], r_p, ext_p[7:0] ^ 8'h96};
+    var g_p: logic<32>;
+    assign g_p = {r_p ^ 8'h3C, ext_p[7:0], ~r_p, ext_p[10:3] ^ 8'hA5};
+    var h_p: logic<32>;
+    assign h_p = {~ext_p[7:0], r_p ^ ext_p[10:3], ext_p[7:0] ^ 8'h5A, r_p};
+    var m_p: logic<4>;
+    assign m_p = (ext_p[5:2] ^ r_p[3:0]);
+    var exp_p: logic<32>;
+    assign exp_p = if ph_p == 1 ? {(if m_p[3] ? g_p[31:24] : f_p[31:24]), (if m_p[2] ? g_p[23:16] : f_p[23:16]), (if m_p[1] ? g_p[15:8] : f_p[15:8]), (if m_p[0] ? g_p[7:0] : f_p[7:0])} : {(if m_p[3] ? g_p[31:24] : h_p[31:24]), (if m_p[2] ? g_p[23:16] : h_p[23:16]), (if m_p[1] ? g_p[15:8] : h_p[15:8]), (if m_p[0] ? g_p[7:0] : h_p[7:0])};
+    var c_p: logic;
+    assign c_p = v_p && ph_p != 0 && a_p >= 4 && !hi_p;
+
+    // Q・R・S: 読んだ時点の番地から期待値を作り、読み出しと同じ 2 段の FF に通す
+    var f_q: logic<32>;
+    assign f_q = {raddr[7:0] ^ rnd, ~raddr[10:3], rnd, raddr[7:0] ^ 8'h96};
+    var g_q: logic<32>;
+    assign g_q = {rnd ^ 8'h3C, raddr[7:0], ~rnd, raddr[10:3] ^ 8'hA5};
+    var h_q: logic<32>;
+    assign h_q = {~raddr[7:0], rnd ^ raddr[10:3], raddr[7:0] ^ 8'h5A, rnd};
+    var m_q: logic<4>;
+    assign m_q = (raddr[5:2] ^ rnd[3:0]);
+    var f_r: logic<32>;
+    assign f_r = {addr[7:0] ^ rnd, ~addr[10:3], rnd, addr[7:0] ^ 8'h96};
+    var g_r: logic<32>;
+    assign g_r = {rnd ^ 8'h3C, addr[7:0], ~rnd, addr[10:3] ^ 8'hA5};
+    var h_r: logic<32>;
+    assign h_r = {~addr[7:0], rnd ^ addr[10:3], addr[7:0] ^ 8'h5A, rnd};
+    var m_r: logic<4>;
+    assign m_r = (addr[5:2] ^ rnd[3:0]);
+    var e_q: logic<16>;
+    var e_r: logic<16>;
+    var e_s: logic<32>;
+    // Q（SDPB、書き込む前の値を読む）: 相 1 は同じ番地の F、相 2 は 1 つ前の番地（書き終わっている）
+    assign e_q = if phase == 1 ? f_q[15:0] : {(if m_q[1] ? g_q[15:8] : h_q[15:8]), (if m_q[0] ? g_q[7:0] : h_q[7:0])};
+    // R（SP、同じ番地、書き込む前の値を読む）: 相 1 は F、相 2 は相 1 の後の値、相 3 は相 2 の後の値
+    assign e_r = case phase {
+        1      : f_r[15:0],
+        2      : {(if m_r[1] ? g_r[15:8] : f_r[15:8]), (if m_r[0] ? g_r[7:0] : f_r[7:0])},
+        default: {(if m_r[1] ? g_r[15:8] : h_r[15:8]), (if m_r[0] ? g_r[7:0] : h_r[7:0])},
+    };
+    var a9: logic<9>;
+    assign a9 = addr[8:0];
+    assign e_s = {a9[7:0] ^ 8'hC3, ~a9[8:1], {a9[3:0], a9[8:5]} ^ 8'h3C, a9[7:0]} ^ {inj repeat 32};
+    var k_q: logic;
+    var k_r: logic;
+    assign k_q = phase != 0 && addr >= 4 && raddr <: 1024;
+    assign k_r = phase != 0 && addr >= 4 && addr <: 1024;
+    var e1_q: logic<16>;
+    var e2_q: logic<16>;
+    var e1_r: logic<16>;
+    var e2_r: logic<16>;
+    var e1_s: logic<32>;
+    var e2_s: logic<32>;
+    var k1  : logic<3> ;
+    var k2  : logic<3> ;
+    always_ff {
+        if_reset {
+            e1_q = 0;
+            e2_q = 0;
+            e1_r = 0;
+            e2_r = 0;
+            e1_s = 0;
+            e2_s = 0;
+            k1   = 0;
+            k2   = 0;
+        } else {
+            e1_q = e_q;
+            e1_r = e_r;
+            e1_s = e_s;
+            k1   = {1'b1, k_r, k_q};
+            if ce2 {
+                e2_q = e1_q;
+                e2_r = e1_r;
+                e2_s = e1_s;
+                k2   = k1;
+            }
+        }
+    }
+
+    var bad: logic<4>;
+    assign bad = {k2[2] && q2_s != e2_s, k2[1] && q2_r != e2_r, k2[0] && q2_q != e2_q, c_p && q_p != exp_p};
+    var did: logic<4>;
+    assign did = {k2[2], k2[1], k2[0], c_p};
+
+    var ok  : logic<4>;
+    var seen: logic<4>;
+    always_ff {
+        if_reset {
+            ok   = 4'b1111;
+            seen = 0;
+        } else {
+            ok   = ok & ~bad;
+            seen = seen | did;
+        }
+    }
+
+    var blink: logic<24>;
+    always_ff {
+        if_reset {
+            blink = 0;
+        } else {
+            blink += 1;
+        }
+    }
+
+    assign o_led = ~{blink[23], 1'b0, ok & seen};
+}

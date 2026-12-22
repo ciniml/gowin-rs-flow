@@ -1,0 +1,1175 @@
+//! 配置配線済みネットリストからヒューズを決め、ビットストリームを作る。
+//!
+//! Apicula の `gowin_pack.py` のうち GW1N 系（GW1N-9C）と GW2A 系（GW2A-18C）の部分を移植したもの（ファミリの違いは [`Series`]）。
+//! 対応セル: LUT1〜4、MUX2_LUT5〜8、ALU、DFF 系（ラッチを除く）、IBUF、OBUF（差動の ELVDS・TLVDS を含む）、GSR、rPLL、
+//! BSRAM、SSRAM（RAM16SDP1/2/4）、DSP、IO ロジック（OSER・IDES・ODDR・IDDR）、CLKDIV。
+//! 出力は gowin_pack とビット単位で一致させる（`scripts/cmp_bitgen.sh` で確認）。
+
+mod bitstream;
+mod bsram;
+mod dsp;
+mod iologic;
+mod netlist;
+mod pll;
+mod unused_wires;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use anyhow::{Result, anyhow, bail};
+use gowin_chipdb::{ChipDb, Coord};
+
+pub use bitstream::write_fs;
+pub use netlist::{Pip, PlacedCell, PnrNetlist};
+
+/// ビットマップ（`bits[row][col]`）。
+pub struct Fuses {
+    pub bits: Vec<Vec<u8>>,
+    /// BSRAM の初期値の領域（初期値を持つ BSRAM がなければ空）。構成データの後ろに続けて書く。
+    pub bsram_init: Vec<Vec<u8>>,
+}
+
+impl Fuses {
+    fn set(&mut self, db: &ChipDb, x: usize, y: usize, coords: impl IntoIterator<Item = Coord>) {
+        let (r0, c0) = (db.dev.row_offset[y], db.dev.col_offset[x]);
+        for (r, c) in coords {
+            self.bits[r0 + r as usize][c0 + c as usize] = 1;
+        }
+    }
+
+    fn clear(&mut self, db: &ChipDb, x: usize, y: usize, coords: impl IntoIterator<Item = Coord>) {
+        let (r0, c0) = (db.dev.row_offset[y], db.dev.col_offset[x]);
+        for (r, c) in coords {
+            self.bits[r0 + r as usize][c0 + c as usize] = 0;
+        }
+    }
+}
+
+/// IO 規格 → VCCIO（`BankDesc._vcc_ios`）。
+fn vcc_io(io_type: &str) -> Option<&'static str> {
+    Some(match io_type {
+        "LVCMOS10" => "1.0",
+        "LVCMOS12" | "LVCMOS12D" => "1.2",
+        "LVCMOS15" | "LVCMOS15D" | "SSTL15" | "SSTL15D" | "HSTL15" | "HSTL15_I" | "HSTL15D" | "HSTL15D_I" => "1.5",
+        "LVCMOS18" | "LVCMOS18D" | "SSTL18_I" | "SSTL18_II" | "SSTL18D_I" | "SSTL18D_II" | "HSTL18_I" | "HSTL18_II"
+        | "HSTL18D_I" | "HSTL18D_II" => "1.8",
+        "LVCMOS25" | "LVCMOS25D" | "LVDS25" | "LVDS25E" | "SSTL25_I" | "SSTL25_II" | "SSTL25D_I" | "SSTL25D_II" | "MIPI"
+        | "MINILVDS" | "PPLVDS" | "RSDS" | "RSDS25" | "RSDS25E" | "BLVDS25" | "BLVDS25E" | "MLVDS25" | "MLVDS25E" => "2.5",
+        "LVCMOS33" | "LVCMOS33D" | "LVCMOS_D" | "SSTL33_I" | "SSTL33_II" | "SSTL33D_I" | "SSTL33D_II" | "PCI33" | "LVTTL33"
+        | "LVPECL33" | "LVPECL33E" => "3.3",
+        _ => return None,
+    })
+}
+
+fn volts(v: &str) -> f64 {
+    v.parse().unwrap_or(0.0)
+}
+
+/// IO 規格の別名（`Device.io_type_alias`）。
+fn io_type_alias(t: &str) -> &str {
+    match t {
+        "BLVDS25E" => "BLVDS_E",
+        "LVTTL33" => "LVCMOS33",
+        "LVCMOS12D" | "LVCMOS15D" | "LVCMOS18D" | "LVCMOS25D" | "LVCMOS33D" => "LVCMOS_D",
+        "HSTL15" | "HSTL15_I" | "HSTL18_I" | "HSTL18_II" => "HSTL",
+        "SSTL15" | "SSTL18_I" | "SSTL18_II" | "SSTL25_I" | "SSTL25_II" | "SSTL33_I" | "SSTL33_II" => "SSTL",
+        "MLVDS25E" => "MLVDS_E",
+        "SSTL15D" | "SSTL18D_I" | "SSTL18D_II" | "SSTL25D_I" | "SSTL25D_II" | "SSTL33D_I" | "SSTL33D_II" => "SSTL_D",
+        "HSTL15D" | "HSTL15D_I" | "HSTL18D_I" | "HSTL18D_II" => "HSTL_D",
+        "RSDS" => "RSDS25",
+        "RSDS25E" => "RSDS_E",
+        other => other,
+    }
+}
+
+const DEFAULT_IBUF_ATTRS: &[(&str, &str)] = &[
+    ("PADDI", "PADDI"),
+    ("HYSTERESIS", "NONE"),
+    ("PULLMODE", "UP"),
+    ("SLEWRATE", "SLOW"),
+    ("DRIVE", "0"),
+    ("CLAMP", "ON"),
+    ("OPENDRAIN", "OFF"),
+    ("DIFFRESISTOR", "OFF"),
+    ("VREF", "OFF"),
+    ("LVDS_OUT", "OFF"),
+];
+
+/// GW1N 系の OBUF の既定値（`GW1N.__init__`）。
+/// DRIVE は gowin_pack では UNKNOWN だが、Gowin の公式ツールは 8 にする（LVCMOS18・LVCMOS25 で違いが出る。
+/// LVCMOS33 は同じヒューズ）。
+const GW1N_DEFAULT_OBUF_ATTRS: &[(&str, &str)] = &[
+    ("ODMUX_1", "1"),
+    ("PULLMODE", "UP"),
+    ("SLEWRATE", "FAST"),
+    ("DRIVE", "8"),
+    ("HYSTERESIS", "NONE"),
+    ("CLAMP", "OFF"),
+    ("SINGLERESISTOR", "OFF"),
+    ("LVDS_OUT", "OFF"),
+    ("DDR_DYNTERM", "NA"),
+    ("TO", "INV"),
+    ("OPENDRAIN", "OFF"),
+    ("DRIVE_LEVEL", "8"),
+];
+
+/// GW1N 系の TBUF・IOBUF の既定値（`GW1N.__init__`。DRIVE は OBUF と同じく公式ツールに合わせて 8）。
+const GW1N_DEFAULT_TBUF_ATTRS: &[(&str, &str)] = &[
+    ("ODMUX_1", "UNKNOWN"),
+    ("PULLMODE", "UP"),
+    ("SLEWRATE", "FAST"),
+    ("DRIVE", "8"),
+    ("HYSTERESIS", "NONE"),
+    ("CLAMP", "OFF"),
+    ("SINGLERESISTOR", "OFF"),
+    ("LVDS_OUT", "OFF"),
+    ("DDR_DYNTERM", "NA"),
+    ("TO", "INV"),
+    ("PERSISTENT", "OFF"),
+    ("ODMUX", "TRIMUX"),
+    ("OPENDRAIN", "OFF"),
+    ("DRIVE_LEVEL", "8"),
+];
+const GW1N_DEFAULT_IOBUF_ATTRS: &[(&str, &str)] = &[
+    ("PULLMODE", "UP"),
+    ("SLEWRATE", "FAST"),
+    ("DRIVE", "8"),
+    ("HYSTERESIS", "NONE"),
+    ("CLAMP", "OFF"),
+    ("DIFFRESISTOR", "OFF"),
+    ("SINGLERESISTOR", "OFF"),
+    ("LVDS_OUT", "OFF"),
+    ("DDR_DYNTERM", "NA"),
+    ("PERSISTENT", "OFF"),
+    ("ODMUX", "TRIMUX"),
+    ("PADDI", "PADDI"),
+    ("OPENDRAIN", "OFF"),
+    ("DRIVE_LEVEL", "8"),
+];
+
+/// GW1N 系の値（`GW1N` クラス）。
+const GW1N_GSR_TTYPES: &[u32] = &[50, 83];
+const GW1N_CFG_TTYPES: &[u32] = &[50, 51];
+/// GW2A 系の値（`GW2A` クラス）。
+const GW2A_GSR_TTYPES: &[u32] = &[1, 83];
+const GW2A_CFG_TTYPES: &[u32] = &[1, 51];
+
+/// ファミリ（GW1N 系・GW2A 系）で違うところ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Series {
+    Gw1n,
+    Gw2a,
+}
+
+impl Series {
+    pub(crate) fn of(family: &str) -> Result<Series> {
+        if family.starts_with("GW1N") {
+            Ok(Series::Gw1n)
+        } else if family.starts_with("GW2A") {
+            Ok(Series::Gw2a)
+        } else {
+            bail!("今は GW1N 系と GW2A 系だけに対応（{family}）")
+        }
+    }
+
+    fn gsr_ttypes(self) -> &'static [u32] {
+        match self {
+            Series::Gw1n => GW1N_GSR_TTYPES,
+            Series::Gw2a => GW2A_GSR_TTYPES,
+        }
+    }
+
+    fn cfg_ttypes(self) -> &'static [u32] {
+        match self {
+            Series::Gw1n => GW1N_CFG_TTYPES,
+            Series::Gw2a => GW2A_CFG_TTYPES,
+        }
+    }
+
+    /// 出力の IO の既定値。GW2A 系は `Device` の既定値で、GW1N 系から DRIVE_LEVEL を除いたもの。
+    fn io_defaults(self, typ: &str) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+        let d = match typ {
+            "IBUF" => DEFAULT_IBUF_ATTRS,
+            "TBUF" => GW1N_DEFAULT_TBUF_ATTRS,
+            "IOBUF" => GW1N_DEFAULT_IOBUF_ATTRS,
+            _ => GW1N_DEFAULT_OBUF_ATTRS,
+        };
+        d.iter().filter(move |(a, _)| self == Series::Gw1n || *a != "DRIVE_LEVEL")
+    }
+}
+
+/// VCCIO が 3.3 V に固定されたバンク。GW2AR-18C は内蔵の SDRAM のポートがあるバンク 2・3・6・7
+/// （Gowin の公式ツールで、ほかの電圧の IO を置くと CT1136 "vccio(3.3) is locked by … embedded port" になる。
+/// 使っていなくても 3.3 V にする。QN88 で確かめた）。
+fn locked_3v3_banks(partno: &str) -> &'static [i64] {
+    if partno.starts_with("GW2AR-") { &[2, 3, 6, 7] } else { &[] }
+}
+const DEFAULT_IO_TYPE: &str = "LVCMOS12";
+const DEFAULT_UNUSED_IO_TYPE: &str = "LVCMOS18";
+const GW1N_DEFAULT_PULL_STRENGTH: &str = "UNKNOWN";
+
+#[derive(Debug, Clone)]
+struct IoBel {
+    x: usize,
+    y: usize,
+    idx: String,
+    name: String,
+    typ: String,
+    /// 正規化した属性（`&IO_TYPE=LVCMOS33` → `IO_TYPE: LVCMOS33` など）。
+    attrs: BTreeMap<String, String>,
+    is_output: bool,
+    /// 別名にする前の IO 規格の VCCIO。
+    io_type_vccio: Option<&'static str>,
+    /// 差動 IO の種類（`ELVDS_OBUF` など。nextpnr の `DIFF_TYPE`）。
+    diff_type: Option<String>,
+    /// IOBUF の OEN のつながり（nextpnr のパラメータ `NET_OEN`: GND・VCC・NET。反転を吸収したら INV、
+    /// IO ロジック（OSER の TX）から取るなら IOLOGIC）。
+    oen: Option<String>,
+    /// 擬似差動（SSTL15D などを普通のバッファに付けたもの。N 側も同じ規格）。
+    pseudo_diff: bool,
+}
+
+/// バンクの差動 IO をまとめたもの。
+#[derive(Debug, Clone)]
+struct Diff {
+    /// バンクの IO_TYPE にする規格。TLVDS はその規格、ELVDS は LVCMOS_D。両方あれば TLVDS の規格（公式ツールで確かめた）。
+    io_type: String,
+    tlvds: bool,
+    vccio: String,
+    /// SSTL・HSTL の差動入力がある（バンクの基準電圧の設定が要る）。
+    terminated: bool,
+    /// ELVDS の出力の VCCIO。
+    elvds_out: BTreeSet<String>,
+}
+
+#[derive(Debug, Default)]
+struct Bank {
+    x: usize,
+    y: usize,
+    attrs: BTreeMap<String, String>,
+    /// 属性を最初に決めた IO（`bels` の添字）。
+    set_by: HashMap<String, usize>,
+    bels: Vec<IoBel>,
+    has_outputs: bool,
+    has_lvds_outputs: bool,
+    has_true_lvds_outputs: bool,
+    /// 差動 IO（入力も出力も）の、バンクに入れる IO 規格と、要る VCCIO（いちばん高いもの）。
+    diff: Option<Diff>,
+}
+
+impl Bank {
+    fn io_type(&self) -> Option<&str> {
+        self.attrs.get("IO_TYPE").map(|s| s.as_str())
+    }
+    fn bank_vccio(&self) -> Option<&str> {
+        self.attrs.get("BANK_VCCIO").map(|s| s.as_str())
+    }
+
+    fn io_type_vccio(&self, io_type: &str, bel: Option<usize>) -> Result<String> {
+        // 擬似差動の IO がバンクの規格を決めたときは、バンクの規格は `_D` を除いたもの
+        let same = |t: &str| t == io_type || t.strip_suffix("_D") == Some(io_type);
+        if let Some(b) = bel.map(|i| &self.bels[i])
+            && b.attrs.get("IO_TYPE").is_some_and(|t| same(t))
+            && let Some(v) = b.io_type_vccio
+        {
+            return Ok(v.into());
+        }
+        vcc_io(io_type).map(|s| s.to_string()).ok_or_else(|| anyhow!("IO 規格 {io_type} の VCCIO が不明"))
+    }
+
+    fn set_vccio_by_io_type(&mut self, io_type: &str) -> Result<()> {
+        let v = self.io_type_vccio(io_type, self.set_by.get("IO_TYPE").copied())?;
+        self.attrs.insert("BANK_VCCIO".into(), v);
+        Ok(())
+    }
+
+    fn check_or_set(&mut self, i: usize, attr: &str) -> Result<()> {
+        let Some(new) = self.bels[i].attrs.get(attr).cloned() else { return Ok(()) };
+        self.check_or_set_val(i, attr, new)
+    }
+
+    fn check_or_set_val(&mut self, i: usize, attr: &str, new: String) -> Result<()> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        match self.set_by.get(attr) {
+            None => {
+                self.set_by.insert(attr.into(), i);
+                self.attrs.insert(attr.into(), new);
+            }
+            Some(&j) => {
+                let cur = self.attrs.get(attr).cloned().unwrap_or_default();
+                if new != cur {
+                    bail!("{attr} が衝突: {} は {new}、{} は {cur}", self.bels[i].name, self.bels[j].name);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, bel: IoBel) -> Result<()> {
+        self.bels.push(bel);
+        let i = self.bels.len() - 1;
+        self.check_or_set(i, "PULL_STRENGTH")?;
+        if let Some(dt) = self.bels[i].diff_type.clone() {
+            let tlvds = dt.starts_with("TLVDS");
+            let is_output = self.bels[i].is_output;
+            // IO 規格がなければ、出力は gowin_pack と同じ MIPI の規格（LVDS25）
+            let default = if tlvds || is_output { "LVDS25" } else { "LVDS25E" };
+            let t = self.bels[i].attrs.get("IO_TYPE").cloned().unwrap_or_else(|| default.into());
+            let new = Diff {
+                io_type: if tlvds { io_type_alias(&t) } else { "LVCMOS_D" }.to_string(),
+                tlvds,
+                vccio: self.io_type_vccio(&t, Some(i))?,
+                terminated: !is_output && (t.starts_with("SSTL") || t.starts_with("HSTL")),
+                elvds_out: if is_output && !tlvds { BTreeSet::from([self.io_type_vccio(&t, Some(i))?]) } else { BTreeSet::new() },
+            };
+            self.diff = Some(match self.diff.take() {
+                None => new,
+                Some(old) => {
+                    let terminated = old.terminated || new.terminated;
+                    let vccio = if volts(&new.vccio) > volts(&old.vccio) { &new } else { &old }.vccio.clone();
+                    let elvds_out = &old.elvds_out | &new.elvds_out;
+                    Diff { vccio, terminated, elvds_out, ..if new.tlvds && !old.tlvds { new } else { old } }
+                }
+            });
+            if is_output {
+                self.has_lvds_outputs = true;
+                self.has_true_lvds_outputs |= tlvds;
+            }
+            return Ok(());
+        }
+        if self.bels[i].pseudo_diff {
+            // 擬似差動（SSTL_D・HSTL_D）のバンクの規格は、シングルエンドのもの（公式ツールは SSTL15 と SSTL15D の混ざった
+            // バンクを IO_TYPE=SSTL にする）
+            if let Some(t) = self.bels[i].attrs.get("IO_TYPE").cloned() {
+                let base = t.strip_suffix("_D").unwrap_or(&t).to_string();
+                self.check_or_set_val(i, "IO_TYPE", base)?;
+            }
+        } else {
+            self.check_or_set(i, "IO_TYPE")?;
+        }
+        if self.bels[i].is_output {
+            self.check_or_set(i, "BANK_VCCIO")?;
+            self.has_outputs = true;
+        }
+        Ok(())
+    }
+
+    fn check_vccio_conflict(&mut self) -> Result<()> {
+        let io_bel = self.set_by.get("IO_TYPE").copied();
+        let io_type = if io_bel.is_some() { self.io_type().unwrap().to_string() } else { DEFAULT_IO_TYPE.to_string() };
+        if let Some(v) = self.bank_vccio() {
+            if self.io_type_vccio(&io_type, io_bel)? != v {
+                bail!("IO_TYPE（{io_type}）と BANK_VCCIO（{v}）が合わない");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 1 スライス（LUT 2 個 + FF 2 個）の設定。
+#[derive(Default)]
+struct Slice {
+    has_dff: [bool; 2],
+    attrs: Vec<(String, String)>,
+}
+
+struct Packer<'a> {
+    db: &'a ChipDb,
+    locked: &'static [i64],
+    series: Series,
+    fuses: Fuses,
+    slices: BTreeMap<(usize, usize, usize), Slice>,
+    banks: BTreeMap<i64, Bank>,
+}
+
+/// 配置配線済みネットリストからビットマップを作る。
+pub fn pack(db: &ChipDb, pnr: &PnrNetlist) -> Result<Fuses> {
+    let series = Series::of(&db.dev.family)?;
+    if !pnr.chipdb.is_empty() && pnr.chipdb != db.dev.family {
+        bail!("ネットリストのデバイス {} と指定 {} が違う", pnr.chipdb, db.dev.family);
+    }
+    let mut p = Packer {
+        db,
+        locked: locked_3v3_banks(&pnr.partno),
+        series,
+        fuses: Fuses { bits: vec![vec![0; db.dev.width()]; db.dev.height()], bsram_init: Vec::new() },
+        slices: BTreeMap::new(),
+        banks: BTreeMap::new(),
+    };
+    for (n, (x, y)) in db.dev.bank_tiles() {
+        p.banks.insert(n, Bank { x, y, ..Default::default() });
+    }
+    p.route(&pnr.pips, &pnr.isolate)?;
+    if series == Series::Gw2a {
+        for (x, y, b) in unused_wires::fuses(db, &pnr.pips) {
+            p.fuses.set(db, x, y, b);
+        }
+    }
+    p.const_fuses();
+    for c in &pnr.cells {
+        p.place(c, &pnr.cells).map_err(|e| e.context(format!("セル {}（{}）", c.name, c.typ)))?;
+    }
+    p.final_fuses(&pnr.gpio_pins)?;
+    let mut init: Vec<&PlacedCell> = pnr.cells.iter().filter(|c| bsram::is_bsram(&c.typ) && bsram::has_init(c)).collect();
+    if !init.is_empty() {
+        init.sort_by_key(|c| (c.x, c.y));
+        p.fuses.bsram_init = bsram::init_map(db, &init)?;
+    }
+    Ok(p.fuses)
+}
+
+impl Packer<'_> {
+    fn route(&mut self, pips: &[Pip], isolate: &[(usize, usize, String)]) -> Result<()> {
+        let db = self.db;
+        // 長配線（LW）のスパインのビットは 0 でつながる。使わないものは 1（公式ツールと同じ）
+        let mut spine_bits: HashMap<(usize, usize, String, String), Vec<Coord>> = HashMap::new();
+        if let Some(lw) = gowin_chipdb::lw::lw_desc(&db.dev.family) {
+            for sp in lw.spines {
+                let t = db.dev.tile(sp.x, sp.y);
+                let bits = [&t.clock_pips, &t.pips]
+                    .iter()
+                    .find_map(|tab| tab.get(&sp.dest).and_then(|m| m.get(&sp.src)))
+                    .ok_or_else(|| anyhow!("LW のスパイン X{}Y{}/{}/{} が DB にない", sp.x, sp.y, sp.dest, sp.src))?;
+                self.fuses.set(db, sp.x, sp.y, bits.iter().copied());
+                spine_bits.insert((sp.x, sp.y, sp.dest, sp.src), bits.clone());
+            }
+        }
+        for pip in pips {
+            // FF の D を SEL から取る: PIP のヒューズではなく、スライスの属性 REG(n%2)_SD = 0
+            if let (Some(d), Some(s)) = (pip.dest.strip_prefix("XD"), pip.src.strip_prefix("SEL"))
+                && d == s
+                && let Ok(i) = d.parse::<usize>()
+                && i < 6
+            {
+                self.slice(pip.x, pip.y, i / 2, [false, false], vec![(format!("REG{}_SD", i % 2), "0".into())]);
+                continue;
+            }
+            if let Some(bits) = spine_bits.get(&(pip.x, pip.y, pip.dest.clone(), pip.src.clone())) {
+                self.fuses.clear(db, pip.x, pip.y, bits.iter().copied());
+                continue;
+            }
+            let tile = db.dev.tile(pip.x, pip.y);
+            let hclk = db.dev.hclk_pips.get(&(pip.y as u32, pip.x as u32));
+            if let Some(h) = hclk
+                && let Some(srcs) = h.get(&pip.dest)
+                && let Some(bits) = srcs.get(&pip.src)
+            {
+                if pip.dest.starts_with("HCLK_BANK_OUT") || pip.dest.starts_with("HCLK_TO_IHCLK") {
+                    bail!("未対応の HCLK の PIP: X{}Y{}/{}/{}", pip.x, pip.y, pip.dest, pip.src);
+                }
+                self.fuses.set(db, pip.x, pip.y, bits.iter().copied());
+            } else if let Some(srcs) = tile.clock_pips.get(&pip.dest) {
+                if let Some(bits) = srcs.get(&pip.src) {
+                    self.fuses.set(db, pip.x, pip.y, bits.iter().copied());
+                }
+            } else {
+                let bits = tile
+                    .pips
+                    .get(&pip.dest)
+                    .and_then(|m| m.get(&pip.src))
+                    .ok_or_else(|| anyhow!("PIP が DB にない: X{}Y{}/{}/{}", pip.x, pip.y, pip.dest, pip.src))?;
+                self.fuses.set(db, pip.x, pip.y, bits.iter().copied());
+                // 指定した src のどれにもつながらないときに立てるヒューズ
+                for (srcs, bits) in tile.alonenode.get(&pip.dest).into_iter().flatten() {
+                    if !srcs.contains(&pip.src) {
+                        self.fuses.set(db, pip.x, pip.y, bits.iter().copied());
+                    }
+                }
+            }
+        }
+        for (x, y, w) in isolate {
+            let t = db.dev.tile(*x, *y);
+            let e = t.alonenode_6.get(w).ok_or_else(|| anyhow!("X{x}Y{y}/{w} が alonenode_6 にない"))?;
+            if e.len() != 1 {
+                bail!("X{x}Y{y}/{w} の alonenode_6 が 1 行でない");
+            }
+            self.fuses.set(db, *x, *y, e[0].1.iter().copied());
+        }
+        Ok(())
+    }
+
+    fn const_fuses(&mut self) {
+        let db = self.db;
+        for x in 0..db.dev.cols() {
+            for y in 0..db.dev.rows() {
+                if let Some(bits) = db.dev.const_fuses.get(&db.dev.ttyp(x, y)) {
+                    self.fuses.set(db, x, y, bits.iter().copied());
+                }
+            }
+        }
+    }
+
+    fn slice(&mut self, x: usize, y: usize, idx: usize, dff: [bool; 2], attrs: Vec<(String, String)>) {
+        let s = self.slices.entry((x, y, idx)).or_default();
+        s.has_dff[0] |= dff[0];
+        s.has_dff[1] |= dff[1];
+        s.attrs.extend(attrs);
+    }
+
+    /// 真理値表のビットが 0 の位置のヒューズを立てる。
+    fn lut_init(&mut self, c: &PlacedCell, init: &str, idx: usize) -> Result<()> {
+        let init = if init.len() > 16 { init[init.len() - 16..].to_string() } else { init.repeat(16 / init.len().max(1)) };
+        let tile = self.db.dev.tile(c.x, c.y);
+        let lut = tile.bels.get(&format!("LUT{idx}")).ok_or_else(|| anyhow!("LUT{idx} がタイルにない"))?;
+        let mut bits = Vec::new();
+        for (bitnum, ch) in init.chars().rev().enumerate() {
+            if ch == '0' {
+                bits.extend(lut.flags.get(&(bitnum as i64)).into_iter().flatten().copied());
+            }
+        }
+        self.fuses.set(self.db, c.x, c.y, bits);
+        Ok(())
+    }
+
+    fn place(&mut self, c: &PlacedCell, cells: &[PlacedCell]) -> Result<()> {
+        let t = c.typ.as_str();
+        match t {
+            "LUT1" | "LUT2" | "LUT3" | "LUT4" => {
+                let idx = c.idx_int()?;
+                let init = c.params.get("INIT").ok_or_else(|| anyhow!("INIT がない"))?.clone();
+                self.lut_init(c, &init, idx)?;
+                if idx < 6 {
+                    self.slice(c.x, c.y, idx / 2, [false, false], vec![]);
+                }
+            }
+            "MUX2_LUT5" | "MUX2_LUT6" | "MUX2_LUT7" | "MUX2_LUT8" => {}
+            // SSRAM（`get_RAM16SDP4_fuses`）。nextpnr はどの幅でも RAM16SDP4 の bel に置く。
+            // LUT0〜3 が記憶（INIT_0〜3）、スライス 0〜3 を SSRAM にし、スライス 2 で書き込みのクロックと WRE（LSR、反転）を選ぶ。
+            "RAM16SDP4" | "RAM16SDP2" | "RAM16SDP1" => {
+                for i in 0..4 {
+                    let init = c.params.get(&format!("INIT_{i}")).cloned().unwrap_or_else(|| "0".repeat(16));
+                    self.lut_init(c, &init, i)?;
+                    self.slice(c.x, c.y, i, [false, false], vec![("MODE".into(), "SSRAM".into())]);
+                }
+                let a = |x: &str, y: &str| (x.to_string(), y.to_string());
+                self.slice(
+                    c.x,
+                    c.y,
+                    2,
+                    [false, false],
+                    vec![a("LSRONMUX", "LSRMUX"), a("LSR_MUX_LSR", "INV"), a("CLKMUX_1", "UNKNOWN"), a("CLKMUX_CLK", "SIG")],
+                );
+            }
+            "ALU" => {
+                let idx = c.idx_int()?;
+                let raw = c.attrs.get("RAW_ALU_LUT").or_else(|| c.params.get("RAW_ALU_LUT")).filter(|s| !s.is_empty());
+                if let Some(init) = raw.cloned() {
+                    self.lut_init(c, &init, idx)?;
+                } else {
+                    let mode = c.params.get("ALU_MODE").ok_or_else(|| anyhow!("ALU_MODE がない"))?;
+                    let alu = self.db.dev.tile(c.x, c.y).bels.get(&format!("ALU{idx}")).ok_or_else(|| anyhow!("ALU{idx} がない"))?;
+                    let bits = match alu.modes.get(mode.as_str()).filter(|b| !b.is_empty()) {
+                        Some(b) => b,
+                        None => {
+                            let m = i64::from_str_radix(mode, 2).map_err(|_| anyhow!("ALU_MODE {mode} が不明"))?;
+                            alu.modes.get(&m.to_string()).ok_or_else(|| anyhow!("ALU_MODE {mode} が DB にない"))?
+                        }
+                    };
+                    self.fuses.set(self.db, c.x, c.y, bits.iter().copied());
+                }
+                self.slice(c.x, c.y, idx / 2, [false, false], vec![("MODE".into(), "ALU".into())]);
+            }
+            _ if t.starts_with("DFF") => self.dff(c)?,
+            "IBUF" | "OBUF" | "TBUF" | "IOBUF" => self.io(c, cells)?,
+            _ if iologic::is_io_ff(t) => {
+                if let Some(av) = iologic::io_ff_attrvals(self.db, c, cells)? {
+                    let table = format!("IOLOGIC{}", iologic::site(&c.idx));
+                    let b = self.db.shortval_fuses(self.db.dev.ttyp(c.x, c.y), &av, &table)?;
+                    self.fuses.set(self.db, c.x, c.y, b);
+                }
+            }
+            _ if iologic::is_iologic(t) => {
+                let main = match t {
+                    "IOLOGIC_DUMMY" => {
+                        let m = c.attrs.get("MAIN_CELL").ok_or_else(|| anyhow!("MAIN_CELL がない"))?;
+                        cells.iter().find(|x| &x.name == m).ok_or_else(|| anyhow!("本体のセル {m} がない"))?
+                    }
+                    _ => c,
+                };
+                let av = iologic::attrvals(self.db, c, main)?;
+                let table = format!("IOLOGIC{}", iologic::site(&c.idx));
+                let b = self.db.shortval_fuses(self.db.dev.ttyp(c.x, c.y), &av, &table)?;
+                self.fuses.set(self.db, c.x, c.y, b);
+            }
+            "CLKDIV" => {
+                let av = iologic::clkdiv_attrvals(self.db, self.series, c)?;
+                let b = self.db.shortval_fuses(self.db.dev.ttyp(c.x, c.y), &av, "HCLK")?;
+                self.fuses.set(self.db, c.x, c.y, b);
+            }
+            "GSR" => self.gsr()?,
+            "GW_JTAG" => self.jtag(c)?,
+            "BUFG" => {}
+            "rPLL" => {
+                let av = pll::attrvals(self.db, self.series, &c.params)?;
+                for (x, y) in pll::tiles(c.x, c.y) {
+                    let ttyp = self.db.dev.ttyp(x, y);
+                    if self.db.dev.shortval.get(&ttyp).is_some_and(|m| m.contains_key("PLL")) {
+                        let b = self.db.shortval_fuses(ttyp, &av, "PLL")?;
+                        self.fuses.set(self.db, x, y, b);
+                    }
+                }
+            }
+            _ if bsram::is_bsram(t) => {
+                let av = bsram::attrvals(self.db, c)?;
+                let table = format!("BSRAM_{t}");
+                for (x, y) in bsram::tiles(c.x, c.y) {
+                    let ttyp = self.db.dev.ttyp(x, y);
+                    if self.db.dev.shortval.get(&ttyp).is_some_and(|m| m.contains_key(&table)) {
+                        let b = self.db.shortval_fuses(ttyp, &av, &table)?;
+                        self.fuses.set(self.db, x, y, b);
+                    }
+                }
+            }
+            _ if dsp::is_dsp(t) => {
+                for (av, table) in dsp::attrvals(self.db, c)? {
+                    for (x, y) in dsp::tiles(c.x, c.y) {
+                        let ttyp = self.db.dev.ttyp(x, y);
+                        if self.db.dev.shortval.get(&ttyp).is_some_and(|m| m.contains_key(&table)) {
+                            let b = self.db.shortval_fuses(ttyp, &av, &table)?;
+                            self.fuses.set(self.db, x, y, b);
+                        }
+                    }
+                }
+            }
+            // DSP の前置加算器などの場所取り（ヒューズなし）
+            "DUMMY_CELL" => {}
+            _ => bail!("未対応のセル種別 {t}"),
+        }
+        Ok(())
+    }
+
+    fn dff(&mut self, c: &PlacedCell) -> Result<()> {
+        // DFF[N][R|S|C|P][E]
+        let mut rest = &c.typ[3..];
+        let neg = rest.starts_with('N');
+        if neg {
+            rest = &rest[1..];
+        }
+        let sr = rest.chars().next().filter(|ch| "RSCP".contains(*ch));
+        if sr.is_some() {
+            rest = &rest[1..];
+        }
+        let ce = rest == "E";
+        if !(rest.is_empty() || ce) {
+            bail!("未対応の FF {}", c.typ);
+        }
+        let idx = c.idx_int()?;
+        let a = |x: &str, y: &str| (x.to_string(), y.to_string());
+        let mut attrs = Vec::new();
+        if ce {
+            attrs.push(a("CEMUX_1", "UNKNOWN"));
+            attrs.push(a("CEMUX_CE", "SIG"));
+        } else {
+            attrs.push(a("CEMUX_1", "1"));
+        }
+        let set = matches!(sr, Some('S') | Some('P'));
+        attrs.push(a(&format!("REG{}_REGSET", idx % 2), if set { "SET" } else { "RESET" }));
+        if sr.is_some() {
+            attrs.push(a("LSRONMUX", "LSRMUX"));
+        }
+        if matches!(sr, Some('C') | Some('P')) {
+            attrs.push(a("SRMODE", "ASYNC"));
+        }
+        attrs.push(a("CLKMUX_CLK", if neg { "INV" } else { "SIG" }));
+        let latch = c.attrs.get("LATCH").is_some_and(|v| v.trim().chars().any(|ch| ch.is_ascii_digit() && ch != '0'));
+        attrs.push(a("REGMODE", if latch { "LATCH" } else { "FF" }));
+        self.slice(c.x, c.y, idx / 2, [idx % 2 == 0, idx % 2 == 1], attrs);
+        Ok(())
+    }
+
+    fn io(&mut self, c: &PlacedCell, cells: &[PlacedCell]) -> Result<()> {
+        let diff_type = c.params.get("DIFF_TYPE").cloned();
+        if let Some(dt) = &diff_type {
+            if !matches!(dt.as_str(), "ELVDS_OBUF" | "TLVDS_OBUF" | "ELVDS_IBUF" | "TLVDS_IBUF") {
+                bail!("差動 IO {dt} は未対応");
+            }
+            self.check_diff_placement(c, dt.starts_with("TLVDS"))?;
+        }
+        let mut attrs = BTreeMap::new();
+        let mut orig_io_type = None;
+        // 差動の N 側は、CST の属性（IO_TYPE など）を同じタイルの P 側から受け継ぐ（Gowin の公式ツールと同じ。
+        // nextpnr は P 側にしか付けない）。N 側に同じ属性があればそちらを使う
+        let p_side = (c.params.get("DIFF").map(|s| s.as_str()) == Some("N"))
+            .then(|| cells.iter().find(|p| p.x == c.x && p.y == c.y && p.params.get("DIFF").map(|s| s.as_str()) == Some("P")))
+            .flatten();
+        let inherited = p_side.into_iter().flat_map(|p| p.attrs.iter().filter(|(k, _)| k.starts_with('&')));
+        for (k, v) in inherited.chain(&c.attrs) {
+            let (k, v) = match k.strip_prefix('&') {
+                Some(kv) => {
+                    let mut it = kv.splitn(2, '=');
+                    (it.next().unwrap_or_default().to_string(), it.next().unwrap_or_default().to_string())
+                }
+                None => (k.clone(), v.clone()),
+            };
+            if k == "IO_TYPE" {
+                orig_io_type = Some(v.clone());
+            }
+            let k = match k.as_str() {
+                "SLEW_RATE" => "SLEWRATE".to_string(),
+                "PULL_MODE" => "PULLMODE".into(),
+                "OPEN_DRAIN" => "OPENDRAIN".into(),
+                "PCI_CLAMP" => "CLAMP".into(),
+                // TLVDS_IBUF のチップ内の終端（100 Ω）
+                "DIFF_RESISTOR" => "DIFFRESISTOR".into(),
+                _ => k,
+            };
+            attrs.insert(k, v);
+        }
+        if let Some(t) = attrs.get("IO_TYPE").cloned() {
+            attrs.insert("IO_TYPE".into(), io_type_alias(&t).to_string());
+        }
+        let bel = IoBel {
+            x: c.x,
+            y: c.y,
+            idx: c.idx.clone(),
+            name: c.name.clone(),
+            typ: c.typ.clone(),
+            attrs,
+            is_output: c.typ != "IBUF",
+            io_type_vccio: orig_io_type.as_deref().and_then(vcc_io),
+            diff_type,
+            // 擬似差動の N 側（ポートなし）は P 側の OEN のつながり
+            oen: c.params.get("NET_OEN").or_else(|| p_side.and_then(|p| p.params.get("NET_OEN"))).cloned(),
+            pseudo_diff: c.params.contains_key("PSEUDO_DIFF"),
+        };
+        let bank = self.db.dev.loc_bank(c.x, c.y).ok_or_else(|| anyhow!("X{}Y{} は IO でない", c.x, c.y))?;
+        self.banks.get_mut(&bank).ok_or_else(|| anyhow!("バンク {bank} がない"))?.add(bel)
+    }
+
+    /// 差動 IO のピンが合っているか（`check_elvds_placement`・`check_tlvds_placement`）。
+    fn check_diff_placement(&self, c: &PlacedCell, tlvds: bool) -> Result<()> {
+        let bel = self.db.dev.tile(c.x, c.y).bels.get(&format!("IOB{}", c.idx)).ok_or_else(|| anyhow!("IOB{} がない", c.idx))?;
+        if !bel.is_diff {
+            bail!("X{}Y{}/IOB{} は差動のピンでない", c.x, c.y, c.idx);
+        }
+        // ELVDS は真の LVDS のピンにも置ける（Gowin の公式ツールは置く。gowin_pack は拒む）。TLVDS は真の LVDS のピンだけ
+        if tlvds && !bel.is_true_lvds {
+            bail!("X{}Y{}/IOB{} は{}のピン", c.x, c.y, c.idx, if bel.is_true_lvds { "真の LVDS" } else { "エミュレーションの LVDS" });
+        }
+        if bel.is_diff_p != (c.params.get("DIFF").map(|s| s.as_str()) == Some("P")) {
+            bail!("X{}Y{}/IOB{}: P は IOBA、N は IOBB に置く", c.x, c.y, c.idx);
+        }
+        Ok(())
+    }
+
+    /// GW_JTAG: CFG の `JTAG_ER1`・`JTAG_ER2` を `USED` にし（gowin_pack の get_GW_JTAG_fuses）、
+    /// JTAG のピンを Gowin EDA と同じく IBUF（TMS・TCK・TDI）と OBUF（TDO。入力は配線しない）にする。
+    fn jtag(&mut self, c: &PlacedCell) -> Result<()> {
+        let db = self.db;
+        let mut av = HashSet::new();
+        for a in ["JTAG_ER1", "JTAG_ER2"] {
+            db.add_attr_val("CFG", "cfg", a, "USED", &mut av)?;
+        }
+        let b = db.shortval_fuses(db.dev.ttyp(c.x, c.y), &av, "CFG")?;
+        self.fuses.set(db, c.x, c.y, b);
+        let pads = db.dev.jtag.as_ref().map(|j| j.pads.clone()).unwrap_or_default();
+        for (f, loc) in pads {
+            let (x, y, idx) = db.dev.io_loc_to_xy(&loc)?;
+            let is_output = f == "TDO";
+            let bel = IoBel {
+                x,
+                y,
+                idx,
+                name: format!("$JTAG_{f}"),
+                typ: if is_output { "OBUF" } else { "IBUF" }.into(),
+                // 入力は属性なしで Gowin EDA と同じになる。出力は IO_TYPE がないと DRIVE などが立たない
+                attrs: if is_output { BTreeMap::from([("IO_TYPE".to_string(), "LVCMOS18".to_string())]) } else { BTreeMap::new() },
+                is_output,
+                io_type_vccio: None,
+                diff_type: None,
+                oen: None,
+                pseudo_diff: false,
+            };
+            let bank = db.dev.loc_bank(x, y).ok_or_else(|| anyhow!("{loc} は IO でない"))?;
+            self.banks.get_mut(&bank).ok_or_else(|| anyhow!("バンク {bank} がない"))?.add(bel)?;
+        }
+        Ok(())
+    }
+
+    fn gsr(&mut self) -> Result<()> {
+        let db = self.db;
+        let mut gsr_av = HashSet::new();
+        db.add_attr_val("GSR", "gsr", "GSRMODE", "ACTIVE_LOW", &mut gsr_av)?;
+        let mut cfg_av = HashSet::new();
+        for (a, v) in [("GSR", "USED"), ("GOE", "F0"), ("GSR", "F0"), ("DONE", "F0"), ("GWD", "F0")] {
+            db.add_attr_val("CFG", "cfg", a, v, &mut cfg_av)?;
+        }
+        for x in 0..db.dev.cols() {
+            for y in 0..db.dev.rows() {
+                let ttyp = db.dev.ttyp(x, y);
+                if self.series.gsr_ttypes().contains(&ttyp) {
+                    let b = db.shortval_fuses(ttyp, &gsr_av, "GSR")?;
+                    self.fuses.set(db, x, y, b);
+                }
+                if self.series.cfg_ttypes().contains(&ttyp) {
+                    let b = db.shortval_fuses(ttyp, &cfg_av, "CFG")?;
+                    self.fuses.set(db, x, y, b);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn final_fuses(&mut self, gpio_pins: &[String]) -> Result<()> {
+        let db = self.db;
+        // スライス
+        let mut defaults: HashMap<&str, HashSet<i64>> = HashMap::new();
+        for (name, a, v) in [
+            ("no_dff", "LSRONMUX", "0"),
+            ("no_dff", "CLKMUX_1", "1"),
+            ("no_dff", "REG0_REGSET", "RESET"),
+            ("no_dff", "REG1_REGSET", "RESET"),
+            ("no_dff0", "REG0_REGSET", "RESET"),
+            ("no_dff1", "REG1_REGSET", "RESET"),
+        ] {
+            db.add_attr_val("SLICE", "cls", a, v, defaults.entry(name).or_default())?;
+        }
+        let mut ssram = HashSet::new();
+        db.add_attr_val("SLICE", "cls", "MODE", "SSRAM", &mut ssram)?;
+        let mut ssram_defaults = HashSet::new();
+        for a in ["REG0_REGSET", "REG1_REGSET"] {
+            db.add_attr_val("SLICE", "cls", a, "UNKNOWN", &mut ssram_defaults)?;
+        }
+        for (&(x, y, idx), s) in &self.slices {
+            let mut av = HashSet::new();
+            for (a, v) in &s.attrs {
+                db.add_attr_val("SLICE", "cls", a, v, &mut av)?;
+            }
+            // gowin_pack は MODE=SSRAM の属性値（1 個目）があるかで見る
+            if ssram.iter().next().is_some_and(|c| av.contains(c)) {
+                av.extend(&ssram_defaults);
+            } else if !(s.has_dff[0] || s.has_dff[1]) {
+                av.extend(&defaults["no_dff"]);
+            } else {
+                if !s.has_dff[0] {
+                    av.extend(&defaults["no_dff0"]);
+                }
+                if !s.has_dff[1] {
+                    av.extend(&defaults["no_dff1"]);
+                }
+            }
+            let b = db.shortval_fuses(db.dev.ttyp(x, y), &av, &format!("CLS{idx}"))?;
+            self.fuses.set(db, x, y, b);
+        }
+
+        // IO バンクの既定値
+        // 差動入力の終端（DIFF_RESISTOR）があるバンク。分からないデバイスは調べない
+        let resistor_banks: Option<&[i64]> = match db.dev.family.as_str() {
+            "GW1N-9C" => Some(&[0]),
+            "GW2A-18" | "GW2A-18C" => Some(&[0, 1]),
+            _ => None,
+        };
+        for (&n, bank) in self.banks.iter_mut() {
+            if bank.bels.is_empty() {
+                continue;
+            }
+            if let Some(ok) = resistor_banks
+                && !ok.contains(&n)
+                && let Some(b) = bank.bels.iter().find(|b| b.attrs.get("DIFFRESISTOR").is_some_and(|v| v != "OFF"))
+            {
+                bail!("{}: バンク {n} には DIFF_RESISTOR がない（使えるバンクは {ok:?}）", b.name);
+            }
+            bank.check_vccio_conflict()?;
+            if bank.has_true_lvds_outputs {
+                bank.attrs.insert("LVDS_OUT".into(), "ON".into());
+            }
+            if !bank.attrs.contains_key("PULL_STRENGTH") {
+                bank.attrs.insert("PULL_STRENGTH".into(), GW1N_DEFAULT_PULL_STRENGTH.into());
+            }
+            // 電圧は、普通の IO の規格（なければ差動の規格）で決まる。gowin_pack は、差動出力があると 1.2 V に固定し、入力だけの
+            // バンクも既定の LVCMOS12 の 1.2 V にする
+            if bank.bank_vccio().is_none()
+                && let Some(t) = bank.io_type().map(|t| t.to_string())
+            {
+                bank.set_vccio_by_io_type(&t)?;
+            }
+            if let Some(d) = bank.diff.clone() {
+                match bank.bank_vccio() {
+                    // 普通の IO の電圧のほうが高いのは、公式ツールでも許される（LVCMOS33 と LVDS25 など）
+                    Some(v) if volts(v) < volts(&d.vccio) => {
+                        bail!("同じバンクのほかの IO の規格は {v} V だが、差動の IO には {} V が要る", d.vccio)
+                    }
+                    Some(_) => {}
+                    None => {
+                        bank.attrs.insert("BANK_VCCIO".into(), d.vccio);
+                    }
+                }
+                // 普通の出力がなく差動の出力があるバンクは、普通の入力の規格より差動の規格を優先する
+                if bank.io_type().is_none() || (bank.has_lvds_outputs && !bank.has_outputs) {
+                    bank.attrs.insert("IO_TYPE".into(), d.io_type);
+                }
+                // ELVDS の出力は普通の出力 2 本なので、電圧がぴったり合っていないといけない
+                let v = bank.bank_vccio().unwrap().to_string();
+                if let Some(need) = d.elvds_out.iter().find(|need| **need != v) {
+                    bail!("バンク {n} の VCCIO は {v} V だが、ELVDS の出力には {need} V が要る");
+                }
+            }
+            if bank.io_type().is_none() {
+                bank.attrs.insert("IO_TYPE".into(), DEFAULT_IO_TYPE.into());
+            }
+            if bank.bank_vccio().is_none() {
+                bank.set_vccio_by_io_type(DEFAULT_IO_TYPE)?;
+            }
+        }
+        for (n, bank) in self.banks.iter_mut() {
+            if bank.bels.is_empty() {
+                bank.attrs.insert("IO_TYPE".into(), DEFAULT_UNUSED_IO_TYPE.into());
+                bank.set_vccio_by_io_type(DEFAULT_UNUSED_IO_TYPE)?;
+            }
+            if self.locked.contains(n) {
+                match bank.bank_vccio() {
+                    Some(v) if v != "3.3" && !bank.bels.is_empty() => {
+                        bail!("バンク {n} の VCCIO は 3.3 V に固定されている（内蔵のポート）が、IO の規格は {v} V")
+                    }
+                    _ => {
+                        bank.attrs.insert("BANK_VCCIO".into(), "3.3".into());
+                    }
+                }
+            }
+        }
+
+        // 使っていない IO
+        for loc in &db.dev.io_cfg {
+            let (x, y, idx) = db.dev.io_loc_to_xy(loc)?;
+            let Some(bn) = db.dev.loc_bank(x, y) else { continue };
+            let bank = &self.banks[&bn];
+            if bank.bels.iter().any(|b| b.x == x && b.y == y && b.idx == idx) {
+                continue;
+            }
+            let mut av = HashSet::new();
+            db.add_attr_val("IOB", "iob", "IO_TYPE", bank.io_type().unwrap(), &mut av)?;
+            db.add_attr_val("IOB", "iob", "BANK_VCCIO", bank.bank_vccio().unwrap(), &mut av)?;
+            let b = db.longval_fuses(db.dev.ttyp(x, y), &av, &format!("IOB{idx}"))?;
+            self.fuses.set(db, x, y, b);
+        }
+
+        // バンク
+        for (&bn, bank) in &self.banks {
+            let mut av = HashSet::new();
+            for (a, v) in &bank.attrs {
+                db.add_attr_val("IOB", "iob", a, v, &mut av)?;
+            }
+            // 差動の IO があれば、ほかの IO で決まる規格に、差動の規格を重ねる（公式ツールと同じ）
+            if let Some(d) = &bank.diff {
+                db.add_attr_val("IOB", "iob", "IO_TYPE", &d.io_type, &mut av)?;
+                if d.terminated {
+                    db.add_attr_val("IOB", "iob", "IO_BANK", "I50", &mut av)?;
+                }
+            }
+            // SSTL・HSTL のバンク（出力だけのバンクも。DDR3 の SSTL15 で公式ツールと比べた）
+            if matches!(bank.io_type(), Some("SSTL" | "HSTL")) {
+                db.add_attr_val("IOB", "iob", "IO_BANK", "I50", &mut av)?;
+            }
+            let ttyp = db.dev.ttyp(bank.x, bank.y);
+            let mut b = db.bank_fuses(ttyp, &av, "BANK", bn)?;
+            b.extend(db.bank_io_fuses(ttyp, &av)?);
+            self.fuses.set(db, bank.x, bank.y, b);
+        }
+
+        // 使っている IO
+        for bank in self.banks.values() {
+            for bel in &bank.bels {
+                if let Some(dt) = &bel.diff_type {
+                    let av = diff_io_attrvals(db, bel, dt, bank.bank_vccio().unwrap())?;
+                    let b = db.longval_fuses(db.dev.ttyp(bel.x, bel.y), &av, &format!("IOB{}", bel.idx))?;
+                    self.fuses.set(db, bel.x, bel.y, b);
+                    continue;
+                }
+                // 擬似差動の出力（SSTL15D の OBUF）は、公式ツールでは TBUF と同じ既定値（ODMUX=TRIMUX、ODMUX_1 なし）に
+                // DIFFRESISTOR=OFF
+                let pseudo_out = bel.pseudo_diff && bel.typ == "OBUF";
+                let defaults: Vec<&(&str, &str)> = if pseudo_out {
+                    self.series.io_defaults("TBUF").chain(&[("DIFFRESISTOR", "OFF")]).collect()
+                } else {
+                    self.series.io_defaults(&bel.typ).collect()
+                };
+                let mut av = HashSet::new();
+                for &&(a, v) in &defaults {
+                    // GW1N の出力の SLEWRATE は、Gowin の公式ツールでは指定しても無視される（NOTE CT1146 "ignore SlewRate
+                    // setting"。ヒューズは FAST のまま）
+                    let ignore = bel.is_output && a == "SLEWRATE";
+                    let v = if ignore { v } else { bel.attrs.get(a).filter(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or(v) };
+                    // OEN が GND（いつも出す）の TBUF は、公式ツールでは OBUF と同じく ODMUX_1 = 1（gowin_pack は UNKNOWN）
+                    let v = if a == "ODMUX_1" && bel.oen.as_deref() == Some("GND") { "1" } else { v };
+                    if a == "SINGLERESISTOR" && v != "OFF" && matches!(bel.typ.as_str(), "IBUF" | "IOBUF") {
+                        db.add_attr_val("IOB", "iob", "DDR_DYNTERM", "ON", &mut av)?;
+                    }
+                    db.add_attr_val("IOB", "iob", a, v, &mut av)?;
+                }
+                let io_type = if bel.pseudo_diff {
+                    bel.attrs.get("IO_TYPE").cloned().unwrap_or_else(|| DEFAULT_IO_TYPE.into())
+                } else if bel.is_output || bank.has_outputs {
+                    bank.io_type().unwrap().to_string()
+                } else {
+                    bel.attrs.get("IO_TYPE").cloned().unwrap_or_else(|| DEFAULT_IO_TYPE.into())
+                };
+                db.add_attr_val("IOB", "iob", "IO_TYPE", &io_type, &mut av)?;
+                db.add_attr_val("IOB", "iob", "BANK_VCCIO", bank.bank_vccio().unwrap(), &mut av)?;
+                if bel.typ == "TBUF" && bel.oen.as_deref() == Some("INV") {
+                    db.add_attr_val("IOB", "iob", "TRIMUX_PADDT", "INV", &mut av)?;
+                }
+                if bel.typ == "TBUF" && bel.oen.as_deref() == Some("IOLOGIC") {
+                    db.add_attr_val("IOB", "iob", "TRI_MUX", "TMDDR", &mut av)?;
+                }
+                if bel.typ == "IOBUF" {
+                    // OEN のつながりで決まる設定（`set_iobuf_attrs`）
+                    let extra: &[(&str, &str)] = match bel.oen.as_deref() {
+                        // gowin_pack は ODMUX_1 = UNKNOWN だが、公式ツールは 1（上の TBUF と同じ）
+                        Some("GND") => &[("TRIMUX_PADDT", "SIG"), ("ODMUX_1", "1")],
+                        Some("VCC") => &[("TRIMUX_PADDT", "SIG"), ("ODMUX_1", "0")],
+                        // 反転の LUT を吸収した OEN（公式ツールと同じ。IO ロジックの TSMUX_TS=INV と同じヒューズ）
+                        Some("INV") => &[("TRIMUX_PADDT", "INV"), ("ODMUX_1", "UNKNOWN"), ("TO", "SIG")],
+                        // OSER の TX（IO ロジックの Q1）から（公式ツールの DDR3 の DQ・DQS と同じ）
+                        Some("IOLOGIC") => &[("TRI_MUX", "TMDDR")],
+                        Some(_) => &[("TRIMUX_PADDT", "SIG"), ("ODMUX_1", "UNKNOWN"), ("TO", "SIG")],
+                        None => &[("ODMUX_1", "1")],
+                    };
+                    for &(a, v) in extra {
+                        db.add_attr_val("IOB", "iob", a, v, &mut av)?;
+                    }
+                }
+                let b = db.longval_fuses(db.dev.ttyp(bel.x, bel.y), &av, &format!("IOB{}", bel.idx))?;
+                self.fuses.set(db, bel.x, bel.y, b);
+            }
+        }
+
+        // 兼用ピン: 普通の IO に使う種類だけ <種類>_AS_GPIO = YES（gowin_pack の --sspi_as_gpio などと同じ）
+        let mut av = HashSet::new();
+        for g in gpio_pins {
+            db.add_attr_val("CFG", "cfg", &format!("{g}_AS_GPIO"), "YES", &mut av)?;
+        }
+        for x in 0..db.dev.cols() {
+            for y in 0..db.dev.rows() {
+                let ttyp = db.dev.ttyp(x, y);
+                if self.series.cfg_ttypes().contains(&ttyp) {
+                    let b = db.shortval_fuses(ttyp, &av, "CFG")?;
+                    self.fuses.set(db, x, y, b);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+
+const ELVDS_OBUF_ATTRS: &[(&str, &str)] = &[
+    ("ODMUX_1", "0"),
+    ("PULLMODE", "NONE"),
+    ("SLEWRATE", "FAST"),
+    ("DRIVE", "8"),
+    ("HYSTERESIS", "NA"),
+    ("CLAMP", "OFF"),
+    ("SINGLERESISTOR", "OFF"),
+    ("LVDS_OUT", "OFF"),
+    ("DDR_DYNTERM", "NA"),
+    ("TO", "INV"),
+    ("PERSISTENT", "OFF"),
+    ("ODMUX", "TRIMUX"),
+    ("OPENDRAIN", "OFF"),
+    ("DIFFRESISTOR", "OFF"),
+];
+const TLVDS_OBUF_ATTRS: &[(&str, &str)] = &[
+    ("ODMUX_1", "UNKNOWN"),
+    ("PULLMODE", "NONE"),
+    ("SLEWRATE", "FAST"),
+    ("DRIVE", "0"),
+    ("HYSTERESIS", "NA"),
+    ("CLAMP", "OFF"),
+    ("DIFFRESISTOR", "OFF"),
+    ("SINGLERESISTOR", "NA"),
+    ("DDR_DYNTERM", "NA"),
+    ("TO", "INV"),
+    ("PERSISTENT", "OFF"),
+    ("ODMUX", "TRIMUX"),
+    ("OPENDRAIN", "OFF"),
+];
+const ELVDS_IBUF_ATTRS: &[(&str, &str)] = &[
+    ("PADDI", "PADDI"),
+    ("HYSTERESIS", "NA"),
+    ("SLEWRATE", "SLOW"),
+    ("ODMUX_1", "UNKNOWN"),
+    ("DRIVE", "0"),
+    ("CLAMP", "OFF"),
+    ("OPENDRAIN", "OFF"),
+    ("DIFFRESISTOR", "OFF"),
+    ("VREF", "OFF"),
+    ("LVDS_OUT", "OFF"),
+];
+const TLVDS_IBUF_ATTRS: &[(&str, &str)] = &[
+    ("PADDI", "PADDI"),
+    ("HYSTERESIS", "NA"),
+    ("SLEWRATE", "SLOW"),
+    ("ODMUX_1", "UNKNOWN"),
+    ("PULLMODE", "NONE"),
+    ("DRIVE", "0"),
+    ("CLAMP", "OFF"),
+    ("OPENDRAIN", "OFF"),
+    ("DIFFRESISTOR", "OFF"),
+    ("VREF", "OFF"),
+    ("LVDS_OUT", "OFF"),
+];
+
+/// 差動 IO の 1 ピンの属性値（`process_ELVDS_OBUF` など）。入力の設定は Gowin の公式ツールに合わせてあり、gowin_pack とは違う。
+fn diff_io_attrvals(db: &ChipDb, bel: &IoBel, dt: &str, bank_vccio: &str) -> Result<HashSet<i64>> {
+    let (defaults, force, default_io_type): (&[(&str, &str)], &[(&str, &str)], &str) = match dt {
+        "ELVDS_OBUF" => (ELVDS_OBUF_ATTRS, &[], "LVDS25E"),
+        "TLVDS_OBUF" => (TLVDS_OBUF_ATTRS, &[("DRIVE", "0")], "LVDS25"),
+        "ELVDS_IBUF" => (ELVDS_IBUF_ATTRS, &[], "LVDS25E"),
+        "TLVDS_IBUF" => (TLVDS_IBUF_ATTRS, &[], "LVDS25"),
+        _ => bail!("差動 IO {dt} は未対応"),
+    };
+    let mut av = HashSet::new();
+    let io_type = bel.attrs.get("IO_TYPE").map(|s| s.as_str()).unwrap_or(default_io_type);
+    for &(a, v) in defaults {
+        if force.iter().any(|(f, _)| *f == a) {
+            continue;
+        }
+        // 差動入力の N 側には DRIVE を入れない（gowin_pack は P 側と同じ 0）
+        if a == "DRIVE" && dt.ends_with("IBUF") && bel.idx == "B" {
+            continue;
+        }
+        // エミュレーションの LVDS の駆動の既定は、Gowin の公式ツールでは BLVDS25E・MLVDS25E・LVPECL33E が 16、
+        // ほか（LVDS25E・RSDS25E・LVCMOSxxD）は 8
+        let v = if dt == "ELVDS_OBUF" && a == "DRIVE" && matches!(io_type, "BLVDS_E" | "MLVDS_E" | "LVPECL33E") { "16" } else { v };
+        let v = bel.attrs.get(a).filter(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or(v);
+        db.add_attr_val("IOB", "iob", a, v, &mut av)?;
+    }
+    for &(a, v) in force {
+        db.add_attr_val("IOB", "iob", a, v, &mut av)?;
+    }
+    // エミュレーションの LVDS の出力は、Gowin の公式ツールでは規格によらず IO_TYPE=LVCMOS_D になる
+    // （LVDS25E・RSDS25E・BLVDS25E・MLVDS25E・LVPECL33E・LVCMOSxxD で確かめた。電圧と駆動だけが違う）
+    let fuse_io_type = if dt == "ELVDS_OBUF" { "LVCMOS_D" } else { io_type };
+    db.add_attr_val("IOB", "iob", "IO_TYPE", fuse_io_type, &mut av)?;
+    if dt.ends_with("OBUF") {
+        // 出力の BANK_VCCIO は IO 規格の電圧（gowin_pack は 1.2 V に固定する）
+        let v = match bel.attrs.get("IO_TYPE") {
+            Some(_) => bel.io_type_vccio,
+            None => vcc_io(default_io_type),
+        };
+        let v = v.ok_or_else(|| anyhow!("IO 規格 {io_type} の VCCIO が不明"))?;
+        db.add_attr_val("IOB", "iob", "BANK_VCCIO", v, &mut av)?;
+    }
+    match dt {
+        "TLVDS_OBUF" if bel.idx == "A" => db.add_attr_val("IOB", "iob", "LVDS_OUT", "ON", &mut av)?,
+        "ELVDS_IBUF" => {
+            // PULL_MODE の指定は P 側だけに効く（gowin_pack は指定を見ない）
+            let pull = bel.attrs.get("PULLMODE").map_or("UP", |s| s.as_str());
+            db.add_attr_val("IOB", "iob", "PULLMODE", if bel.idx == "A" { pull } else { "NONE" }, &mut av)?;
+            if bel.idx == "A" {
+                db.add_attr_val("IOB", "iob", "BANK_VCCIO", bank_vccio, &mut av)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(av)
+}
+
+
+/// ネットリストの JSON からビットストリーム（`.fs` の文字列）まで。
+pub fn generate(db: &ChipDb, pnr_json: &serde_json::Value) -> Result<String> {
+    let pnr = PnrNetlist::parse(pnr_json)?;
+    let f = pack(db, &pnr)?;
+    Ok(write_fs(&f.bits, &f.bsram_init, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0))
+}

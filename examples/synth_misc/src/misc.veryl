@@ -1,0 +1,64 @@
+/// 合成の各経路を通すためのテスト用デザイン（実機用ではない）。
+module Acc #(
+    param W: u32 = 8,
+) (
+    i_clk : input  clock     ,
+    i_rst : input  reset     ,
+    i_en  : input  logic     ,
+    i_x   : input  logic<W>  ,
+    o_acc : output logic<W>  ,
+) {
+    var acc: logic<W>;
+    always_ff {
+        if_reset {
+            acc = 8'h5a;
+        } else if i_en {
+            acc = acc - i_x;
+        }
+    }
+    assign o_acc = acc;
+}
+
+module Top (
+    i_clk  : input  'a clock          ,
+    i_clk_n: input  'b clock_negedge  ,
+    i_rst  : input  'a reset          ,
+    i_a    : input  'a signed logic<6>,
+    i_b    : input  'a signed logic<6>,
+    i_sel  : input  'a logic<2>       ,
+    i_en   : input  'a logic          ,
+    o_lt   : output 'a logic          ,
+    o_ge_u : output 'a logic          ,
+    o_mux  : output 'a logic<6>       ,
+    o_red  : output 'a logic<3>       ,
+    o_acc  : output 'a logic<8>       ,
+    o_neg  : output 'b logic<4>       ,
+) {
+    assign o_lt   = i_a <: i_b;
+    assign o_ge_u = i_a as 6 >= i_b as 6;
+
+    always_comb {
+        case i_sel {
+            2'd0   : o_mux = i_a + i_b;
+            2'd1   : o_mux = i_a ^ i_b;
+            2'd2   : o_mux = {i_a[2:0], i_b[5:3]} << 1;
+            default: o_mux = ~i_a;
+        }
+    }
+
+    assign o_red = {&i_a, |i_b, ^(i_a & i_b)};
+
+    inst u_acc: Acc (
+        i_clk                         ,
+        i_rst                         ,
+        i_en                          ,
+        i_x  : {2'b00, i_a as 6}      ,
+        o_acc                         ,
+    );
+
+    var neg: 'b logic<4>;
+    always_ff (i_clk_n) {
+        neg = neg + 4'd3;
+    }
+    assign o_neg = neg;
+}

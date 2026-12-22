@@ -1,0 +1,159 @@
+/// Gowin の DSP の MULTALU18X18 のラッパー（GW1N/GW2A。UG287）。18x18 の乗算と 54 ビットの加減算を 1 つのマクロ（DSP の半分）で行う。
+/// MULTALU18X18_MODE:
+/// - 0: DOUT = ACC ± A*B ± C（B_ADD_SUB = 1 で積を、C_ADD_SUB = 1 で C を引く。ACC は ACCLOAD = 1 のとき出力のレジスタの値、
+///   0 のとき 0。累算は OUT_REG = 1 で使う）
+/// - 1: DOUT = ACC ± A*B + CASI（B_ADD_SUB = 1 で引く。ACC はモード 0 と同じ）
+/// - 2: DOUT = A*B ± D + CASI（B_ADD_SUB = 1 で D を引く。D は DSIGN で符号拡張。DSIGN は BSIGN と同じにする）
+/// ASIGN・BSIGN・DSIGN は A・B・D が符号付きか。C は 0 で広げる。*REG はその入力・段にレジスタを入れるか（CE・CLK・RESET を共有する）。
+/// 演算子の鎖（CASI・CASO）はこのラッパーでは出さない（中では 0 につなぐ。3 つ以上の積の和は合成が鎖でつなぐ）。注意: モード 1・2 は実機で、
+/// 鎖で前にあるマクロ（同じ行の左隣）が累算のとき、その出力が CASI として足される。veryl-gowin の配置はその並びを避ける。
+/// ACCLOAD_REG0・1 を使うと、レジスタが埋まるまでの最初の 1〜2 歩は Gowin のシミュレーションモデルと結果が違う（実機）。
+/// 積と和の式（`a * b + c`、`acc += a * b`）は合成でこのセルになるので、ふつうは直接置かなくてよい。
+pub module MULTALU18X18 #(
+    param AREG             : bit    = 0     ,
+    param BREG             : bit    = 0     ,
+    param CREG             : bit    = 0     ,
+    param DREG             : bit    = 0     ,
+    param DSIGN_REG        : bit    = 0     ,
+    param ASIGN_REG        : bit    = 0     ,
+    param BSIGN_REG        : bit    = 0     ,
+    param ACCLOAD_REG0     : bit    = 0     ,
+    param ACCLOAD_REG1     : bit    = 0     ,
+    param PIPE_REG         : bit    = 0     ,
+    param OUT_REG          : bit    = 0     ,
+    param B_ADD_SUB        : bit    = 0     ,
+    param C_ADD_SUB        : bit    = 0     ,
+    param MULTALU18X18_MODE: u32    = 0     ,
+    param MULT_RESET_MODE  : string = "SYNC",
+) (
+    A      : input  logic<18>,
+    B      : input  logic<18>,
+    C      : input  logic<54>,
+    D      : input  logic<54>,
+    ASIGN  : input  logic    ,
+    BSIGN  : input  logic    ,
+    DSIGN  : input  logic    ,
+    ACCLOAD: input  logic    ,
+    CE     : input  logic    ,
+    CLK    : input  clock    ,
+    RESET  : input  logic    ,
+    DOUT   : output logic<54>,
+) {
+    inst u_prim: $sv::MULTALU18X18 #(
+        AREG               ,
+        BREG               ,
+        CREG               ,
+        DREG               ,
+        DSIGN_REG          ,
+        ASIGN_REG          ,
+        BSIGN_REG          ,
+        ACCLOAD_REG0       ,
+        ACCLOAD_REG1       ,
+        PIPE_REG           ,
+        OUT_REG            ,
+        B_ADD_SUB          ,
+        C_ADD_SUB          ,
+        MULTALU18X18_MODE  ,
+        MULT_RESET_MODE    ,
+    ) (
+        A         ,
+        B         ,
+        C         ,
+        D         ,
+        ASIGN     ,
+        BSIGN     ,
+        DSIGN     ,
+        ACCLOAD   ,
+        CE        ,
+        CLK       ,
+        RESET     ,
+        CASI   : 0,
+        DOUT      ,
+        CASO   : _,
+    );
+}
+
+/// Gowin の DSP の MULTADDALU18X18 のラッパー（GW1N/GW2A。UG287）。2 つの 18x18 の積の和（差）と 54 ビットの加減算を
+/// 1 つのマクロ（DSP の半分）で行う。MULTADDALU18X18_MODE:
+/// - 0: DOUT = A0*B0 ± A1*B1 ± C（B_ADD_SUB = 1 で 2 つ目の積を引く、C_ADD_SUB = 1 で C を引く）
+/// - 1: DOUT = ACC + A0*B0 ± A1*B1（ACC は ACCLOAD = 1 のとき出力のレジスタの値、0 のとき 0。OUT_REG = 1 で使う）
+/// - 2: DOUT = A0*B0 ± A1*B1 + CASI（CASI は MULTALU18X18 の注意と同じ）
+/// ASIGN・BSIGN の bit k は Ak・Bk が符号付きか。ASEL・BSEL（シフトの経路の選択）と演算子の鎖（SIA・SIB・SOA・SOB・
+/// CASI・CASO）は veryl-gowin が対応していないので出さない（中では 0 につなぐ）。
+pub module MULTADDALU18X18 #(
+    param A0REG               : bit    = 0     ,
+    param A1REG               : bit    = 0     ,
+    param B0REG               : bit    = 0     ,
+    param B1REG               : bit    = 0     ,
+    param CREG                : bit    = 0     ,
+    param PIPE0_REG           : bit    = 0     ,
+    param PIPE1_REG           : bit    = 0     ,
+    param OUT_REG             : bit    = 0     ,
+    param ASIGN0_REG          : bit    = 0     ,
+    param ASIGN1_REG          : bit    = 0     ,
+    param ACCLOAD_REG0        : bit    = 0     ,
+    param ACCLOAD_REG1        : bit    = 0     ,
+    param BSIGN0_REG          : bit    = 0     ,
+    param BSIGN1_REG          : bit    = 0     ,
+    param SOA_REG             : bit    = 0     ,
+    param B_ADD_SUB           : bit    = 0     ,
+    param C_ADD_SUB           : bit    = 0     ,
+    param MULTADDALU18X18_MODE: u32    = 0     ,
+    param MULT_RESET_MODE     : string = "SYNC",
+) (
+    A0     : input  logic<18>,
+    B0     : input  logic<18>,
+    A1     : input  logic<18>,
+    B1     : input  logic<18>,
+    C      : input  logic<54>,
+    ASIGN  : input  logic<2> ,
+    BSIGN  : input  logic<2> ,
+    ACCLOAD: input  logic    ,
+    CE     : input  logic    ,
+    CLK    : input  clock    ,
+    RESET  : input  logic    ,
+    DOUT   : output logic<54>,
+) {
+    inst u_prim: $sv::MULTADDALU18X18 #(
+        A0REG                 ,
+        A1REG                 ,
+        B0REG                 ,
+        B1REG                 ,
+        CREG                  ,
+        PIPE0_REG             ,
+        PIPE1_REG             ,
+        OUT_REG               ,
+        ASIGN0_REG            ,
+        ASIGN1_REG            ,
+        ACCLOAD_REG0          ,
+        ACCLOAD_REG1          ,
+        BSIGN0_REG            ,
+        BSIGN1_REG            ,
+        SOA_REG               ,
+        B_ADD_SUB             ,
+        C_ADD_SUB             ,
+        MULTADDALU18X18_MODE  ,
+        MULT_RESET_MODE       ,
+    ) (
+        A0        ,
+        B0        ,
+        A1        ,
+        B1        ,
+        C         ,
+        ASIGN     ,
+        BSIGN     ,
+        ASEL   : 0,
+        BSEL   : 0,
+        SIA    : 0,
+        SIB    : 0,
+        ACCLOAD   ,
+        CE        ,
+        CLK       ,
+        RESET     ,
+        CASI   : 0,
+        DOUT      ,
+        CASO   : _,
+        SOA    : _,
+        SOB    : _,
+    );
+}

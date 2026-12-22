@@ -1,0 +1,61 @@
+/// SystemVerilog の IP のラッパー。プリミティブのラッパーと同じく、本体は `$sv::<IP>` のインスタンス 1 個だけ。
+/// veryl-gowin は `[metadata.gowin] sv_sources` のファイルにあるモジュールを Yosys で合成して取り込む。
+
+/// CRC-8（ip/crc8.v）
+pub module crc8 #(
+    param POLY: bit<8> = 8'h07,
+    param INIT: bit<8> = 8'h00,
+) (
+    clk  : input  clock          ,
+    rst_n: input  reset_async_low,
+    en   : input  logic          ,
+    din  : input  logic<8>       ,
+    crc  : output logic<8>       ,
+) {
+    inst u_ip: $sv::crc8 #(
+        POLY,
+        INIT,
+    ) (
+        clk  ,
+        rst_n,
+        en   ,
+        din  ,
+        crc  ,
+    );
+}
+
+/// 1 のビットの数（ip/popcount.v）。W = 32 のとき出力は 6 ビット
+pub module popcount #(
+    param W: u32 = 32,
+) (
+    a: input  logic<W>,
+    n: output logic<6>,
+) {
+    inst u_ip: $sv::popcount #(
+        W,
+    ) (
+        a,
+        n,
+    );
+}
+
+/// 遅延線（ip/delay_line.v）。dout は din の 2**AW + 1 クロック前の値
+pub module delay_line #(
+    param W : u32 = 16,
+    param AW: u32 = 9 ,
+) (
+    clk  : input  clock          ,
+    rst_n: input  reset_async_low,
+    din  : input  logic<W>       ,
+    dout : output logic<W>       ,
+) {
+    inst u_ip: $sv::delay_line #(
+        W ,
+        AW,
+    ) (
+        clk  ,
+        rst_n,
+        din  ,
+        dout ,
+    );
+}

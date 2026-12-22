@@ -1,0 +1,17 @@
+module Top (
+    en: input  logic   ,
+    s0: input  logic   ,
+    s1: input  logic   ,
+    d : input  logic<4>,
+    a : inout  tri logic<4>,
+    b : inout  tri logic<2>,
+    c : inout  tri logic,
+    t : output tri logic<2>,
+    u : output logic<4>,
+) {
+    assign a = if en ? d : 'z;
+    assign b = {d[0], 1'bz};
+    assign c = if s0 ? d[0] : if s1 ? 'z : d[1];
+    assign t = if en ? d[1:0] : 'z;
+    assign u = a ^ {b, c, 1'b0};
+}

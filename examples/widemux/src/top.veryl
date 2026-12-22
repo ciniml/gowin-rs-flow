@@ -1,0 +1,48 @@
+/// MUX2_LUT5〜8 を通すためのテスト用デザイン（実機用ではない）。
+module Top (
+    i_clk  : input  clock          ,
+    i_rst_n: input  reset_async_low,
+    i_d    : input  logic          ,
+    i_sel  : input  logic<5>       ,
+    o_m4   : output logic          ,
+    o_m8   : output logic          ,
+    o_m16  : output logic          ,
+    o_m32  : output logic          ,
+    o_q16  : output logic          ,
+    o_sh   : output logic<4>       ,
+    o_part : output logic<3>       ,
+) {
+    var sh: logic<32>;
+    var q : logic    ;
+
+    var m4 : logic;
+    var m8 : logic;
+    var m16: logic;
+    var m32: logic;
+
+    always_comb {
+        m4  = sh[i_sel[1:0]];
+        m8  = sh[i_sel[2:0]];
+        m16 = sh[i_sel[3:0]];
+        m32 = sh[i_sel];
+    }
+
+    always_ff {
+        if_reset {
+            sh = 0;
+            q  = 0;
+        } else {
+            sh = {sh[30:0], i_d};
+            q  = m16 ^ m4;
+        }
+    }
+
+    assign o_sh   = (sh[7:0] >> i_sel[3:0]) as 4 ^ (sh[7:4] << i_sel[1:0]);
+    assign o_part = sh[i_sel[3:0]+:3];
+
+    assign o_m4  = m4;
+    assign o_m8  = m8;
+    assign o_m16 = m16;
+    assign o_m32 = m32;
+    assign o_q16 = q;
+}

@@ -1,0 +1,13 @@
+[package]
+name = "gowin-chipdb"
+description = "Apicula のチップ DB（msgpack.xz）と属性 ID 表をインストール先から読み込む"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rmpv.workspace = true
+lzma-rs.workspace = true
+regex.workspace = true

@@ -1,0 +1,17 @@
+/target
+build/
+*.fs
+# veryl build の生成物
+examples/*/dependencies/
+examples/*/.build/
+examples/*/*.f
+lib/*/dependencies/
+lib/*/.build/
+lib/*/*.f
+# Gowin の公式ツールの生成物
+scripts/hw_bsram_be/build_*/
+__pycache__/
+# 3 ステートの試験の veryl build の生成物
+scripts/test_tristate/*.f
+scripts/test_tristate/.build/
+scripts/test_tristate/dependencies/

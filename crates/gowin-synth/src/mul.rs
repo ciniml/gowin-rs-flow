@@ -1,0 +1,417 @@
+//! 乗算（WIR の `Mul`）を DSP の乗算器（MULT9X9・MULT18X18）か、部分積の加算（LUT と ALU で作る乗算器）にする。
+//!
+//! `Mul(a, b)` は幅 w の積の下位 w ビット（入力は w ビットに拡張済み）。
+//!
+//! **DSP**: 入力の上位ビットが定数 0（ゼロ拡張）か、あるビットの写し（符号拡張）かを見て、それぞれの入力の
+//! 「意味のある幅」と符号の有無を求める。両方が 9 ビット以下なら MULT9X9、18 ビット以下なら MULT18X18 にする
+//! （ASIGN・BSIGN で符号の有無を与える。Yosys の `synth_gowin` と同じく SIA・SIB・SEL は使わない。前後の FF は後の
+//! [`crate::dspreg`] で乗算器の中のレジスタに取り込む）。
+//! 積が DSP の出力（18・36 ビット）より広ければ、上位は符号拡張（どちらかが符号付き）か 0。
+//! 18 ビットより広い入力は 18 ビットずつの切れ端に分ける（下位の切れ端は符号なし、最上位の切れ端だけ入力の符号に従う）。
+//! 切れ端の組ごとに DSP で積を作り、位置をずらして `Add` で足す。積の下位 w ビットに効かない組（位置が w 以上）は作らない。
+//! ただし両方が 36 ビット以下で切れ端の組がすべて要るなら、36 ビットの乗算器 1 個にする（[`wide_prim`]。Gowin EDA と同じ）:
+//! 両方 18 ビットより広ければ MULT36X36、片方が 18 ビット以下なら MULTALU36X18（モード 0、C = 0）。
+//! 必要な DSP の枠が足りなければ、その乗算は全部を部分積の加算にする。
+//! 小さい乗算（大きい方の幅が `dsp_min_width` 未満）、0 でないビットが 2 個以下の定数を掛けるもの、DSP が足りないときは
+//! 部分積の加算にする。
+//!
+//! **部分積の加算**: b のビットごとに部分積 `(a << i) & b[i]` を作り、順に足す。
+//! - 定数 0 のビットの部分積は作らない。定数 1 のビットの部分積は a をずらしたもの（定数倍はシフトと加算になる）
+//! - a の上位の定数 0 のビット（ゼロ拡張）は部分積の幅に入れない。累積値も「この位置より上は 0」を覚えておき、
+//!   加算の幅を必要なだけ（桁上がりの 1 ビットを含む）にする
+//! - 0 でないビットが少ない方を b にする
+//!
+//! 部分積の加算は WIR の `Add`（後の [`crate::arith`] で ALU のキャリーチェーンになる）と `And` で作る。
+//!
+//! **前置加算器**（[`padd_mul`]）: `(p ± q) * z` で、和（差）が 9・18 ビットに収まり z も同じ幅に収まるなら、DSP の前置加算器
+//! （PADD9・PADD18）の出力を乗算器の A にする（Gowin EDA と同じ）。和はその幅で折り返さない値でなければならないので、
+//! p・q の意味のある幅から和の取りうる範囲を求め、収まる幅を選ぶ（負になりうるなら乗算器の A を符号付きにする）。
+//! `p ± q` の使い道がこの乗算だけのときだけ。配置で前置加算器と乗算器を 1 つの枠にまとめる（`gowin-place` の dsp.rs）。
+
+use std::collections::{BTreeMap, HashMap};
+
+use wir::{CellId, CellKind, Design, Net, Value};
+
+use crate::SynthOptions;
+
+/// DSP の残り。配置（`gowin-place` の dsp.rs）で置けるかを、マクロ（DSP の半分、9x9 の枠 4 つ）の単位で数える:
+/// MULT36X36 はサイト（マクロ 2 つ）を丸ごと、MULTALU36X18 はマクロを丸ごと使い、MULT18X18 は 2 個、MULT9X9 は 4 個で
+/// 1 マクロ（1 つのマクロに 9 ビットと 18 ビットを混ぜない）。配置は MULT36X36 を先に左のサイトから置き、残りのマクロは
+/// 続いているので、マクロの数が足りれば置ける（隣り合う 9x9 の制御の共有、CE・CLK の数、鎖の向きの制約は数えない）。
+pub(crate) struct Budget {
+    /// 乗算器に使えるマクロの数（積和で使った分を除く）。
+    macros: usize,
+    n36: usize,
+    nmac: usize,
+    n18: usize,
+    n9: usize,
+}
+
+impl Budget {
+    /// 乗算器を足しても置けるなら足す。
+    fn take(&mut self, n36: usize, nmac: usize, n18: usize, n9: usize) -> bool {
+        let (a, b, c, e) = (self.n36 + n36, self.nmac + nmac, self.n18 + n18, self.n9 + n9);
+        if 2 * a + b + c.div_ceil(2) + e.div_ceil(4) > self.macros {
+            return false;
+        }
+        (self.n36, self.nmac, self.n18, self.n9) = (a, b, c, e);
+        true
+    }
+}
+
+/// `used`: 先に積和（[`crate::muladd`]）で使った 9x9 の枠の数（マクロを丸ごと使うので 4 の倍数）。
+pub fn map_mul(d: &mut Design, opts: &SynthOptions, used: usize) {
+    let mut replace: HashMap<Net, Net> = HashMap::new();
+    let mut slots = Budget { macros: if opts.dsp { opts.dsp_mult9_slots.saturating_sub(used) / 4 } else { 0 }, n36: 0, nmac: 0, n18: 0, n9: 0 };
+    let refs = ref_counts(d);
+    for i in 0..d.cells.len() {
+        let id = CellId(i as u32);
+        let CellKind::Mul(a, b) = d.cells[i].kind.clone() else { continue };
+        let p = match padd_mul(d, &refs, &a, &b, opts, &mut slots, i).or_else(|| dsp_mul(d, &a, &b, opts, &mut slots, i)) {
+            Some(p) => p,
+            None => soft_mul(d, &a, &b),
+        };
+        for (k, n) in p.iter().enumerate() {
+            replace.insert(Net::Cell(id, k as u32), *n);
+        }
+    }
+    d.map_all_nets(|n| *replace.get(&n).unwrap_or(&n));
+}
+
+/// 入力の意味のある幅と符号の有無: ゼロ拡張なら (幅, false)、符号拡張なら (幅, true)。狭い方を選ぶ。
+pub(crate) fn operand_shape(v: &Value) -> (usize, bool) {
+    let w = v.width();
+    let zw = sig_width(v);
+    // 最上位から同じネットが続く範囲の下端 k（v[k-1..w] がすべて同じ）。符号付きの幅は k
+    let top = v.bit(w - 1);
+    let mut k = w;
+    while k > 1 && v.bit(k - 2) == top {
+        k -= 1;
+    }
+    if top == Net::Zero || zw <= k { (zw, false) } else { (k, true) }
+}
+
+fn dsp_mul(d: &mut Design, a: &Value, b: &Value, opts: &SynthOptions, slots: &mut Budget, n: usize) -> Option<Vec<Net>> {
+    let w = a.width();
+    if w == 0 {
+        return None;
+    }
+    let (na, sa) = operand_shape(a);
+    let (nb, sb) = operand_shape(b);
+    if na == 0 || nb == 0 || na.max(nb) < opts.dsp_min_width {
+        return None;
+    }
+    // 定数を掛けるもので 0 でないビットが少なければシフトと加算の方が安い
+    let few = |v: &Value| v.is_const() && nonzero_bits(v) <= 2;
+    if few(a) || few(b) {
+        return None;
+    }
+    // 18 ビットずつの切れ端（下位は符号なし、最上位だけ入力の符号に従う）。積の下位 w ビットに効く組だけ作る
+    let la = limbs(a, na, sa);
+    let lb = limbs(b, nb, sb);
+    let mut pairs = Vec::new();
+    for (i, (va, ra)) in la.iter().enumerate() {
+        for (j, (vb, rb)) in lb.iter().enumerate() {
+            let off = LIMB * (i + j);
+            if off < w {
+                pairs.push((off, va, *ra, vb, *rb));
+            }
+        }
+    }
+    // 36 ビットまでの入力で、切れ端の組がすべて要るなら、DSP の 36 ビットの乗算器 1 個にする（Gowin EDA と同じ。論理の加算器が
+    // 要らない）: 36x36 は MULT36X36（72 ビット、DSP 1 個 = 8 枠）、36x18 は MULTALU36X18（54 ビット、マクロ 1 個 = 4 枠）
+    let wide = na <= 2 * LIMB && nb <= 2 * LIMB && la.len() * lb.len() == pairs.len() && la.len().max(lb.len()) == 2;
+    let ok = if wide {
+        if la.len() == 2 && lb.len() == 2 { slots.take(1, 0, 0, 0) } else { slots.take(0, 1, 0, 0) }
+    } else {
+        let n9 = pairs.iter().filter(|(_, va, _, vb, _)| va.width() <= 9 && vb.width() <= 9).count();
+        slots.take(0, 0, pairs.len() - n9, n9)
+    };
+    if !ok {
+        return None;
+    }
+    if wide {
+        let p = wide_prim(d, a, na, sa, b, nb, sb, format!("$mul{n}"));
+        let fill = if sa || sb { p[p.len() - 1] } else { Net::Zero };
+        return Some((0..w).map(|i| if i < p.len() { p[i] } else { fill }).collect());
+    }
+    let mut acc: Option<Vec<Net>> = None;
+    for (k, (off, va, ra, vb, rb)) in pairs.into_iter().enumerate() {
+        let p = dsp_prim(d, va, ra, vb, rb, if k == 0 { format!("$mul{n}") } else { format!("$mul{n}_{k}") });
+        // 位置 off から上の w - off ビットに拡張（どちらかが符号付きなら積は符号付き）
+        let fill = if ra || rb { p[p.len() - 1] } else { Net::Zero };
+        let pp: Vec<Net> = (0..w - off).map(|i| if i < p.len() { p[i] } else { fill }).collect();
+        acc = Some(match acc {
+            None => {
+                let mut v = vec![Net::Zero; off];
+                v.extend(pp);
+                v
+            }
+            Some(mut v) => {
+                let x = Value(v[off..].to_vec());
+                let s = d.add_value(CellKind::Add(x, Value(pp)));
+                for i in off..w {
+                    v[i] = s.bit(i - off);
+                }
+                v
+            }
+        });
+    }
+    acc
+}
+
+/// セルごとの出力のビットが参照される回数。
+fn ref_counts(d: &Design) -> HashMap<CellId, usize> {
+    let mut m: HashMap<CellId, usize> = HashMap::new();
+    let mut f = |n: Net| {
+        if let Net::Cell(c, _) = n {
+            *m.entry(c).or_default() += 1;
+        }
+    };
+    for c in &d.cells {
+        c.kind.for_each_input(&mut f);
+    }
+    for v in d.outputs.values() {
+        v.iter().for_each(|n| f(*n));
+    }
+    m
+}
+
+/// `(p ± q) * z`（どちらの入力が和でもよい）を前置加算器と乗算器にする。
+fn padd_mul(
+    d: &mut Design,
+    refs: &HashMap<CellId, usize>,
+    a: &Value,
+    b: &Value,
+    opts: &SynthOptions,
+    slots: &mut Budget,
+    n: usize,
+) -> Option<Vec<Net>> {
+    let w = a.width();
+    if !opts.dsp || w == 0 {
+        return None;
+    }
+    for (x, z) in [(a, b), (b, a)] {
+        let Net::Cell(c, 0) = x.bit(0) else { continue };
+        let whole = x.iter().enumerate().all(|(i, n)| *n == Net::Cell(c, i as u32))
+            && d.cells[c.index()].output_width(d) == w
+            && refs.get(&c).copied().unwrap_or(0) == w;
+        if !whole {
+            continue;
+        }
+        let (p, q, sub) = match &d.cells[c.index()].kind {
+            CellKind::Add(p, q) => (p.clone(), q.clone(), false),
+            CellKind::Sub(p, q) => (p.clone(), q.clone(), true),
+            _ => continue,
+        };
+        let (np, sp) = operand_shape(&p);
+        let (nq, sq) = operand_shape(&q);
+        let (nz, sz) = operand_shape(z);
+        if np == 0 || nq == 0 || nz == 0 {
+            continue;
+        }
+        // 和（差）の取りうる範囲から、収まる幅と符号を決める（0 以上なら符号なし）
+        let range = |n: usize, s: bool| -> (i128, i128) { if s { (-(1i128 << (n - 1)), (1i128 << (n - 1)) - 1) } else { (0, (1i128 << n) - 1) } };
+        if np > 100 || nq > 100 {
+            continue;
+        }
+        let ((pl, ph), (ql, qh)) = (range(np, sp), range(nq, sq));
+        let (lo, hi) = if sub { (pl - qh, ph - ql) } else { (pl + ql, ph + qh) };
+        let signed = lo < 0;
+        let fits = |k: usize| if signed { lo >= -(1i128 << (k - 1)) && hi < (1i128 << (k - 1)) } else { hi < (1i128 << k) };
+        let bits = (1..=18).find(|&k| fits(k)).unwrap_or(19);
+        let k = if fits(9) && nz <= 9 {
+            9
+        } else if fits(18) && nz <= 18 {
+            18
+        } else {
+            continue;
+        };
+        if bits.max(nz) < opts.dsp_min_width {
+            continue;
+        }
+        let few = |v: &Value| v.is_const() && nonzero_bits(v) <= 2;
+        if few(z) || p.is_const() || q.is_const() {
+            continue;
+        }
+        if !(if k == 9 { slots.take(0, 0, 0, 1) } else { slots.take(0, 0, 1, 0) }) {
+            return None;
+        }
+        let ext = |v: &Value, nv: usize, s: bool| -> Value {
+            Value((0..k).map(|i| if i < nv { v.bit(i) } else if s { v.bit(nv - 1) } else { Net::Zero }).collect())
+        };
+        let zero = |m: usize| Value::zero(m);
+        let mut params = BTreeMap::new();
+        params.insert("ADD_SUB".into(), wir::Param::Bits(vec![sub]));
+        for r in ["AREG", "BREG", "SOREG", "BSEL_MODE"] {
+            params.insert(r.into(), wir::Param::Bits(vec![false]));
+        }
+        params.insert("PADD_RESET_MODE".into(), wir::Param::Str("SYNC".into()));
+        let prim = if k == 9 { "PADD9" } else { "PADD18" };
+        let inputs = vec![
+            ("A".to_string(), ext(&p, np, sp)),
+            ("B".into(), ext(&q, nq, sq)),
+            ("ASEL".into(), Value::from(Net::Zero)),
+            ("SI".into(), zero(k)),
+            ("SBI".into(), zero(k)),
+            ("CE".into(), Value::from(Net::Zero)),
+            ("CLK".into(), Value::from(Net::Zero)),
+            ("RESET".into(), Value::from(Net::Zero)),
+        ];
+        let pc = d.add_named(
+            CellKind::Target { prim: prim.into(), params, inputs, outputs: vec![("DOUT".into(), k)] },
+            format!("$mul{n}${}", prim.to_lowercase()),
+        );
+        let sum = d.output(pc);
+        let prod = dsp_prim(d, &sum, signed, &Value((0..nz).map(|i| z.bit(i)).collect()), sz, format!("$mul{n}"));
+        let fill = if signed || sz { prod[prod.len() - 1] } else { Net::Zero };
+        return Some((0..w).map(|i| if i < prod.len() { prod[i] } else { fill }).collect());
+    }
+    None
+}
+
+/// 広い乗算を分ける切れ端の幅（MULT18X18 の符号なしの入力）。
+const LIMB: usize = 18;
+
+/// 意味のある幅 `n`・符号 `s` の入力を 18 ビットずつに分ける: (切れ端, 符号付きか)。最上位の切れ端だけが符号付きになりうる。
+fn limbs(v: &Value, n: usize, s: bool) -> Vec<(Value, bool)> {
+    let cnt = n.div_ceil(LIMB);
+    (0..cnt)
+        .map(|i| {
+            let lo = LIMB * i;
+            let hi = (lo + LIMB).min(n);
+            (Value((lo..hi).map(|k| v.bit(k)).collect()), s && i + 1 == cnt)
+        })
+        .collect()
+}
+
+/// DSP の乗算器 1 個（両方 9 ビット以下なら MULT9X9、それ以外は MULT18X18）。積は 18・36 ビット。
+fn dsp_prim(d: &mut Design, a: &Value, sa: bool, b: &Value, sb: bool, name: String) -> Vec<Net> {
+    let (prim, k) = if a.width() <= 9 && b.width() <= 9 { ("MULT9X9", 9) } else { ("MULT18X18", 18) };
+    // k ビットに拡張した入力（符号付きなら符号拡張、なければ 0）
+    let ext = |v: &Value, s: bool| -> Value {
+        let w = v.width();
+        Value((0..k).map(|i| if i < w { v.bit(i) } else if s { v.bit(w - 1) } else { Net::Zero }).collect())
+    };
+    let inputs = vec![
+        ("A".to_string(), ext(a, sa)),
+        ("B".into(), ext(b, sb)),
+        ("ASIGN".into(), Value::from(Net::from_bool(sa))),
+        ("BSIGN".into(), Value::from(Net::from_bool(sb))),
+        ("ASEL".into(), Value::from(Net::Zero)),
+        ("BSEL".into(), Value::from(Net::Zero)),
+        ("SIA".into(), Value::zero(k)),
+        ("SIB".into(), Value::zero(k)),
+        ("CE".into(), Value::from(Net::Zero)),
+        ("CLK".into(), Value::from(Net::Zero)),
+        ("RESET".into(), Value::from(Net::Zero)),
+    ];
+    let cell = d.add_named(
+        CellKind::Target { prim: prim.into(), params: BTreeMap::new(), inputs, outputs: vec![("DOUT".into(), 2 * k)] },
+        format!("{name}${}", prim.to_lowercase()),
+    );
+    let dout = d.output(cell);
+    (0..2 * k).map(|i| dout.bit(i)).collect()
+}
+
+/// DSP の 36 ビットの乗算器 1 個。両方が 18 ビットより広ければ MULT36X36（積は 72 ビット）、片方が 18 ビット以下なら
+/// MULTALU36X18 のモード 0（A が 18 ビットの側、B が 36 ビットの側。C = 0。積は 54 ビット）。
+#[allow(clippy::too_many_arguments)]
+fn wide_prim(d: &mut Design, a: &Value, na: usize, sa: bool, b: &Value, nb: usize, sb: bool, name: String) -> Vec<Net> {
+    let ext = |v: &Value, n: usize, s: bool, k: usize| -> Value {
+        Value((0..k).map(|i| if i < n { v.bit(i) } else if s { v.bit(n - 1) } else { Net::Zero }).collect())
+    };
+    let ctl = |inputs: &mut Vec<(String, Value)>| {
+        for p in ["CE", "CLK", "RESET"] {
+            inputs.push((p.into(), Value::from(Net::Zero)));
+        }
+    };
+    let (prim, inputs, wo) = if na > LIMB && nb > LIMB {
+        let mut inputs = vec![
+            ("A".to_string(), ext(a, na, sa, 36)),
+            ("B".into(), ext(b, nb, sb, 36)),
+            ("ASIGN".into(), Value::from(Net::from_bool(sa))),
+            ("BSIGN".into(), Value::from(Net::from_bool(sb))),
+        ];
+        ctl(&mut inputs);
+        ("MULT36X36", inputs, 72)
+    } else {
+        // 18 ビット以下の側を A に
+        let ((x, nx, sx), (y, ny, sy)) = if na <= LIMB { ((a, na, sa), (b, nb, sb)) } else { ((b, nb, sb), (a, na, sa)) };
+        let mut inputs = vec![
+            ("A".to_string(), ext(x, nx, sx, 18)),
+            ("B".into(), ext(y, ny, sy, 36)),
+            ("C".into(), Value::zero(54)),
+            ("CASI".into(), Value::zero(55)),
+            ("ACCLOAD".into(), Value::from(Net::Zero)),
+            ("ASIGN".into(), Value::from(Net::from_bool(sx))),
+            ("BSIGN".into(), Value::from(Net::from_bool(sy))),
+        ];
+        ctl(&mut inputs);
+        ("MULTALU36X18", inputs, 54)
+    };
+    let mut params = BTreeMap::new();
+    if prim == "MULTALU36X18" {
+        params.insert("MULTALU36X18_MODE".into(), wir::Param::Int(0));
+    }
+    let mut outputs = vec![("DOUT".to_string(), wo)];
+    if prim == "MULTALU36X18" {
+        outputs.push(("CASO".into(), 55));
+    }
+    let cell = d.add_named(CellKind::Target { prim: prim.into(), params, inputs, outputs }, format!("{name}${}", prim.to_lowercase()));
+    let dout = d.output(cell);
+    (0..wo).map(|i| dout.bit(i)).collect()
+}
+
+/// 定数 0 でない最上位のビットの位置 + 1。
+fn sig_width(v: &Value) -> usize {
+    v.0.iter().rposition(|n| *n != Net::Zero).map_or(0, |p| p + 1)
+}
+
+pub(crate) fn nonzero_bits(v: &Value) -> usize {
+    v.iter().filter(|n| **n != Net::Zero).count()
+}
+
+fn and1(d: &mut Design, a: Net, b: Net) -> Net {
+    match (a, b) {
+        (Net::Zero, _) | (_, Net::Zero) => Net::Zero,
+        (Net::One, x) | (x, Net::One) => x,
+        _ => d.add_value(CellKind::And(a.into(), b.into())).bit(0),
+    }
+}
+
+/// 部分積の加算で作る積（下位 w ビット）。
+pub fn soft_mul(d: &mut Design, a: &Value, b: &Value) -> Vec<Net> {
+    let w = a.width();
+    let (a, b) = if nonzero_bits(b) <= nonzero_bits(a) { (a, b) } else { (b, a) };
+    let wa = sig_width(a);
+    let mut acc = vec![Net::Zero; w];
+    // acc のこの位置以上はすべて定数 0
+    let mut h = 0usize;
+    for i in 0..w {
+        let bi = b.bit(i);
+        if bi == Net::Zero || wa == 0 {
+            continue;
+        }
+        // 部分積: 位置 i..t
+        let t = (i + wa).min(w);
+        let pp: Vec<Net> = (i..t).map(|k| and1(d, a.bit(k - i), bi)).collect();
+        if h <= i {
+            // 重ならない: そのまま置く
+            acc[i..t].copy_from_slice(&pp);
+            h = t;
+            continue;
+        }
+        // 位置 i..top を足す（top は桁上がりの分を含む）
+        let top = (h.max(t) + 1).min(w);
+        let n = top - i;
+        let x = Value((i..top).map(|k| acc[k]).collect());
+        let y = Value((0..n).map(|k| if k < pp.len() { pp[k] } else { Net::Zero }).collect());
+        let s = d.add_value(CellKind::Add(x, y));
+        for k in 0..n {
+            acc[i + k] = s.bit(k);
+        }
+        h = top;
+    }
+    acc
+}

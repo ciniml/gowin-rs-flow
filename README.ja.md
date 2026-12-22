@@ -1,0 +1,142 @@
+# gowin-rs-flow
+
+[English](README.md)
+
+[Veryl](https://veryl-lang.org/) の設計から GOWIN の FPGA のビットストリームを作る、Rust 製のツールチェーンです。
+論理合成・パッキング・配置・配線・静的タイミング解析・ビットストリーム生成を、すべて Rust で行います。
+主な経路では、公式ツールも Yosys・nextpnr も使いません。
+
+> **状態: 試験的。** 実際のデザインを実機で動かせます。たとえば Tang Primer 20K 用の、DDR3 コントローラと HDMI 出力を持つ
+> RV32IMAC の SoC をビルドでき、その SoC で Linux が起動します。ただし、まだ荒削りです。コマンドの表示・
+> メッセージ・文書はほとんど日本語で、オプションは予告なく変わります。
+
+## できること
+
+- **フロントエンド**: Veryl の解析器の elaborate 済み IR を、SystemVerilog を経由せずに直接読み、語レベルのネットリスト
+  （WIR）にします。
+- **論理合成**: ALU・DSP の乗算器・BSRAM・SSRAM を推論します。面積優先・遅延優先の LUT マップ、FF の最適化、
+  クロックイネーブルとセット・リセットの割り当ても行います。
+- **配置配線**: パッキング、焼きなましの配置、グローバルクロック網を含む PathFinder の配線を行います。
+  IO ロジック（OSER・IDES・IODELAY）、PLL（rPLL）、差動 IO、JTAG にも対応しています。
+- **静的タイミング解析**: Apicula のタイミングの表から作った遅延モデルで、クロックごとの最大周波数を出します。
+- **ビットストリーム生成**: `openFPGALoader` で書き込める `.fs` を出します。
+- **SystemVerilog の IP（任意）**: `sv_sources` に並べたモジュールを Yosys で合成して取り込みます
+  （yosys-slang があれば先にそれで読みます）。
+
+## 対応デバイス
+
+| ファミリ | 実機で確かめたボード |
+|---|---|
+| GW1N-9C（GW1NR-9） | Tang Nano 9K |
+| GW2A-18C（GW2A-18、GW2AR-18） | Tang Nano 20K、Tang Primer 20K |
+| GW1NS-4 | ビルドと等価性の検査は通る。実機ではまだ試していない（PLLVR は未対応） |
+
+GW5A などのファミリには、まだ対応していません。
+
+## 必要なもの
+
+- Rust（stable、edition 2024）
+- **Project Apicula**（Python のパッケージ `apycula`）: チップのデータベースに使います。データベースは、
+  インストールされた Apicula から実行時に読むので、このリポジトリには入っていません。探す場所は、`APYCULA_DIR`、
+  `OSS_CAD_SUITE`、`~/opt/oss-cad-suite*`、`PATH` の `python3` の順です。OSS CAD Suite 2026-11-21 に入っている
+  Apicula 0.36 で確かめています。
+- 任意:
+  - **Yosys**（OSS CAD Suite のもの）: SystemVerilog の IP（`sv_sources`）と検証用のスクリプトに使います。
+  - `openFPGALoader`: ビットストリームの書き込みに使います。
+
+## ビルドと使い方
+
+```sh
+cargo build --release
+target/release/veryl-gowin build examples/blink      # → examples/blink/build/gowin/Top.fs
+openFPGALoader -b tangnano9k examples/blink/build/gowin/Top.fs
+```
+
+設定は、プロジェクトの `Veryl.toml` の `[metadata.gowin]` に書きます:
+
+```toml
+[metadata.gowin]
+top = "Top"
+device = "GW1NR-LV9QN88PC6/I5"
+family = "GW1N-9C"
+constraints = ["constraints/tangnano9k.cst", "constraints/tangnano9k.sdc"]
+# sv_sources = ["ip/foo.v"]   # Yosys で合成する SystemVerilog の IP
+```
+
+Gowin のプリミティブ（rPLL、BSRAM、OSER10 など）は、`lib/gowin` の Veryl のラッパーを通して使います。
+ほかのサブコマンド:
+
+| サブコマンド | すること |
+|---|---|
+| `front` | Veryl を合成前のネットリスト（Yosys JSON）にする |
+| `synth` | Gowin のセルに合成する |
+| `pnr` | 合成済みのネットリストを配置配線する |
+| `sta` | 配線済みのネットリストのタイミングを解析する |
+| `pack` | 配線済みのネットリストからビットストリームを作る |
+| `check-route` | 配線済みのネットリストを配線モデルで検査する |
+
+オプションは、各サブコマンドの `--help` で確かめられます。
+
+## 合成の例
+
+`examples/` のいくつかの例を、既定のオプションの `veryl-gowin build` で作った結果です（2026-12-22）。
+LUT は論理の LUT だけの数で、FF の前の素通しの LUT と、SSRAM に使う LUT は含めていません。最大周波数は本ツールの
+タイミング解析の値で、配置のシードによって少し変わります。
+
+| 例 | デバイス（ボード） | LUT | ALU | FF | BSRAM・DSP | 最大周波数 |
+|---|---|---|---|---|---|---|
+| `blink` | GW1NR-9（Tang Nano 9K） | 45 | 0 | 30 | | 119.9 MHz |
+| `hdmi_hw`: HDMI に 1280x720 のカラーバー（OSER10・ELVDS） | GW1NR-9（Tang Nano 9K） | 391 | 46 | 191 | | pclk 121.8 MHz |
+| `mem2r_hw`: 読み出しポートが 2 個のメモリ（BSRAM の複製） | GW1NR-9（Tang Nano 9K） | 294 | 26 | 272 | SDPB 3 | 103.2 MHz |
+| `padd_hw`: DSP の前置加算器 | GW1NR-9（Tang Nano 9K） | 427 | 84 | 322 | MULT18X18 3、MULT9X9 2 | 91.5 MHz |
+| `mul36_hw`: DSP の 36 ビットの乗算器 | GW1NR-9（Tang Nano 9K） | 462 | 26 | 322 | MULT36X36 2、MULTALU36X18 4 | 95.5 MHz |
+| `sha256_tp20k`: 1 サイクルに SHA-256 の 1 ラウンド | GW2A-18（Tang Primer 20K） | 2323 | 646 | 1845 | | 101.2 MHz |
+
+## 検証
+
+各段の結果を、それとは独立した基準と比べています:
+
+- **論理合成**: Yosys を使い、フロントエンドのネットリストとの形式的な等価性と、有界モデル検査で確かめます
+  （`scripts/equiv_front.sh`・`scripts/equiv_synth.sh`・`scripts/bmc_synth.sh`）。
+- **フロー全体**: ビットストリームを Apicula の `gowin_unpack` で戻し、合成後のネットリストと等価であることを
+  証明します（`scripts/equiv_unpack.py`）。
+- **タイミング**: nextpnr のタイミング解析と比べます（`scripts/cmp_sta.py`）。
+- **実機**: `examples/` の例を実機で確かめています。
+
+`scripts/hw_bsram_be/` のスクリプトは、ビットストリームの形式を調べるために
+GOWIN EDA を動かして、その出力を観察します。これらは各自でインストールした GOWIN EDA が必要です。
+ツールを使うだけなら要りません。
+
+## 文書
+
+- [使い方](doc/usage.ja.md): プロジェクトの設定、制約、プリミティブ、推論、オプション
+- [構成](doc/architecture.ja.md): 各段、クレート、各段の検証の方法
+- [Apicula とベンダーのデータ](doc/apicula-and-vendor-data.ja.md): Apicula から使っているものと、それ以外の調べ方
+
+## ほかのプロジェクトとの関係
+
+- **[Project Apicula](https://github.com/YosysHQ/apicula)**: このツールチェーンは、Apicula のチップのデータベースに
+  依存しています（実行時に読みます）。ビットストリーム生成は、Apicula の `gowin_pack.py` のうち GW1N・GW2A の部分を
+  Rust に移植したものです。
+- **[nextpnr](https://github.com/YosysHQ/nextpnr)**: 配線グラフの規則・遅延の規則と、パッキングの規則の一部は、
+  nextpnr の Gowin のアーキテクチャに沿っています。
+
+両者のライセンスと、移植した部分の一覧は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にあります。
+
+ベンダーのデータについて:
+
+- このリポジトリには、GOWIN のソフトウェアも、そのデータファイルも、それらから作ったチップのデータベースも
+  入っていません。
+- ビットストリームの形式やタイミングの調べ方は、文書に記録しています。調べるときは公式ツールの出力を観察し
+  （ブラックボックスのファジング）、ベンダーのバイナリの逆コンパイルはしていません。
+
+このプロジェクトは GOWIN Semiconductor とは関係がなく、同社の承認を受けたものでもありません。
+
+## ライセンス
+
+次のどちらかを選べます:
+
+- Apache License, Version 2.0（[LICENSE-APACHE](LICENSE-APACHE)）
+- MIT license（[LICENSE-MIT](LICENSE-MIT)）
+
+ほかのプロジェクトから移植した部分は、元の表示を保ちます（[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。

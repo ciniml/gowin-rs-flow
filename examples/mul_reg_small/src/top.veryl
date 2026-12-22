@@ -1,0 +1,67 @@
+/// DSP の乗算器の中のレジスタに FF を取り込む合成の、形式的な検査用の小さな設計（実機では使わない。ピンの制約もない）。
+/// scripts/bmc_synth.sh で合成の前後を比べる（被乗数が 4 ビットなので SAT で軽い）。同期リセットでも試すには
+/// Veryl.toml の reset_type を sync_low にする。
+///
+/// - o_p0: AREG・BREG・OUT_REG、CE = i_en0
+/// - o_p1: 符号付き。AREG・BREG・PIPE_REG・OUT_REG、CE = i_en1
+/// - o_p2: リセットも CE もない FF の AREG・BREG、出力は組合せ
+/// - o_p3: AREG だけ（出力の FF はリセット値が 1 なので取り込まない）
+module Top (
+    i_clk: input  clock   ,
+    i_rst: input  reset   ,
+    i_en0: input  logic   ,
+    i_en1: input  logic   ,
+    i_a  : input  logic<4>,
+    i_b  : input  logic<4>,
+    o_p0 : output logic<8>,
+    o_p1 : output logic<8>,
+    o_p2 : output logic<8>,
+    o_p3 : output logic<6>,
+) {
+    var a0: logic<4>;
+    var b0: logic<4>;
+    always_ff {
+        if_reset {
+            a0   = 0;
+            b0   = 0;
+            o_p0 = 0;
+        } else if i_en0 {
+            a0   = i_a;
+            b0   = i_b;
+            o_p0 = a0 * b0;
+        }
+    }
+    var a1: signed logic<4>;
+    var b1: signed logic<4>;
+    var m1: signed logic<8>;
+    always_ff {
+        if_reset {
+            a1   = 0;
+            b1   = 0;
+            m1   = 0;
+            o_p1 = 0;
+        } else if i_en1 {
+            a1   = i_a;
+            b1   = i_b;
+            m1   = a1 * b1;
+            o_p1 = m1;
+        }
+    }
+    var a2: logic<4>;
+    var b2: logic<4>;
+    always_ff {
+        a2 = i_a ^ i_b;
+        b2 = i_b;
+    }
+    assign o_p2 = a2 * b2;
+    var a3: logic<4>;
+    always_ff {
+        if_reset {
+            a3   = 0;
+            o_p3 = '1;
+        } else {
+            a3   = i_a;
+            o_p3 = a3 * i_b;
+        }
+    }
+}

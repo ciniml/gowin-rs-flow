@@ -1,0 +1,53 @@
+/// GW_JTAG の確認（Tang Primer 20K 版。examples/jtag_probe と同じで、リセットは内部で作り LED は 4 個）: ホストから JTAG（IR = ER1 = 0x42）で 64 ビットの DR を読み書きする。
+/// 読むと {カウンタ（27 MHz）32 ビット, 最後に書いた値の下位 16 ビット, 16'hA55A} が返る（LSB から出る）。
+/// bit 63 を 1 にして書くと、下位 16 ビットを覚え、その下位 3 ビットを LED0〜2 に出す（1 で点灯）。
+/// （読むだけでも TAP は Update-DR を通るので、bit 63 が 0 なら書かない。）LED3 は約 0.8 Hz で点滅する（動いている印）。
+module Top (
+    i_clk: input  'a clock   ,
+    o_led: output 'a logic<4>,
+) {
+    // リセットは起動時に内部で作る（Tang Primer 20K）
+    var por    : 'a logic<4>      ;
+    var i_rst_n: 'a reset_async_low;
+    always_ff (i_clk) {
+        if por != 4'hf {
+            por += 1;
+        }
+    }
+    assign i_rst_n = por == 4'hf;
+
+    var cnt: 'a logic<32>;
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            cnt = 0;
+        } else {
+            cnt += 1;
+        }
+    }
+
+    var cap    : 'a logic<64>;
+    var upd    : 'a logic<64>;
+    var ctrl   : 'a logic<16>;
+    var updated: 'a logic    ;
+
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            ctrl = 0;
+        } else if updated && upd[63] {
+            ctrl = upd[15:0];
+        }
+    }
+
+    assign cap = {cnt, ctrl, 16'ha55a};
+
+    inst u_dr: gowin::JtagDr #(
+        W: 64,
+    ) (
+        i_clk                ,
+        i_capture: cap       ,
+        o_update : upd       ,
+        o_updated: updated   ,
+    );
+
+    assign o_led = ~{cnt[24], ctrl[2:0]};
+}

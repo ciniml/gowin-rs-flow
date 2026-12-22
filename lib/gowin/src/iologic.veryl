@@ -1,0 +1,415 @@
+/// IO ロジック（シリアライザ・デシリアライザ・DDR）、HCLK の分周器 CLKDIV、差動 IO のバッファのラッパー（GW1N）。
+/// パラメータとポートは Gowin のプリミティブと同じ名前（UG289）。
+///
+/// - OSER4/8/10・ODDR の Q（Q0）は、出力のパッドのバッファ（OBUF か差動の ELVDS_OBUF・TLVDS_OBUF）の入力だけにつなぐ。
+///   IDES4/8/10・IDDR の D は、入力のパッドのバッファの出力だけからつなぐ。IO ロジックはそのピンの隣に置かれる。
+/// - OSER8・OSER10・IDES8・IDES10 は IO タイルの 2 つのサイトを使うので、同じタイルのもう片方のピン（B 側）は、
+///   差動の N 側でなければ使えない。
+/// - FCLK は高速クロック（HCLK 経由）、PCLK はその 1/2（OSER4）・1/4（OSER8）・1/5（OSER10）で、同じ HCLK の CLKDIV で作る。
+/// - ELVDS_OBUF・TLVDS_OBUF の O・OB は、それぞれトップの出力ポートに直接つなぐ（CST で両方のピンを指定する。N 側を
+///   省くと P 側と同じ IO タイルの B 側にする）。ELVDS_IBUF・TLVDS_IBUF の I・IB はトップの入力ポートから直接つなぐ。
+///
+/// クロックドメイン: 'p = PCLK（パラレル側）、'f = FCLK（シリアル側）。
+pub module OSER10 #(
+    param GSREN: string = "false",
+    param LSREN: string = "true" ,
+) (
+    D0   : input  'p logic,
+    D1   : input  'p logic,
+    D2   : input  'p logic,
+    D3   : input  'p logic,
+    D4   : input  'p logic,
+    D5   : input  'p logic,
+    D6   : input  'p logic,
+    D7   : input  'p logic,
+    D8   : input  'p logic,
+    D9   : input  'p logic,
+    PCLK : input  'p clock,
+    FCLK : input  'f clock,
+    RESET: input  'p logic,
+    Q    : output 'f logic,
+) {
+    unsafe (cdc) {
+        inst u_prim: $sv::OSER10 #(
+            GSREN,
+            LSREN,
+        ) (
+            Q    ,
+            D0   ,
+            D1   ,
+            D2   ,
+            D3   ,
+            D4   ,
+            D5   ,
+            D6   ,
+            D7   ,
+            D8   ,
+            D9   ,
+            PCLK ,
+            FCLK ,
+            RESET,
+        );
+    }
+}
+
+/// 8:1 のシリアライザ。TX0〜3・Q1（トライステートの制御）は使えない（0 につなぎ、Q1 はつながない）。
+pub module OSER8 #(
+    param GSREN    : string = "false",
+    param LSREN    : string = "true" ,
+    param HWL      : string = "false",
+    param TXCLK_POL: bit    = 0      ,
+) (
+    D0   : input  'p logic,
+    D1   : input  'p logic,
+    D2   : input  'p logic,
+    D3   : input  'p logic,
+    D4   : input  'p logic,
+    D5   : input  'p logic,
+    D6   : input  'p logic,
+    D7   : input  'p logic,
+    TX0  : input  'p logic,
+    TX1  : input  'p logic,
+    TX2  : input  'p logic,
+    TX3  : input  'p logic,
+    PCLK : input  'p clock,
+    FCLK : input  'f clock,
+    RESET: input  'p logic,
+    Q0   : output 'f logic,
+    Q1   : output 'f logic,
+) {
+    unsafe (cdc) {
+        inst u_prim: $sv::OSER8 #(
+            GSREN    ,
+            LSREN    ,
+            HWL      ,
+            TXCLK_POL,
+        ) (
+            Q0   ,
+            Q1   ,
+            D0   ,
+            D1   ,
+            D2   ,
+            D3   ,
+            D4   ,
+            D5   ,
+            D6   ,
+            D7   ,
+            TX0  ,
+            TX1  ,
+            TX2  ,
+            TX3  ,
+            PCLK ,
+            FCLK ,
+            RESET,
+        );
+    }
+}
+
+/// 4:1 のシリアライザ。TX0・TX1・Q1 は使えない。
+pub module OSER4 #(
+    param GSREN    : string = "false",
+    param LSREN    : string = "true" ,
+    param HWL      : string = "false",
+    param TXCLK_POL: bit    = 0      ,
+) (
+    D0   : input  'p logic,
+    D1   : input  'p logic,
+    D2   : input  'p logic,
+    D3   : input  'p logic,
+    TX0  : input  'p logic,
+    TX1  : input  'p logic,
+    PCLK : input  'p clock,
+    FCLK : input  'f clock,
+    RESET: input  'p logic,
+    Q0   : output 'f logic,
+    Q1   : output 'f logic,
+) {
+    unsafe (cdc) {
+        inst u_prim: $sv::OSER4 #(
+            GSREN    ,
+            LSREN    ,
+            HWL      ,
+            TXCLK_POL,
+        ) (
+            Q0   ,
+            Q1   ,
+            D0   ,
+            D1   ,
+            D2   ,
+            D3   ,
+            TX0  ,
+            TX1  ,
+            PCLK ,
+            FCLK ,
+            RESET,
+        );
+    }
+}
+
+/// 出力の DDR（CLK の立ち上がりで D0、立ち下がりで D1 を出す）。TX・Q1 は使えない。
+pub module ODDR #(
+    param TXCLK_POL: bit = 0,
+    param INIT     : bit = 0,
+) (
+    D0 : input  logic,
+    D1 : input  logic,
+    TX : input  logic,
+    CLK: input  clock,
+    Q0 : output logic,
+    Q1 : output logic,
+) {
+    inst u_prim: $sv::ODDR #(
+        TXCLK_POL,
+        INIT     ,
+    ) (
+        Q0 ,
+        Q1 ,
+        D0 ,
+        D1 ,
+        TX ,
+        CLK,
+    );
+}
+
+/// 1:10 のデシリアライザ。CALIB の立ち上がりごとに、語の切れ目を 1 ビットずらす。
+pub module IDES10 #(
+    param GSREN: string = "false",
+    param LSREN: string = "true" ,
+) (
+    D    : input  'f logic,
+    CALIB: input  'p logic,
+    PCLK : input  'p clock,
+    FCLK : input  'f clock,
+    RESET: input  'p logic,
+    Q0   : output 'p logic,
+    Q1   : output 'p logic,
+    Q2   : output 'p logic,
+    Q3   : output 'p logic,
+    Q4   : output 'p logic,
+    Q5   : output 'p logic,
+    Q6   : output 'p logic,
+    Q7   : output 'p logic,
+    Q8   : output 'p logic,
+    Q9   : output 'p logic,
+) {
+    unsafe (cdc) {
+        inst u_prim: $sv::IDES10 #(
+            GSREN,
+            LSREN,
+        ) (
+            Q0   ,
+            Q1   ,
+            Q2   ,
+            Q3   ,
+            Q4   ,
+            Q5   ,
+            Q6   ,
+            Q7   ,
+            Q8   ,
+            Q9   ,
+            D    ,
+            CALIB,
+            PCLK ,
+            FCLK ,
+            RESET,
+        );
+    }
+}
+
+/// 1:8 のデシリアライザ。
+pub module IDES8 #(
+    param GSREN: string = "false",
+    param LSREN: string = "true" ,
+) (
+    D    : input  'f logic,
+    CALIB: input  'p logic,
+    PCLK : input  'p clock,
+    FCLK : input  'f clock,
+    RESET: input  'p logic,
+    Q0   : output 'p logic,
+    Q1   : output 'p logic,
+    Q2   : output 'p logic,
+    Q3   : output 'p logic,
+    Q4   : output 'p logic,
+    Q5   : output 'p logic,
+    Q6   : output 'p logic,
+    Q7   : output 'p logic,
+) {
+    unsafe (cdc) {
+        inst u_prim: $sv::IDES8 #(
+            GSREN,
+            LSREN,
+        ) (
+            Q0   ,
+            Q1   ,
+            Q2   ,
+            Q3   ,
+            Q4   ,
+            Q5   ,
+            Q6   ,
+            Q7   ,
+            D    ,
+            CALIB,
+            PCLK ,
+            FCLK ,
+            RESET,
+        );
+    }
+}
+
+/// 入力・出力の遅延（GW2A などの IO ロジックの中）。DI → DO を C_STATIC_DLY（0〜127）段だけ遅らせる。
+/// SDTAP = 0 で C_STATIC_DLY を読み込み、1 で動的に変える: VALUE の立ち下がりごとに 1 段動かす（SETN = 0 で増やし、1 で減らす）。
+/// DF は遅延の端に来たことを示す（UG289）。DI はパッドのバッファの出力（入力の遅延）か、DO を出力のバッファにつなぐ（出力の遅延）。
+pub module IODELAY #(
+    param C_STATIC_DLY: u32 = 0,
+) (
+    DI   : input  logic,
+    SDTAP: input  logic,
+    SETN : input  logic,
+    VALUE: input  logic,
+    DF   : output logic,
+    DO   : output logic,
+) {
+    unsafe (cdc) {
+        inst u_prim: $sv::IODELAY #(
+            C_STATIC_DLY,
+        ) (
+            DI   ,
+            SDTAP,
+            SETN ,
+            VALUE,
+            DF   ,
+            DO   ,
+        );
+    }
+}
+
+/// 1:4 のデシリアライザ。
+pub module IDES4 #(
+    param GSREN: string = "false",
+    param LSREN: string = "true" ,
+) (
+    D    : input  'f logic,
+    CALIB: input  'p logic,
+    PCLK : input  'p clock,
+    FCLK : input  'f clock,
+    RESET: input  'p logic,
+    Q0   : output 'p logic,
+    Q1   : output 'p logic,
+    Q2   : output 'p logic,
+    Q3   : output 'p logic,
+) {
+    unsafe (cdc) {
+        inst u_prim: $sv::IDES4 #(
+            GSREN,
+            LSREN,
+        ) (
+            Q0   ,
+            Q1   ,
+            Q2   ,
+            Q3   ,
+            D    ,
+            CALIB,
+            PCLK ,
+            FCLK ,
+            RESET,
+        );
+    }
+}
+
+/// 入力の DDR（CLK の立ち上がりと立ち下がりで取り込む）。
+pub module IDDR #(
+    param Q0_INIT: bit = 0,
+    param Q1_INIT: bit = 0,
+) (
+    D  : input  logic,
+    CLK: input  clock,
+    Q0 : output logic,
+    Q1 : output logic,
+) {
+    inst u_prim: $sv::IDDR #(
+        Q0_INIT,
+        Q1_INIT,
+    ) (
+        Q0 ,
+        Q1 ,
+        D  ,
+        CLK,
+    );
+}
+
+/// HCLK の分周器。HCLKIN は PLL の出力など（HCLK を通る）、CLKOUT はグローバルクロック網に出る。
+/// DIV_MODE: "2"、"3.5"、"4"、"5"、"8"（GW1N-9C）。
+pub module CLKDIV #(
+    param DIV_MODE: string = "2"    ,
+    param GSREN   : string = "false",
+) (
+    HCLKIN: input  'h clock,
+    RESETN: input  'h logic,
+    CALIB : input  'h logic,
+    CLKOUT: output 'd clock,
+) {
+    unsafe (cdc) {
+        inst u_prim: $sv::CLKDIV #(
+            DIV_MODE,
+            GSREN   ,
+        ) (
+            CLKOUT,
+            CALIB ,
+            HCLKIN,
+            RESETN,
+        );
+    }
+}
+
+/// エミュレーションの LVDS 出力（2 本のシングルエンドの出力を逆相で駆動する）。IO 規格は LVCMOS33D など。
+pub module ELVDS_OBUF (
+    I : input  logic,
+    O : output logic,
+    OB: output logic,
+) {
+    inst u_prim: $sv::ELVDS_OBUF (
+        O ,
+        OB,
+        I ,
+    );
+}
+
+/// 真の LVDS 出力（真の LVDS のピンだけ。IO 規格は LVDS25）。
+pub module TLVDS_OBUF (
+    I : input  logic,
+    O : output logic,
+    OB: output logic,
+) {
+    inst u_prim: $sv::TLVDS_OBUF (
+        O ,
+        OB,
+        I ,
+    );
+}
+
+/// エミュレーションの LVDS 入力。
+pub module ELVDS_IBUF (
+    I : input  logic,
+    IB: input  logic,
+    O : output logic,
+) {
+    inst u_prim: $sv::ELVDS_IBUF (
+        O ,
+        I ,
+        IB,
+    );
+}
+
+/// 真の LVDS 入力。
+pub module TLVDS_IBUF (
+    I : input  logic,
+    IB: input  logic,
+    O : output logic,
+) {
+    inst u_prim: $sv::TLVDS_IBUF (
+        O ,
+        I ,
+        IB,
+    );
+}

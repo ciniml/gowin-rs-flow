@@ -1,0 +1,90 @@
+/// 定数でない添字・ビット選択への代入（レジスタファイル、o[i] = x など）を sim_compare.py で確かめる（実機では使わない）。
+module Top (
+    i_clk  : input  'a clock          ,
+    i_rst_n: input  'a reset_async_low,
+    i_we   : input  'a logic          ,
+    i_wa   : input  'a logic       <3>,
+    i_ra   : input  'a logic       <3>,
+    i_rb   : input  'a logic       <3>,
+    i_d    : input  'a logic       <8>,
+    i_i    : input  'a logic       <4>,
+    i_j    : input  'a logic       <2>,
+    o_ra   : output 'a logic       <8>,
+    o_rb   : output 'a logic       <8>,
+    o_bits : output 'a logic       <16>,
+    o_nib  : output 'a logic       <16>,
+    o_2d   : output 'a logic       <4>,
+    o_lo   : output 'a logic       <8>,
+    o_bb   : output 'a logic       <8>,
+) {
+    // レジスタファイル（リセット付き、8 語、読み出し 2 つ）
+    var rf: 'a logic<8> [8];
+    always_ff {
+        if_reset {
+            for i in 0..8 {
+                rf[i] = i;
+            }
+        } else if i_we {
+            rf[i_wa] = i_d;
+        }
+    }
+    assign o_ra = rf[i_ra];
+    assign o_rb = rf[i_rb];
+
+    // 組合せで 1 ビットを立てる
+    always_comb {
+        o_bits = 0;
+        o_bits[i_i] = 1'b1;
+        o_bits[i_i ^ 4'd15] = i_d[0];
+    }
+
+    // always_ff で 4 ビットずつ書く（+:）
+    always_ff {
+        if_reset {
+            o_nib = 16'hffff;
+        } else if i_we {
+            o_nib[{i_j, 2'b00} +: 4] = i_d[3:0];
+        }
+    }
+
+    // 2 次元の配列
+    var m2: 'a logic<4> [3, 4];
+    always_ff {
+        if_reset {
+            for i in 0..3 {
+                for j in 0..4 {
+                    m2[i][j] = 0;
+                }
+            }
+        } else if i_we {
+            m2[i_wa[1:0]][i_j] = i_d[3:0];
+        }
+    }
+    assign o_2d = m2[i_ra[1:0]][i_j];
+
+    // 要素は定数でない添字、中は定数のビット選択
+    var rl: 'a logic<8> [4];
+    always_ff {
+        if_reset {
+            for i in 0..4 {
+                rl[i] = 8'h55;
+            }
+        } else if i_we {
+            rl[i_wa[1:0]][3:0] = i_d[7:4];
+        }
+    }
+    assign o_lo = rl[i_ra[1:0]];
+
+    // 要素もビット選択も定数でない
+    var rb: 'a logic<8> [4];
+    always_ff {
+        if_reset {
+            for i in 0..4 {
+                rb[i] = 0;
+            }
+        } else if i_we {
+            rb[i_wa[1:0]][i_i[2:0]] = ~rb[i_wa[1:0]][i_i[2:0]];
+        }
+    }
+    assign o_bb = rb[i_rb[1:0]];
+}

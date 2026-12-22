@@ -1,0 +1,30 @@
+/// Tang Nano 9K の 6 個の LED を順に点灯させる（LED は負論理）。
+module Top #(
+    param CLOCK_HZ: u32 = 27_000_000,
+    param STEP_HZ : u32 = 4,
+) (
+    i_clk  : input  clock          ,
+    i_rst_n: input  reset_async_low,
+    o_led  : output logic<6>       ,
+) {
+    const DIV: u32 = CLOCK_HZ / STEP_HZ;
+
+    var cnt: logic<24>;
+    var led: logic<6> ;
+
+    always_ff {
+        if_reset {
+            cnt = 0;
+            led = 6'b111110;
+        } else {
+            if cnt == DIV - 1 {
+                cnt = 0;
+                led = {led[4:0], led[5]};
+            } else {
+                cnt += 1;
+            }
+        }
+    }
+
+    assign o_led = led;
+}

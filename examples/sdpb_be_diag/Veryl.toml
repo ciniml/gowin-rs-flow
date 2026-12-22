@@ -1,0 +1,15 @@
+[project]
+name = "sdpb_be_diag"
+version = "0.1.0"
+
+[build]
+clock_type = "posedge"
+reset_type = "sync_low"
+sources = ["src"]
+target = { type = "directory", path = "build/sv" }
+
+[metadata.gowin]
+top = "Top"
+device = "GW1NR-LV9QN88PC6/I5"
+family = "GW1N-9C"
+constraints = ["constraints/tangnano9k.cst", "constraints/tangnano9k.sdc"]

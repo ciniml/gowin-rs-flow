@@ -1,0 +1,13 @@
+[package]
+name = "gowin-bitgen"
+description = "配置配線済みネットリスト（nextpnr の JSON）から GOWIN のビットストリーム（.fs）を作る"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gowin-chipdb.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+regex.workspace = true

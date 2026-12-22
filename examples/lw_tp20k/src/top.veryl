@@ -1,0 +1,71 @@
+/// 長配線（LW）の例（Tang Primer 20K）。LED の 4 本を OSER4 で出し、4 個の RESET を同じ FF から駆動する。
+/// IO ロジックのリセットに複数届くネットは LW に載る（crates/gowin-route/src/lw.rs）ので、LW の配線を等価性の検査で確かめる。
+/// 27 MHz → rPLL で 108 MHz（FCLK）→ CLKDIV で 1/2 の 54 MHz（PCLK）。LED は約 0.6 秒ごとに 4 拍の模様を変え、
+/// 約 2.5 秒ごとに 1 拍だけ OSER4 をリセットする（LED は負論理）。
+module Top (
+    i_clk: input  'a clock   ,
+    o_led: output 'f logic<4>,
+) {
+    var fclk: 'f clock;
+    var lock: 'a logic;
+    var pclk: 'p clock;
+
+    // 108 MHz = 27 MHz × 4（VCO = 108 MHz × 8 = 864 MHz）
+    unsafe (cdc) {
+        inst u_pll: gowin::rPLL #(
+            FCLKIN   : "27"      ,
+            IDIV_SEL : 0         ,
+            FBDIV_SEL: 3         ,
+            ODIV_SEL : 8         ,
+            DEVICE   : "GW2A-18C",
+        ) (
+            CLKIN   : i_clk,
+            CLKFB   : 0    ,
+            RESET   : 0    ,
+            RESET_P : 0    ,
+            FBDSEL  : 0    ,
+            IDSEL   : 0    ,
+            ODSEL   : 0    ,
+            PSDA    : 0    ,
+            DUTYDA  : 0    ,
+            FDLY    : 0    ,
+            CLKOUT  : fclk ,
+            LOCK    : lock ,
+            CLKOUTP : _    ,
+            CLKOUTD : _    ,
+            CLKOUTD3: _    ,
+        );
+        inst u_div: gowin::CLKDIV #(
+            DIV_MODE: "2"       ,
+        ) (
+            HCLKIN: fclk,
+            RESETN: lock,
+            CALIB : 0   ,
+            CLKOUT: pclk,
+        );
+    }
+
+    var cnt: 'p logic<28>;
+    var rst: 'p logic    ;
+    always_ff (pclk) {
+        cnt = cnt + 1;
+        rst = cnt[26:0] == 0;
+    }
+
+    for i in 0..4 :g_ser {
+        let pat: 'p logic<4> = ~(cnt[27:24] + i);
+        inst u_ser: gowin::OSER4 (
+            D0   : pat[0],
+            D1   : pat[1],
+            D2   : pat[2],
+            D3   : pat[3],
+            TX0  : 0     ,
+            TX1  : 0     ,
+            PCLK : pclk  ,
+            FCLK : fclk  ,
+            RESET: rst   ,
+            Q0   : o_led[i],
+            Q1   : _     ,
+        );
+    }
+}

@@ -1,0 +1,63 @@
+/// 双方向のポート（inout）の確認。ホストから JTAG（ER1）で 32 ビットの DR を読み書きする。
+/// - 書く（bit 31 を 1 にする）: bit 3:0 = io_p に出す値、bit 7:4 = 出力の許可（1 で出す）、
+///   bit 8 = LED5 の出力の許可（0 にすると 'z。プルアップで消える）
+/// - 読む: {16'hC0DE, 3'b0, LED5 の許可, io_p から読んだ値, 最後に書いた bit 7:0}（LSB から出る）
+/// 出さないビットは、ピンのプルアップ（io_p[1:0]）・プルダウン（io_p[3:2]）の値が読めるはず。
+/// LED0〜3 は io_p から読んだ値（1 で点灯）。LED4 は約 0.8 Hz で点滅する（動いている印）。
+module Top (
+    i_clk  : input  'a clock          ,
+    i_rst_n: input  'a reset_async_low,
+    io_p   : inout  'a tri logic   <4>,
+    o_led  : output 'a tri logic   <6>,
+) {
+    var cnt: 'a logic<24>;
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            cnt = 0;
+        } else {
+            cnt += 1;
+        }
+    }
+
+    var upd    : 'a logic<32>;
+    var updated: 'a logic    ;
+    var ctrl   : 'a logic<9> ;
+
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            ctrl = 9'h100;
+        } else if updated && upd[31] {
+            ctrl = upd[8:0];
+        }
+    }
+
+    // ピンから読む値は 2 段の FF で受ける
+    var rd0: 'a logic<4>;
+    var rd : 'a logic<4>;
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            rd0 = 0;
+            rd  = 0;
+        } else {
+            rd0 = io_p;
+            rd  = rd0;
+        }
+    }
+
+    assign io_p[0] = if ctrl[4] ? ctrl[0] : 'z;
+    assign io_p[1] = if ctrl[5] ? ctrl[1] : 'z;
+    assign io_p[2] = if ctrl[6] ? ctrl[2] : 'z;
+    assign io_p[3] = if ctrl[7] ? ctrl[3] : 'z;
+
+    inst u_dr: gowin::JtagDr #(
+        W: 32,
+    ) (
+        i_clk                                       ,
+        i_capture: {16'hc0de, 3'b0, ctrl[8], rd, ctrl[7:0]},
+        o_update : upd                              ,
+        o_updated: updated                          ,
+    );
+
+    assign o_led[4:0] = ~{cnt[23], rd};
+    assign o_led[5]   = if ctrl[8] ? 1'b0 : 'z;
+}

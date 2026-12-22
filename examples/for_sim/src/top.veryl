@@ -1,0 +1,122 @@
+/// for 文（展開、break、入れ子、rev、step、配列・メモリへの書き込み）を sim_compare.py で確かめる（実機では使わない）。
+module Top (
+    i_clk  : input  'a clock          ,
+    i_rst_n: input  'a reset_async_low,
+    i_a    : input  'a logic       <8>,
+    i_w    : input  'a logic          ,
+    i_wa   : input  'a logic       <2>,
+    i_ra   : input  'a logic       <2>,
+    o_rev  : output 'a logic       <8>,
+    o_cnt  : output 'a logic       <4>,
+    o_q    : output 'a logic       <8>,
+    o_ff1  : output 'a logic       <4>,
+    o_lz   : output 'a logic       <4>,
+    o_nest : output 'a logic       <16>,
+    o_step : output 'a logic       <8>,
+    o_rd   : output 'a logic       <8>,
+    o_sum  : output 'a logic       <12>,
+    o_sr   : output 'a logic       <8>,
+    o_mem  : output 'a logic       <8>,
+) {
+    always_comb {
+        for i in 0..8 {
+            o_rev[i] = i_a[7 - i];
+        }
+    }
+    var c: 'a logic<4>;
+    always_comb {
+        c = 0;
+        for i in 0..8 {
+            c += i_a[i];
+        }
+    }
+    assign o_cnt = c;
+    // 最下位の 1 の位置（break、実行時に決まる）。なければ 8
+    always_comb {
+        o_ff1 = 8;
+        for i in 0..8 {
+            if i_a[i] {
+                o_ff1 = i;
+                break;
+            }
+        }
+    }
+    // 逆順と break: 最上位の 1 から数えた 0 の数
+    always_comb {
+        o_lz = 0;
+        for i in rev 0..8 {
+            if i_a[i] {
+                break;
+            }
+            o_lz += 1;
+        }
+    }
+    // 入れ子
+    always_comb {
+        o_nest = 0;
+        for i in 0..4 {
+            for j in 0..4 {
+                o_nest[i * 4 + j] = i_a[i] & i_a[4 + j];
+            }
+        }
+    }
+    // step
+    always_comb {
+        o_step = 0;
+        for i in 0..8 step += 2 {
+            o_step[i] = i_a[i];
+        }
+        for i in 1..8 step *= 2 {
+            o_step[i] = ~i_a[i];
+        }
+    }
+    // ループの変数の算術
+    always_comb {
+        o_sum = 0;
+        for i in 0..8 {
+            o_sum += i * i_a[i];
+        }
+    }
+    // 配列（レジスタファイル）のリセットを for で
+    var rf: 'a logic<8> [4];
+    always_ff {
+        if_reset {
+            for i in 0..4 {
+                rf[i] = i * 3;
+            }
+            o_q = 0;
+        } else {
+            for i in 0..8 {
+                o_q[i] = o_q[i] ^ i_a[i];
+            }
+            for i in 0..4 {
+                if i_w && i_wa == i {
+                    rf[i] = i_a + i;
+                }
+            }
+        }
+    }
+    assign o_rd = rf[i_ra];
+
+    // シフトレジスタ（always_ff の本体で定数の添字で書く配列）
+    var sr: 'a logic<8> [5];
+    always_ff (i_clk) {
+        sr[0] = i_a;
+        for i in 1..5 {
+            sr[i] = sr[i - 1];
+        }
+    }
+    assign o_sr = sr[i_ra] ^ sr[4];
+    // メモリ（動的な番地）への書き込みを for の中で（バイトごとの書き込み）
+    var mem: 'a logic<8> [64];
+    var waddr: 'a logic<6>;
+    assign waddr = {i_wa, i_a[3:0]};
+    always_ff (i_clk) {
+        for i in 0..2 {
+            if i_w && i_a[4 + i] {
+                mem[waddr][i * 4+:4] = i_a[i * 4+:4];
+            }
+        }
+        o_mem = mem[{i_ra, i_a[7:4]}];
+    }
+}

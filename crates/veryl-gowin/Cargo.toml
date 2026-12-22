@@ -1,0 +1,25 @@
+[package]
+name = "veryl-gowin"
+description = "Veryl から GOWIN FPGA のビットストリームを作るツール（veryl gowin サブコマンド）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "veryl-gowin"
+path = "src/main.rs"
+
+[dependencies]
+wir.workspace = true
+gowin-front.workspace = true
+gowin-synth.workspace = true
+gowin-chipdb.workspace = true
+gowin-bitgen.workspace = true
+gowin-route.workspace = true
+gowin-place.workspace = true
+gowin-sta.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+log.workspace = true

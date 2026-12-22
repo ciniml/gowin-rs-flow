@@ -1,0 +1,28 @@
+// Tang Nano 9K: 27 MHz 発振器、リセットボタン（ピン 4、押すと 0）、LED（負論理、1.8 V バンク）
+IO_LOC  "i_clk" 52;
+IO_PORT "i_clk" IO_TYPE=LVCMOS33;
+IO_LOC  "i_rst_n" 4;
+IO_PORT "i_rst_n" IO_TYPE=LVCMOS18 PULL_MODE=UP;
+
+// 双方向のピン: 下側のピンヘッダ（何もつながないこと）。25・26 はプルアップ、27・28 はプルダウン
+IO_LOC  "io_p[0]" 25;
+IO_LOC  "io_p[1]" 26;
+IO_LOC  "io_p[2]" 27;
+IO_LOC  "io_p[3]" 28;
+IO_PORT "io_p[0]" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_PORT "io_p[1]" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_PORT "io_p[2]" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_PORT "io_p[3]" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+
+IO_LOC  "o_led[0]" 10;
+IO_LOC  "o_led[1]" 11;
+IO_LOC  "o_led[2]" 13;
+IO_LOC  "o_led[3]" 14;
+IO_LOC  "o_led[4]" 15;
+IO_LOC  "o_led[5]" 16;
+IO_PORT "o_led[0]" IO_TYPE=LVCMOS18;
+IO_PORT "o_led[1]" IO_TYPE=LVCMOS18;
+IO_PORT "o_led[2]" IO_TYPE=LVCMOS18;
+IO_PORT "o_led[3]" IO_TYPE=LVCMOS18;
+IO_PORT "o_led[4]" IO_TYPE=LVCMOS18;
+IO_PORT "o_led[5]" IO_TYPE=LVCMOS18;

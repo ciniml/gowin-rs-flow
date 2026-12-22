@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+# crates.io には出さない（Veryl の解析器を fork から取っている間は出せない。出すかどうかは未定）
+publish = false
+
+[workspace.dependencies]
+wir = { path = "crates/wir" }
+gowin-front = { path = "crates/gowin-front" }
+gowin-synth = { path = "crates/gowin-synth" }
+gowin-chipdb = { path = "crates/gowin-chipdb" }
+gowin-bitgen = { path = "crates/gowin-bitgen" }
+gowin-route = { path = "crates/gowin-route" }
+gowin-place = { path = "crates/gowin-place" }
+gowin-sta = { path = "crates/gowin-sta" }
+# Veryl の解析 IR は内部 API なので版を固定する
+veryl-parser = "=0.22.1"
+veryl-analyzer = "=0.22.1"
+veryl-metadata = "=0.22.1"
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+log = "0.4"
+rmpv = "1.3"
+lzma-rs = "0.3"
+regex = "1"
+
+[profile.release]
+debug = 1
+
+# veryl-analyzer 0.22.1 は、ジェネリック引数で渡したモジュールのインスタンスのパラメータの上書きを黙って捨てる
+# （本家の aa78461e で修正済み、0.23.0 より後のリリースに入る予定）。それまでは、v0.22.1 にその修正だけを当てた
+# fork を使う（fork の veryl-analyzer は、ほかの veryl-* を crates.io から取る。git から取ると veryl-parser の
+# ビルドで構文解析器を作り直し、20 分以上かかる）
+[patch.crates-io]
+veryl-analyzer = { git = "https://github.com/ciniml/veryl", rev = "c97e3a20152b266f5fe1b57b6ca315f72dbc557d" }

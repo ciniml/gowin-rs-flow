@@ -1,0 +1,449 @@
+//! Apicula のチップ DB を読む。
+//!
+//! DB は同梱せず、利用者の環境にインストールされた Apicula（PyPI の `apycula`）から実行時に読む
+//! （doc/apicula-and-vendor-data.md）。読むのは次の 2 つ。
+//! - `<apycula>/<family>.msgpack.xz`: msgspec で書かれたデバイス記述（`chipdb.py` の `Device`）
+//! - `<apycula>/attrids.py`: 属性名・値名から番号への表（単純な辞書リテラルだけのファイル）
+//!
+//! 読み込むのは、ビットストリーム生成と配置配線に必要な部分だけ。
+
+#![allow(clippy::needless_range_loop, clippy::type_complexity)]
+
+pub mod arch;
+pub mod fasthash;
+pub mod lw;
+mod attrids;
+mod msgpack;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+
+pub use attrids::AttrIds;
+
+/// タイル内のビット位置（行, 列）。
+pub type Coord = (u16, u16);
+
+/// 機能の組（`logicinfo` の番号の並び）→ ヒューズの表。キーの 0 は「以降なし」、負数は「その機能が無いこと」。
+pub type FeatureTable = Vec<(Vec<i64>, Vec<Coord>)>;
+
+/// `dest → src → ヒューズ`。
+pub type PipTable = HashMap<String, HashMap<String, Vec<Coord>>>;
+
+/// `dest → [(この src のどれにもつながらないとき, 立てるヒューズ)]`。
+pub type AloneTable = HashMap<String, Vec<(HashSet<String>, Vec<Coord>)>>;
+
+#[derive(Debug, Default)]
+pub struct Bel {
+    /// LUT の真理値表の各ビット → ヒューズ（ビットが 0 のときに立てる）。
+    pub flags: HashMap<i64, Vec<Coord>>,
+    /// 排他的なモード → ヒューズ（ALU のモードなど）。
+    pub modes: HashMap<String, Vec<Coord>>,
+    /// ポート名 → ワイヤ名（IO などでは複数のこともあるので先頭だけ持つ）。
+    pub portmap: HashMap<String, String>,
+    /// 差動 IO に使えるか、真の LVDS か、P 側か（IOB だけ）。
+    pub is_diff: bool,
+    pub is_true_lvds: bool,
+    pub is_diff_p: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Tile {
+    pub width: usize,
+    pub height: usize,
+    pub ttyp: u32,
+    pub pips: PipTable,
+    pub clock_pips: PipTable,
+    pub alonenode: AloneTable,
+    pub alonenode_6: AloneTable,
+    pub bels: HashMap<String, Bel>,
+}
+
+/// 縦の長配線の 1 区間（`Device.segments`）。
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub x: usize,
+    pub idx: usize,
+    pub min_x: usize,
+    pub min_y: usize,
+    pub max_x: usize,
+    pub max_y: usize,
+    pub top_row: usize,
+    pub bottom_row: usize,
+    pub top_wire: String,
+    pub bottom_wire: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Device {
+    pub family: String,
+    /// `grid[row][col]` = タイル種別。
+    pub grid: Vec<Vec<u32>>,
+    pub tiles: HashMap<u32, Tile>,
+    /// `IOT2A` などのピン名 → バンク番号。
+    pub pin_bank: HashMap<String, i64>,
+    pub cmd_hdr: Vec<Vec<u8>>,
+    pub cmd_ftr: Vec<Vec<u8>>,
+    /// 表名 → (属性番号, 値番号) → 機能番号。
+    pub logicinfo: HashMap<String, HashMap<(i64, i64), i64>>,
+    /// タイル種別 → 表名 → 機能の対 → ヒューズ。
+    pub shortval: HashMap<u32, HashMap<String, FeatureTable>>,
+    /// タイル種別 → 表名 → 機能の 16 組 → ヒューズ。
+    pub longval: HashMap<u32, HashMap<String, FeatureTable>>,
+    /// タイル種別 → 常に立てるヒューズ。
+    pub const_fuses: HashMap<u32, Vec<Coord>>,
+    /// (row, col) → HCLK の PIP（位置に依存するのでタイル種別とは別）。
+    pub hclk_pips: HashMap<(u32, u32), PipTable>,
+    /// 全 IO の位置名（`IOT2A` など）。未使用 IO の設定に使う。
+    pub io_cfg: Vec<String>,
+    /// 角のタイルをどの辺の IO として扱うか。
+    pub corner_tiles_io: HashMap<(u32, u32), String>,
+    /// 常につながっているワイヤの組（グローバルクロックなど）。(名前, [(row, col, wire)])
+    pub nodes: Vec<(String, Vec<(u32, u32, String)>)>,
+    /// 機能 → タイル種別（'C' = 論理、'M' = SSRAM、'I' = IO など）。
+    pub tile_types: HashMap<String, Vec<u32>>,
+    pub chip_flags: Vec<String>,
+    /// ワイヤ名 → 遅延の種類。
+    pub wire_delay: HashMap<String, String>,
+    /// 速度グレード → 群（`lut`、`wire` など）→ 項目 → 値。遅延は [FF, FR, RR, RF]（ns）、`X0FanNum` などは要素 1 個。
+    pub timing: HashMap<String, HashMap<String, HashMap<String, Vec<f64>>>>,
+    /// 型番 → (パッケージ, 品種, 速度グレード)。
+    pub packages: HashMap<String, (String, String, String)>,
+    /// 品種 → パッケージ → ピン番号 → IO の位置名（`IOR17A` など）。
+    pub pinout: HashMap<String, HashMap<String, HashMap<String, String>>>,
+    /// (品種, パッケージ, ピン番号) → 兼用の機能（`SI`・`D2`・`READY` など）。
+    pub pin_funcs: HashMap<(String, String, String), Vec<String>>,
+    /// 分割された縦の長配線（クロック列）。
+    pub segments: Vec<Segment>,
+    /// GSR の入力ワイヤ ((row, col), wire)。
+    /// PLL が使えないタイル (row, col)（`extra_func` の `disabled`）。
+    pub disabled_pll: Vec<(u32, u32)>,
+    /// BSRAM のある行（昇順）。BSRAM の初期値の領域はこの順に 256 行ずつ並ぶ。
+    pub simplio_rows: Vec<usize>,
+    pub gsr_wire: Option<((u32, u32), String)>,
+    /// ユーザー回路から JTAG を使うセル（`GW_JTAG`）。
+    pub jtag: Option<Jtag>,
+    /// タイル列・行の先頭のビット位置（`fuse_bitmap` の配置）。
+    pub row_offset: Vec<usize>,
+    pub col_offset: Vec<usize>,
+}
+
+/// `GW_JTAG` のセル。JTAG の 4 本のピンは専用で、パッドのポートはワイヤを持たない。
+#[derive(Clone, Debug)]
+pub struct Jtag {
+    pub row: u32,
+    pub col: u32,
+    /// ポート名 → タイルのワイヤ名（パッドのポートと `pause_dr_o` を除く）。
+    pub inputs: Vec<(String, String)>,
+    pub outputs: Vec<(String, String)>,
+    /// JTAG のピンの IO の位置名（`IOL11A` など）。Gowin EDA は GW_JTAG を使うと、これらを IBUF（TMS・TCK・TDI）と
+    /// OBUF（TDO）にする（OBUF の入力は配線しない）。
+    pub pads: Vec<(String, String)>,
+}
+
+impl Device {
+    pub fn rows(&self) -> usize {
+        self.grid.len()
+    }
+    pub fn cols(&self) -> usize {
+        self.grid[0].len()
+    }
+    pub fn ttyp(&self, x: usize, y: usize) -> u32 {
+        self.grid[y][x]
+    }
+    /// SSRAM（RAM16SDP4）を置ける M タイルの数。GW1NS-4 などには M タイルがない。
+    pub fn ssram_tiles(&self) -> usize {
+        let m = self.tile_types.get("M").map_or(&[][..], |v| v.as_slice());
+        self.grid.iter().flatten().filter(|t| m.contains(t)).count()
+    }
+    /// (x = 列, y = 行) のタイル。
+    pub fn tile(&self, x: usize, y: usize) -> &Tile {
+        &self.tiles[&self.grid[y][x]]
+    }
+    /// FF の D を SEL から取れる（CLS0〜2 に `REG0_SD = 0`・`REG1_SD = 0` のヒューズがある）タイル種別。
+    /// 属性の番号は Apicula の attrids（cls_attrids の REG0_SD = 11・REG1_SD = 12、cls_attrvals の "0" = 1）。
+    /// GW1N にもヒューズはあるが、公式ツールは使わない（Tang Nano 9K の設計 2 個で 0 か所）ので GW2A だけにする。
+    pub fn ff_sel_ttypes(&self) -> HashSet<u32> {
+        if !self.family.starts_with("GW2A") {
+            return Default::default();
+        }
+        let Some(li) = self.logicinfo.get("SLICE") else { return Default::default() };
+        let codes: Vec<i64> = [(11, 1), (12, 1)].iter().filter_map(|k| li.get(k).copied()).filter(|&c| c != 0).collect();
+        if codes.len() != 2 {
+            return Default::default();
+        }
+        self.shortval
+            .iter()
+            .filter(|(_, t)| {
+                (0..3).all(|i| {
+                    t.get(&format!("CLS{i}"))
+                        .is_some_and(|tab| codes.iter().all(|c| tab.iter().any(|(k, f)| k.contains(c) && !f.is_empty())))
+                })
+            })
+            .map(|(&ty, _)| ty)
+            .collect()
+    }
+
+    /// ビットストリーム全体の行数・列数。
+    pub fn height(&self) -> usize {
+        *self.row_offset.last().unwrap()
+    }
+    pub fn width(&self) -> usize {
+        *self.col_offset.last().unwrap()
+    }
+
+    /// バンク番号 → バンクのヒューズを持つタイルの (x, y)。`BANKn` という BEL を持つタイルを走査する
+    /// （同じ番号が複数あれば後勝ち。`chipdb.Device.bank_tiles` と同じ）。
+    pub fn bank_tiles(&self) -> Vec<(i64, (usize, usize))> {
+        let mut res: Vec<(i64, (usize, usize))> = Vec::new();
+        for row in 0..self.rows() {
+            for col in 0..self.cols() {
+                let mut names: Vec<&String> = self.tile(col, row).bels.keys().collect();
+                names.sort();
+                for b in names {
+                    if let Some(n) = b.strip_prefix("BANK")
+                        && let Ok(n) = n.parse::<i64>()
+                    {
+                        match res.iter_mut().find(|(k, _)| *k == n) {
+                            Some(e) => e.1 = (col, row),
+                            None => res.push((n, (col, row))),
+                        }
+                    }
+                }
+            }
+        }
+        res
+    }
+
+    /// 位置 (row, col) の IO のピン名（`IOT3` など、A/B なし）。`chipdb.rc2tbrl_0` と同じ。
+    pub fn loc_pin_name(&self, row: usize, col: usize) -> String {
+        let edge = match self.corner_tiles_io.get(&(row as u32, col as u32)) {
+            Some(e) => e.clone(),
+            None => {
+                if row == 0 {
+                    "T".into()
+                } else if row == self.rows() - 1 {
+                    "B".into()
+                } else if col == 0 {
+                    "L".into()
+                } else if col == self.cols() - 1 {
+                    "R".into()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        let idx = if edge == "T" || edge == "B" { col + 1 } else { row + 1 };
+        format!("IO{edge}{idx}")
+    }
+
+    /// 位置 (x, y) の IO のバンク。IO でなければ `None`。
+    pub fn loc_bank(&self, x: usize, y: usize) -> Option<i64> {
+        let name = self.loc_pin_name(y, x);
+        self.pin_bank.get(&format!("{name}A")).or_else(|| self.pin_bank.get(&format!("{name}B"))).copied()
+    }
+
+    /// 型番（`GW1NR-LV9QN88PC6/I5` など）とピン番号から IO の位置名。
+    pub fn pin_location(&self, partno: &str, pin: &str) -> Result<String> {
+        let (pkg, variant, _) = self.packages.get(partno).ok_or_else(|| anyhow!("型番 {partno} が DB にない"))?;
+        self.pinout
+            .get(variant)
+            .and_then(|m| m.get(pkg))
+            .and_then(|m| m.get(pin))
+            .cloned()
+            .ok_or_else(|| anyhow!("{partno} にピン {pin} がない"))
+    }
+
+    /// 既定では普通の IO に使えない兼用ピンなら、その種類（`JTAG`・`SSPI`・`MSPI`・`READY`・`DONE`）。
+    /// Gowin の公式ツールで、機能の付いたピンすべてに出力を置いて PR2017 "dedicated pin" になったもの
+    /// （GW1NR-9C の QN88P と GW2A-18C の PG256 で同じ）。RECONFIG_N・MODE・DOUT・FASTRD_N・クロックや PLL の入力は使える。
+    pub fn dedicated_pin(&self, partno: &str, pin: &str) -> Option<&'static str> {
+        let (pkg, variant, _) = self.packages.get(partno)?;
+        let fs = self.pin_funcs.get(&(variant.clone(), pkg.clone(), pin.to_string()))?;
+        fs.iter().find_map(|f| match f.as_str() {
+            "TMS" | "TCK" | "TDI" | "TDO" => Some("JTAG"),
+            "SCLK" | "SSPI_CS_N" | "SO" | "SI" | "DIN" => Some("SSPI"),
+            "MCLK" | "MCS_N" | "MI" | "MO" => Some("MSPI"),
+            "READY" => Some("READY"),
+            "DONE" => Some("DONE"),
+            _ => None,
+        })
+    }
+
+    /// `IOT2A` → (x, y, "A")。
+    pub fn io_loc_to_xy(&self, loc: &str) -> Result<(usize, usize, String)> {
+        let b = loc.as_bytes();
+        if b.len() < 5 {
+            bail!("IO 位置名が短すぎる: {loc}");
+        }
+        let side = b[2] as char;
+        let num: usize = loc[3..loc.len() - 1].parse().with_context(|| format!("IO 位置名: {loc}"))?;
+        let idx = loc[loc.len() - 1..].to_string();
+        let (col, row) = match side {
+            'T' => (num - 1, 0),
+            'B' => (num - 1, self.rows() - 1),
+            'L' => (0, num - 1),
+            'R' => (self.cols() - 1, num - 1),
+            _ => bail!("IO 位置名の辺が不明: {loc}"),
+        };
+        Ok((col, row, idx))
+    }
+}
+
+/// 機能の集合 `attrs` に合う行のヒューズをすべて集める（`chipdb.get_table_fuses`）。
+pub fn table_fuses<'a>(attrs: &HashSet<i64>, table: impl IntoIterator<Item = (&'a [i64], &'a [Coord])>) -> HashSet<Coord> {
+    let mut bits = HashSet::new();
+    for (key, fuses) in table {
+        let mut full = true;
+        for &a in key {
+            if a == 0 {
+                break;
+            }
+            if a > 0 {
+                if !attrs.contains(&a) {
+                    full = false;
+                    break;
+                }
+            } else if attrs.contains(&-a) {
+                full = false;
+                break;
+            }
+        }
+        if full {
+            bits.extend(fuses.iter().copied());
+        }
+    }
+    bits
+}
+
+/// Apicula のインストール先。
+pub fn find_apycula_dir() -> Result<PathBuf> {
+    if let Ok(d) = std::env::var("APYCULA_DIR") {
+        return Ok(PathBuf::from(d));
+    }
+    let mut cands = Vec::new();
+    if let Ok(oss) = std::env::var("OSS_CAD_SUITE") {
+        cands.push(PathBuf::from(oss));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let opt = Path::new(&home).join("opt");
+        if let Ok(rd) = std::fs::read_dir(&opt) {
+            let mut v: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("oss-cad-suite")))
+                .collect();
+            v.sort();
+            v.reverse();
+            cands.extend(v);
+        }
+    }
+    for c in &cands {
+        let lib = c.join("lib");
+        if let Ok(rd) = std::fs::read_dir(&lib) {
+            for e in rd.flatten() {
+                let p = e.path().join("site-packages/apycula");
+                if p.join("attrids.py").exists() {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    // python3 に入っていればそれを使う
+    if let Ok(out) = std::process::Command::new("python3")
+        .args(["-I", "-c", "import apycula, os; print(os.path.dirname(apycula.__file__))"])
+        .output()
+        && out.status.success()
+    {
+        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if p.join("attrids.py").exists() {
+            return Ok(p);
+        }
+    }
+    Err(anyhow!("Apicula が見つからない。APYCULA_DIR か OSS_CAD_SUITE を設定してください"))
+}
+
+/// チップ DB と属性 ID 表。
+pub struct ChipDb {
+    pub dev: Device,
+    pub ids: AttrIds,
+}
+
+impl ChipDb {
+    pub fn load(apycula_dir: &Path, family: &str) -> Result<ChipDb> {
+        let dbp = apycula_dir.join(format!("{family}.msgpack.xz"));
+        let dev = msgpack::load_device(&dbp, family).with_context(|| format!("{} の読み込み", dbp.display()))?;
+        let idp = apycula_dir.join("attrids.py");
+        let ids = AttrIds::parse(&std::fs::read_to_string(&idp).with_context(|| format!("{} の読み込み", idp.display()))?)?;
+        Ok(ChipDb { dev, ids })
+    }
+
+    /// `(属性, 値)` を表 `table`（`logicinfo` の表名）の機能番号にして `av` に加える。
+    /// 番号は `ids_name`（`attrids.py` の `<ids_name>_attrids` / `_attrvals`）で引く。
+    /// 機能番号 0 は加えない（`chipdb.add_attr_val` と同じ）。
+    pub fn add_attr_val(&self, table: &str, ids_name: &str, attr: &str, val: &str, av: &mut HashSet<i64>) -> Result<()> {
+        let a = self.ids.attr(ids_name, attr)?;
+        let v = self.ids.val(ids_name, val)?;
+        let t = self.dev.logicinfo.get(table).ok_or_else(|| anyhow!("logicinfo に表 {table} がない"))?;
+        if let Some(&code) = t.get(&(a, v))
+            && code != 0
+        {
+            av.insert(code);
+        }
+        Ok(())
+    }
+
+    /// 値を番号で与える `add_attr_val`（PLL の分周比のような数値の属性）。
+    pub fn add_attr_num(&self, table: &str, ids_name: &str, attr: &str, val: i64, av: &mut HashSet<i64>) -> Result<()> {
+        let a = self.ids.attr(ids_name, attr)?;
+        let t = self.dev.logicinfo.get(table).ok_or_else(|| anyhow!("logicinfo に表 {table} がない"))?;
+        if let Some(&code) = t.get(&(a, val))
+            && code != 0
+        {
+            av.insert(code);
+        }
+        Ok(())
+    }
+
+    pub fn shortval_fuses(&self, ttyp: u32, av: &HashSet<i64>, table: &str) -> Result<HashSet<Coord>> {
+        let t = self
+            .dev
+            .shortval
+            .get(&ttyp)
+            .and_then(|m| m.get(table))
+            .ok_or_else(|| anyhow!("shortval[{ttyp}][{table}] がない"))?;
+        Ok(table_fuses(av, t.iter().map(|(k, f)| (k.as_slice(), f.as_slice()))))
+    }
+
+    pub fn longval_fuses(&self, ttyp: u32, av: &HashSet<i64>, table: &str) -> Result<HashSet<Coord>> {
+        let t = self
+            .dev
+            .longval
+            .get(&ttyp)
+            .and_then(|m| m.get(table))
+            .ok_or_else(|| anyhow!("longval[{ttyp}][{table}] がない"))?;
+        Ok(table_fuses(av, t.iter().map(|(k, f)| (k.as_slice(), f.as_slice()))))
+    }
+
+    /// `longval[ttyp][table]` のうち先頭がバンク番号 `bank` の行を、先頭を除いて引く。
+    pub fn bank_fuses(&self, ttyp: u32, av: &HashSet<i64>, table: &str, bank: i64) -> Result<HashSet<Coord>> {
+        let t = self
+            .dev
+            .longval
+            .get(&ttyp)
+            .and_then(|m| m.get(table))
+            .ok_or_else(|| anyhow!("longval[{ttyp}][{table}] がない"))?;
+        Ok(table_fuses(av, t.iter().filter(|(k, _)| k[0] == bank).map(|(k, f)| (&k[1..], f.as_slice()))))
+    }
+
+    /// バンクのタイルにある IOBA（なければ IOBB）の表。
+    pub fn bank_io_fuses(&self, ttyp: u32, av: &HashSet<i64>) -> Result<HashSet<Coord>> {
+        let Some(m) = self.dev.longval.get(&ttyp) else { return Ok(HashSet::new()) };
+        let t = match m.get("IOBA").or_else(|| m.get("IOBB")) {
+            Some(t) => t,
+            None => return Ok(HashSet::new()),
+        };
+        Ok(table_fuses(av, t.iter().map(|(k, f)| (k.as_slice(), f.as_slice()))))
+    }
+}

@@ -1,0 +1,320 @@
+/// X9 の BSRAM と、読み書きのクロックが違う BSRAM の確認。ホストから JTAG（ER1）で 64 ビットの DR を読む（LSB から出る）:
+///   [7:0] M1 の検査の回数、[15:8] M1 の誤り、[23:16] M2 の周回、[31:24] M2 の誤り、
+///   [39:32] M3 の周回、[47:40] M3 の誤り、[55:48] M4 の周回、[63:56] M4 の誤り（誤りは 255 で止まる）
+/// - M1: 9 ビット × 2048（SDPX9B 1 個）。27 MHz で書き、rPLL の 74.25 MHz で読む。書き手が全番地を書き終えると
+///   読み手に知らせ（トグルを 2 段の FF で受ける）、読み手が全番地を読んで比べ終えると書き手に返す。世代ごとに値を変える
+/// - M2: 18 ビット × 1024（SDPX9B 1 個）。同じクロックで、毎クロック wp に書き、wp - k を読む（k = 周回の下位 2 ビット。
+///   k = 1 は遅らせた書き込みとの衝突で回し込みを通る。k = 0 は同じ番地の読み書きで、書く前の値を読む）
+/// - M3: 36 ビット × 512 の ROM（pROMX9 1 個。初期値は f3）。順に読んで、論理で計算した f3 と比べる
+/// - M4: 18 ビット × 1024 の SP（SPX9 1 個）。同じ番地に書きながら読む（書く前の値 = 前の周回の値）
+/// LED0〜3: M1〜M4 が誤りなしで 1 回以上回った（点灯）。LED4: PLL のロック。LED5: 約 0.8 Hz で点滅
+module Top (
+    i_clk  : input  'a clock          ,
+    i_rst_n: input  'a reset_async_low,
+    o_led  : output 'a logic       <6>,
+) {
+    var clk_b: 'b clock;
+    var lock : 'a logic;
+
+    // 74.25 MHz = 27 MHz × 11 / 4
+    unsafe (cdc) {
+        inst u_pll: gowin::rPLL #(
+            FCLKIN   : "27",
+            IDIV_SEL : 3   ,
+            FBDIV_SEL: 10  ,
+            ODIV_SEL : 8   ,
+        ) (
+            CLKIN   : i_clk,
+            CLKFB   : 0    ,
+            RESET   : 0    ,
+            RESET_P : 0    ,
+            FBDSEL  : 0    ,
+            IDSEL   : 0    ,
+            ODSEL   : 0    ,
+            PSDA    : 0    ,
+            DUTYDA  : 0    ,
+            FDLY    : 0    ,
+            CLKOUT  : clk_b,
+            LOCK    : lock ,
+            CLKOUTP : _    ,
+            CLKOUTD : _    ,
+            CLKOUTD3: _    ,
+        );
+    }
+
+    // clk_b のリセット: i_rst_n と PLL のロックで、解除は clk_b に同期させる
+    var rst_b_s: 'b logic<2>      ;
+    var rst_b_n: 'b reset_async_low;
+    unsafe (cdc) {
+        always_ff (clk_b, i_rst_n) {
+            if_reset {
+                rst_b_s = 0;
+            } else {
+                rst_b_s = {rst_b_s[0], lock};
+            }
+        }
+    }
+    assign rst_b_n = rst_b_s[1];
+
+    function sat_inc (
+        x: input logic<8>,
+    ) -> logic<8> {
+        return if x == 8'hff ? x : x + 1;
+    }
+
+    // ---- M1: 9 ビット × 2048、書き込み 27 MHz・読み出し 74.25 MHz ----
+    function f1 (
+        g: input logic<8> ,
+        a: input logic<11>,
+    ) -> logic<9> {
+        return a[8:0] ^ {a[10:9], 7'b0} ^ {7'b0, a[10:9]} ^ {g, g[0]};
+    }
+
+    var m1: logic<9> [2048];
+
+    var w1_addr : 'a logic<11>;
+    var w1_gen  : 'a logic<8> ;
+    var w1_busy : 'a logic    ;
+    var w1_req  : 'a logic    ;
+    var w1_ack_s: 'a logic<3> ;
+    var m1_pass : 'a logic<8> ;
+    var m1_err  : 'a logic<8> ;
+
+    var r1_req_s: 'b logic<3> ;
+    var r1_busy : 'b logic    ;
+    var r1_addr : 'b logic<11>;
+    var r1_gen  : 'b logic<8> ;
+    var r1_v    : 'b logic    ;
+    var r1_last : 'b logic    ;
+    var r1_a_q  : 'b logic<11>;
+    var r1_q    : 'b logic<9> ;
+    var r1_ack  : 'b logic    ;
+    var r1_err  : 'b logic<8> ;
+    var r1_pass : 'b logic<8> ;
+
+    unsafe (cdc) {
+        always_ff (i_clk) {
+            if w1_busy {
+                m1[w1_addr] = f1(w1_gen, w1_addr);
+            }
+        }
+        always_ff (clk_b) {
+            r1_q = m1[r1_addr];
+        }
+        // 書き手
+        always_ff (i_clk, i_rst_n) {
+            if_reset {
+                w1_addr  = 0;
+                w1_gen   = 0;
+                w1_busy  = 0;
+                w1_req   = 0;
+                w1_ack_s = 0;
+                m1_pass  = 0;
+                m1_err   = 0;
+            } else {
+                w1_ack_s = {w1_ack_s[1:0], r1_ack};
+                if w1_busy {
+                    w1_addr += 1;
+                    if w1_addr == 11'h7ff {
+                        w1_busy = 0;
+                        w1_req  = ~w1_req;
+                    }
+                } else if w1_ack_s[2] != w1_ack_s[1] {
+                    // 読み手の数は、ack が変わる前に決まっている
+                    m1_pass = r1_pass;
+                    m1_err  = r1_err;
+                    w1_gen  += 1;
+                    w1_busy = 1;
+                } else if w1_gen == 0 && w1_addr == 0 && !w1_req && w1_ack_s == 0 {
+                    w1_busy = lock;
+                }
+            }
+        }
+        // 読み手
+        always_ff (clk_b, rst_b_n) {
+            if_reset {
+                r1_req_s = 0;
+                r1_busy  = 0;
+                r1_addr  = 0;
+                r1_gen   = 0;
+                r1_v     = 0;
+                r1_last  = 0;
+                r1_a_q   = 0;
+                r1_ack   = 0;
+                r1_err   = 0;
+                r1_pass  = 0;
+            } else {
+                r1_req_s = {r1_req_s[1:0], w1_req};
+                r1_v     = r1_busy;
+                r1_a_q   = r1_addr;
+                r1_last  = r1_busy && r1_addr == 11'h7ff;
+                if r1_v && r1_q != f1(r1_gen, r1_a_q) {
+                    r1_err = sat_inc(r1_err);
+                }
+                if r1_busy {
+                    r1_addr += 1;
+                    if r1_addr == 11'h7ff {
+                        r1_busy = 0;
+                    }
+                } else if r1_req_s[2] != r1_req_s[1] {
+                    r1_busy = 1;
+                }
+                if r1_last {
+                    r1_pass += 1;
+                    r1_gen  += 1;
+                    r1_ack  = ~r1_ack;
+                }
+            }
+        }
+    }
+
+    // ---- M2: 18 ビット × 1024、同じクロック、wp に書いて wp - k を読む ----
+    function h2 (
+        a  : input logic<10>,
+        lap: input logic<8> ,
+    ) -> logic<18> {
+        return {a ^ {lap, 2'b11}, lap ^ a[9:2]};
+    }
+
+    var m2    : 'a logic<18> [1024];
+    var wp    : 'a logic<10>;
+    var lap2  : 'a logic<8> ;
+    var k2    : 'a logic<10>;
+    var rp    : 'a logic<10>;
+    var q2    : 'a logic<18>;
+    var e2    : 'a logic<18>;
+    var v2    : 'a logic    ;
+    var m2_err: 'a logic<8> ;
+
+    assign k2 = {8'b0, lap2[1:0]};
+    assign rp = wp - k2;
+
+    always_ff (i_clk) {
+        m2[wp] = h2(wp, lap2);
+        q2     = m2[rp];
+    }
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            wp     = 0;
+            lap2   = 0;
+            e2     = 0;
+            v2     = 0;
+            m2_err = 0;
+        } else {
+            // rp に最後に書いたのは、k > 0 かつ wp >= k なら今の周回、それ以外は前の周回
+            e2 = h2(rp, if k2 != 0 && wp >= k2 ? lap2 : lap2 - 1);
+            v2 = lap2 != 0;
+            if v2 && q2 != e2 {
+                m2_err = sat_inc(m2_err);
+            }
+            wp += 1;
+            if wp == 10'h3ff {
+                lap2 += 1;
+            }
+        }
+    }
+
+    // ---- M3: 36 ビット × 512 の ROM ----
+    const ROM3: logic<36> [512] = '{36'hd2ffd6600, 36'hd27f96820, 36'hd3ff56a40, 36'hd37f16c60, 36'hd0fed6e80, 36'hd07e970a0, 36'hd1fe572c0, 36'hd17e174e0, 36'hd6fdd7700, 36'hd67d97920, 36'hd7fd57b40, 36'hd77d17d60, 36'hd4fcd7f80, 36'hd47c981a0, 36'hd5fc583c0, 36'hd57c185e0, 36'hdafbd8601, 36'hda7b98821, 36'hdbfb58a41, 36'hdb7b18c61, 36'hd8fad8e81, 36'hd87a990a1, 36'hd9fa592c1, 36'hd97a194e1, 36'hdef9d9701, 36'hde7999921, 36'hdff959b41, 36'hdf7919d61, 36'hdcf8d9f81, 36'hdc789a1a1, 36'hddf85a3c1, 36'hdd781a5e1, 36'hc2f7da602, 36'hc2779a822, 36'hc3f75aa42, 36'hc3771ac62, 36'hc0f6dae82, 36'hc0769b0a2, 36'hc1f65b2c2, 36'hc1761b4e2, 36'hc6f5db702, 36'hc6759b922, 36'hc7f55bb42, 36'hc7751bd62, 36'hc4f4dbf82, 36'hc4749c1a2, 36'hc5f45c3c2, 36'hc5741c5e2, 36'hcaf3dc603, 36'hca739c823, 36'hcbf35ca43, 36'hcb731cc63, 36'hc8f2dce83, 36'hc8729d0a3, 36'hc9f25d2c3, 36'hc9721d4e3, 36'hcef1dd703, 36'hce719d923, 36'hcff15db43, 36'hcf711dd63, 36'hccf0ddf83, 36'hcc709e1a3, 36'hcdf05e3c3, 36'hcd701e5e3, 36'hf2efde604, 36'hf26f9e824, 36'hf3ef5ea44, 36'hf36f1ec64, 36'hf0eedee84, 36'hf06e9f0a4, 36'hf1ee5f2c4, 36'hf16e1f4e4, 36'hf6eddf704, 36'hf66d9f924, 36'hf7ed5fb44, 36'hf76d1fd64, 36'hf4ecdff84, 36'hf46ca01a4, 36'hf5ec603c4, 36'hf56c205e4, 36'hfaebe0605, 36'hfa6ba0825, 36'hfbeb60a45, 36'hfb6b20c65, 36'hf8eae0e85, 36'hf86aa10a5, 36'hf9ea612c5, 36'hf96a214e5, 36'hfee9e1705, 36'hfe69a1925, 36'hffe961b45, 36'hff6921d65, 36'hfce8e1f85, 36'hfc68a21a5, 36'hfde8623c5, 36'hfd68225e5, 36'he2e7e2606, 36'he267a2826, 36'he3e762a46, 36'he36722c66, 36'he0e6e2e86, 36'he066a30a6, 36'he1e6632c6, 36'he166234e6, 36'he6e5e3706, 36'he665a3926, 36'he7e563b46, 36'he76523d66, 36'he4e4e3f86, 36'he464a41a6, 36'he5e4643c6, 36'he564245e6, 36'heae3e4607, 36'hea63a4827, 36'hebe364a47, 36'heb6324c67, 36'he8e2e4e87, 36'he862a50a7, 36'he9e2652c7, 36'he962254e7, 36'heee1e5707, 36'hee61a5927, 36'hefe165b47, 36'hef6125d67, 36'hece0e5f87, 36'hec60a61a7, 36'hede0663c7, 36'hed60265e7, 36'h92dfe6608, 36'h925fa6828, 36'h93df66a48, 36'h935f26c68, 36'h90dee6e88, 36'h905ea70a8, 36'h91de672c8, 36'h915e274e8, 36'h96dde7708, 36'h965da7928, 36'h97dd67b48, 36'h975d27d68, 36'h94dce7f88, 36'h945ca81a8, 36'h95dc683c8, 36'h955c285e8, 36'h9adbe8609, 36'h9a5ba8829, 36'h9bdb68a49, 36'h9b5b28c69, 36'h98dae8e89, 36'h985aa90a9, 36'h99da692c9, 36'h995a294e9, 36'h9ed9e9709, 36'h9e59a9929, 36'h9fd969b49, 36'h9f5929d69, 36'h9cd8e9f89, 36'h9c58aa1a9, 36'h9dd86a3c9, 36'h9d582a5e9, 36'h82d7ea60a, 36'h8257aa82a, 36'h83d76aa4a, 36'h83572ac6a, 36'h80d6eae8a, 36'h8056ab0aa, 36'h81d66b2ca, 36'h81562b4ea, 36'h86d5eb70a, 36'h8655ab92a, 36'h87d56bb4a, 36'h87552bd6a, 36'h84d4ebf8a, 36'h8454ac1aa, 36'h85d46c3ca, 36'h85542c5ea, 36'h8ad3ec60b, 36'h8a53ac82b, 36'h8bd36ca4b, 36'h8b532cc6b, 36'h88d2ece8b, 36'h8852ad0ab, 36'h89d26d2cb, 36'h89522d4eb, 36'h8ed1ed70b, 36'h8e51ad92b, 36'h8fd16db4b, 36'h8f512dd6b, 36'h8cd0edf8b, 36'h8c50ae1ab, 36'h8dd06e3cb, 36'h8d502e5eb, 36'hb2cfee60c, 36'hb24fae82c, 36'hb3cf6ea4c, 36'hb34f2ec6c, 36'hb0ceeee8c, 36'hb04eaf0ac, 36'hb1ce6f2cc, 36'hb14e2f4ec, 36'hb6cdef70c, 36'hb64daf92c, 36'hb7cd6fb4c, 36'hb74d2fd6c, 36'hb4cceff8c, 36'hb44cb01ac, 36'hb5cc703cc, 36'hb54c305ec, 36'hbacbf060d, 36'hba4bb082d, 36'hbbcb70a4d, 36'hbb4b30c6d, 36'hb8caf0e8d, 36'hb84ab10ad, 36'hb9ca712cd, 36'hb94a314ed, 36'hbec9f170d, 36'hbe49b192d, 36'hbfc971b4d, 36'hbf4931d6d, 36'hbcc8f1f8d, 36'hbc48b21ad, 36'hbdc8723cd, 36'hbd48325ed, 36'ha2c7f260e, 36'ha247b282e, 36'ha3c772a4e, 36'ha34732c6e, 36'ha0c6f2e8e, 36'ha046b30ae, 36'ha1c6732ce, 36'ha146334ee, 36'ha6c5f370e, 36'ha645b392e, 36'ha7c573b4e, 36'ha74533d6e, 36'ha4c4f3f8e, 36'ha444b41ae, 36'ha5c4743ce, 36'ha544345ee, 36'haac3f460f, 36'haa43b482f, 36'habc374a4f, 36'hab4334c6f, 36'ha8c2f4e8f, 36'ha842b50af, 36'ha9c2752cf, 36'ha942354ef, 36'haec1f570f, 36'hae41b592f, 36'hafc175b4f, 36'haf4135d6f, 36'hacc0f5f8f, 36'hac40b61af, 36'hadc0763cf, 36'had40365ef, 36'h52bff6610, 36'h523fb6830, 36'h53bf76a50, 36'h533f36c70, 36'h50bef6e90, 36'h503eb70b0, 36'h51be772d0, 36'h513e374f0, 36'h56bdf7710, 36'h563db7930, 36'h57bd77b50, 36'h573d37d70, 36'h54bcf7f90, 36'h543cb81b0, 36'h55bc783d0, 36'h553c385f0, 36'h5abbf8611, 36'h5a3bb8831, 36'h5bbb78a51, 36'h5b3b38c71, 36'h58baf8e91, 36'h583ab90b1, 36'h59ba792d1, 36'h593a394f1, 36'h5eb9f9711, 36'h5e39b9931, 36'h5fb979b51, 36'h5f3939d71, 36'h5cb8f9f91, 36'h5c38ba1b1, 36'h5db87a3d1, 36'h5d383a5f1, 36'h42b7fa612, 36'h4237ba832, 36'h43b77aa52, 36'h43373ac72, 36'h40b6fae92, 36'h4036bb0b2, 36'h41b67b2d2, 36'h41363b4f2, 36'h46b5fb712, 36'h4635bb932, 36'h47b57bb52, 36'h47353bd72, 36'h44b4fbf92, 36'h4434bc1b2, 36'h45b47c3d2, 36'h45343c5f2, 36'h4ab3fc613, 36'h4a33bc833, 36'h4bb37ca53, 36'h4b333cc73, 36'h48b2fce93, 36'h4832bd0b3, 36'h49b27d2d3, 36'h49323d4f3, 36'h4eb1fd713, 36'h4e31bd933, 36'h4fb17db53, 36'h4f313dd73, 36'h4cb0fdf93, 36'h4c30be1b3, 36'h4db07e3d3, 36'h4d303e5f3, 36'h72affe614, 36'h722fbe834, 36'h73af7ea54, 36'h732f3ec74, 36'h70aefee94, 36'h702ebf0b4, 36'h71ae7f2d4, 36'h712e3f4f4, 36'h76adff714, 36'h762dbf934, 36'h77ad7fb54, 36'h772d3fd74, 36'h74acfff94, 36'h742c801b4, 36'h75ac403d4, 36'h752c005f4, 36'h7aabc0615, 36'h7a2b80835, 36'h7bab40a55, 36'h7b2b00c75, 36'h78aac0e95, 36'h782a810b5, 36'h79aa412d5, 36'h792a014f5, 36'h7ea9c1715, 36'h7e2981935, 36'h7fa941b55, 36'h7f2901d75, 36'h7ca8c1f95, 36'h7c28821b5, 36'h7da8423d5, 36'h7d28025f5, 36'h62a7c2616, 36'h622782836, 36'h63a742a56, 36'h632702c76, 36'h60a6c2e96, 36'h6026830b6, 36'h61a6432d6, 36'h6126034f6, 36'h66a5c3716, 36'h662583936, 36'h67a543b56, 36'h672503d76, 36'h64a4c3f96, 36'h6424841b6, 36'h65a4443d6, 36'h6524045f6, 36'h6aa3c4617, 36'h6a2384837, 36'h6ba344a57, 36'h6b2304c77, 36'h68a2c4e97, 36'h6822850b7, 36'h69a2452d7, 36'h6922054f7, 36'h6ea1c5717, 36'h6e2185937, 36'h6fa145b57, 36'h6f2105d77, 36'h6ca0c5f97, 36'h6c20861b7, 36'h6da0463d7, 36'h6d20065f7, 36'h129fc6618, 36'h121f86838, 36'h139f46a58, 36'h131f06c78, 36'h109ec6e98, 36'h101e870b8, 36'h119e472d8, 36'h111e074f8, 36'h169dc7718, 36'h161d87938, 36'h179d47b58, 36'h171d07d78, 36'h149cc7f98, 36'h141c881b8, 36'h159c483d8, 36'h151c085f8, 36'h1a9bc8619, 36'h1a1b88839, 36'h1b9b48a59, 36'h1b1b08c79, 36'h189ac8e99, 36'h181a890b9, 36'h199a492d9, 36'h191a094f9, 36'h1e99c9719, 36'h1e1989939, 36'h1f9949b59, 36'h1f1909d79, 36'h1c98c9f99, 36'h1c188a1b9, 36'h1d984a3d9, 36'h1d180a5f9, 36'h0297ca61a, 36'h02178a83a, 36'h03974aa5a, 36'h03170ac7a, 36'h0096cae9a, 36'h00168b0ba, 36'h01964b2da, 36'h01160b4fa, 36'h0695cb71a, 36'h06158b93a, 36'h07954bb5a, 36'h07150bd7a, 36'h0494cbf9a, 36'h04148c1ba, 36'h05944c3da, 36'h05140c5fa, 36'h0a93cc61b, 36'h0a138c83b, 36'h0b934ca5b, 36'h0b130cc7b, 36'h0892cce9b, 36'h08128d0bb, 36'h09924d2db, 36'h09120d4fb, 36'h0e91cd71b, 36'h0e118d93b, 36'h0f914db5b, 36'h0f110dd7b, 36'h0c90cdf9b, 36'h0c108e1bb, 36'h0d904e3db, 36'h0d100e5fb, 36'h328fce61c, 36'h320f8e83c, 36'h338f4ea5c, 36'h330f0ec7c, 36'h308ecee9c, 36'h300e8f0bc, 36'h318e4f2dc, 36'h310e0f4fc, 36'h368dcf71c, 36'h360d8f93c, 36'h378d4fb5c, 36'h370d0fd7c, 36'h348ccff9c, 36'h340c901bc, 36'h358c503dc, 36'h350c105fc, 36'h3a8bd061d, 36'h3a0b9083d, 36'h3b8b50a5d, 36'h3b0b10c7d, 36'h388ad0e9d, 36'h380a910bd, 36'h398a512dd, 36'h390a114fd, 36'h3e89d171d, 36'h3e099193d, 36'h3f8951b5d, 36'h3f0911d7d, 36'h3c88d1f9d, 36'h3c08921bd, 36'h3d88523dd, 36'h3d08125fd, 36'h2287d261e, 36'h22079283e, 36'h238752a5e, 36'h230712c7e, 36'h2086d2e9e, 36'h2006930be, 36'h2186532de, 36'h2106134fe, 36'h2685d371e, 36'h26059393e, 36'h278553b5e, 36'h270513d7e, 36'h2484d3f9e, 36'h2404941be, 36'h2584543de, 36'h2504145fe, 36'h2a83d461f, 36'h2a039483f, 36'h2b8354a5f, 36'h2b0314c7f, 36'h2882d4e9f, 36'h2802950bf, 36'h2982552df, 36'h2902154ff, 36'h2e81d571f, 36'h2e019593f, 36'h2f8155b5f, 36'h2f0115d7f, 36'h2c80d5f9f, 36'h2c00961bf, 36'h2d80563df, 36'h2d00165ff};
+
+    function f3 (
+        a: input logic<9>,
+    ) -> logic<36> {
+        return {a ^ 9'h1a5, ~a, a + 9'h0b3, {a[3:0], a[8:4]}};
+    }
+
+    var a3    : 'a logic<9> ;
+    var a3_q  : 'a logic<9> ;
+    var q3    : 'a logic<36>;
+    var v3    : 'a logic    ;
+    var lap3  : 'a logic<8> ;
+    var m3_err: 'a logic<8> ;
+
+    always_ff (i_clk) {
+        q3 = ROM3[a3];
+    }
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            a3     = 0;
+            a3_q   = 0;
+            v3     = 0;
+            lap3   = 0;
+            m3_err = 0;
+        } else {
+            a3_q = a3;
+            v3   = 1;
+            if v3 && q3 != f3(a3_q) {
+                m3_err = sat_inc(m3_err);
+            }
+            a3 += 1;
+            if a3 == 9'h1ff {
+                lap3 += 1;
+            }
+        }
+    }
+
+    // ---- M4: 18 ビット × 1024 の SP（同じ番地に書きながら、書く前の値を読む）----
+    function h4 (
+        a  : input logic<10>,
+        lap: input logic<8> ,
+    ) -> logic<18> {
+        return {lap ^ a[9:2], a ^ {lap[4:0], 5'b10101}};
+    }
+
+    var m4    : 'a logic<18> [1024];
+    var a4    : 'a logic<10>;
+    var a4_q  : 'a logic<10>;
+    var lap4  : 'a logic<8> ;
+    var lap4_q: 'a logic<8> ;
+    var q4    : 'a logic<18>;
+    var v4    : 'a logic    ;
+    var m4_err: 'a logic<8> ;
+
+    always_ff (i_clk) {
+        m4[a4] = h4(a4, lap4);
+        q4     = m4[a4];
+    }
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            a4     = 0;
+            a4_q   = 0;
+            lap4   = 0;
+            lap4_q = 0;
+            v4     = 0;
+            m4_err = 0;
+        } else {
+            a4_q   = a4;
+            lap4_q = lap4;
+            v4     = lap4 != 0;
+            if v4 && q4 != h4(a4_q, lap4_q - 1) {
+                m4_err = sat_inc(m4_err);
+            }
+            a4 += 1;
+            if a4 == 10'h3ff {
+                lap4 += 1;
+            }
+        }
+    }
+
+    // ---- JTAG と LED ----
+    var cnt: 'a logic<25>;
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            cnt = 0;
+        } else {
+            cnt += 1;
+        }
+    }
+
+    inst u_dr: gowin::JtagDr #(
+        W: 64,
+    ) (
+        i_clk                                                                           ,
+        i_capture: {m4_err, lap4, m3_err, lap3, m2_err, lap2, m1_err, m1_pass}          ,
+        o_update : _                                                                    ,
+        o_updated: _                                                                    ,
+    );
+
+    assign o_led = ~{cnt[24], lock, m4_err == 0 && lap4 >: 1, m3_err == 0 && lap3 != 0, m2_err == 0 && lap2 >: 1,
+                     m1_err == 0 && m1_pass != 0};
+}

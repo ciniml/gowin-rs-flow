@@ -1,0 +1,19 @@
+// Tang Primer 20K: クロックと LED は blink_tp20k と同じ。差動の組は P,N の順に書く。
+// 差動のピンは GW2A-18 の真の LVDS の組で、バンク 0。
+// バンク 0 の VCCIO に 2.5 V が要る（基板の電圧は確かめていない。つなぐ前に回路図で確かめること）
+IO_LOC  "i_clk" H11;
+IO_PORT "i_clk" IO_TYPE=LVCMOS33;
+IO_LOC  "i_data_p" F12,G13;
+IO_PORT "i_data_p" IO_TYPE=LVDS25 DIFF_RESISTOR=ON;
+IO_LOC  "i_aux_p" G11,H12;
+IO_PORT "i_aux_p" IO_TYPE=LVDS25E;
+IO_LOC  "o_data_p" G16,H15;
+IO_PORT "o_data_p" IO_TYPE=LVDS25;
+IO_LOC  "o_led[0]" L16;
+IO_LOC  "o_led[1]" L14;
+IO_LOC  "o_led[2]" N14;
+IO_LOC  "o_led[3]" N16;
+IO_PORT "o_led[0]" IO_TYPE=LVCMOS33;
+IO_PORT "o_led[1]" IO_TYPE=LVCMOS33;
+IO_PORT "o_led[2]" IO_TYPE=LVCMOS33;
+IO_PORT "o_led[3]" IO_TYPE=LVCMOS33;

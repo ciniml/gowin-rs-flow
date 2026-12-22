@@ -1,0 +1,87 @@
+/// 27 MHz から rPLL で 74.25 MHz を作り、両方のクロックで 1 Hz の点滅を作る。
+/// PLL が正しい周波数を出していれば LED0（27 MHz 側）と LED1（PLL 側）は同じ速さで点滅する。
+/// LED5 は PLL のロックで点灯する（LED は負論理）。
+module Top (
+    i_clk  : input  'a clock             ,
+    i_rst_n: input  'a reset_async_low   ,
+    o_led  : output    logic          <6>,
+) {
+    var clk_pll: 'b clock;
+    var lock   : 'a logic;
+
+    // 74.25 MHz = 27 MHz × 11 / 4（VCO = 74.25 MHz × 8 = 594 MHz）
+    // LOCK は非同期の状態表示として 27 MHz 側で使う
+    unsafe (cdc) {
+        inst u_pll: gowin::rPLL #(
+            FCLKIN   : "27",
+            IDIV_SEL : 3   ,
+            FBDIV_SEL: 10  ,
+            ODIV_SEL : 8   ,
+        ) (
+            CLKIN   : i_clk  ,
+            CLKFB   : 0      ,
+            RESET   : 0      ,
+            RESET_P : 0      ,
+            FBDSEL  : 0      ,
+            IDSEL   : 0      ,
+            ODSEL   : 0      ,
+            PSDA    : 0      ,
+            DUTYDA  : 0      ,
+            FDLY    : 0      ,
+            CLKOUT  : clk_pll,
+            LOCK    : lock   ,
+            CLKOUTP : _      ,
+            CLKOUTD : _      ,
+            CLKOUTD3: _      ,
+        );
+    }
+
+    var blink_ref: 'a logic;
+    var blink_pll: 'b logic;
+
+    inst u_ref: Blinker #(
+        HALF_PERIOD: 13_500_000,
+    ) (
+        i_clk             ,
+        i_rst_n           ,
+        o_out  : blink_ref,
+    );
+
+    // リセットは非同期なので、別のクロックドメインでもそのまま使う
+    unsafe (cdc) {
+        inst u_pll_blink: Blinker #(
+            HALF_PERIOD: 37_125_000,
+        ) (
+            i_clk  : clk_pll  ,
+            i_rst_n           ,
+            o_out  : blink_pll,
+        );
+        assign o_led = {~lock, 3'b111, ~blink_pll, ~blink_ref};
+    }
+}
+
+/// HALF_PERIOD クロックごとに出力を反転する。
+module Blinker #(
+    param HALF_PERIOD: u32 = 1,
+) (
+    i_clk  : input  clock          ,
+    i_rst_n: input  reset_async_low,
+    o_out  : output logic          ,
+) {
+    var cnt: logic<27>;
+    var out: logic    ;
+
+    always_ff {
+        if_reset {
+            cnt = 0;
+            out = 0;
+        } else if cnt == HALF_PERIOD - 1 {
+            cnt = 0;
+            out = ~out;
+        } else {
+            cnt += 1;
+        }
+    }
+
+    assign o_out = out;
+}

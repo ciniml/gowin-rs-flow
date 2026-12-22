@@ -1,0 +1,146 @@
+/// 合成での DSP の積和の推論（MULTALU18X18・MULTADDALU18X18）を実機で確かめる。ホストが JTAG（ER1）でオペランドを書き、結果を読む
+/// （scripts/dsp_infer_test.py。期待値は Python で計算）。DR は examples/dsp_alu と同じ形（読むと {8'h5c, 値 64 ビット}）。
+/// ctrl: bit 2 = acl（累算を続ける）、bit 5 = clr（r6 を 0 に）。
+module Top (
+    i_clk  : input  'a clock          ,
+    i_rst_n: input  'a reset_async_low,
+    o_led  : output 'a logic       <6>,
+) {
+    var cnt: 'a logic<25>;
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            cnt = 0;
+        } else {
+            cnt += 1;
+        }
+    }
+    assign o_led = ~{cnt[24], 5'd0};
+
+    var cap    : 'a logic<72>;
+    var upd    : 'a logic<72>;
+    var updated: 'a logic    ;
+
+    var a0  : 'a logic<18>;
+    var b0  : 'a logic<18>;
+    var a1  : 'a logic<18>;
+    var b1  : 'a logic<18>;
+    var c   : 'a logic<54>;
+    var d   : 'a logic<54>;
+    // ctrl: bit 0 = ASIGN（A0・A1 が符号付き）、bit 1 = BSIGN（B0・B1・D）、bit 2 = ACCLOAD
+    var ctrl: 'a logic<8> ;
+    var sel : 'a logic<7> ;
+    var stp: 'a logic    ;
+
+    always_ff (i_clk) {
+        stp = 0;
+        if updated {
+            sel = upd[70:64];
+            if upd[71] {
+                case upd[70:64] {
+                    7'd1   : a0   = upd[17:0];
+                    7'd2   : b0   = upd[17:0];
+                    7'd3   : a1   = upd[17:0];
+                    7'd4   : b1   = upd[17:0];
+                    7'd5   : c    = upd[53:0];
+                    7'd6   : d    = upd[53:0];
+                    7'd7   : ctrl = upd[7:0];
+                    7'd8   : stp = 1;
+                    default: {}
+                }
+            }
+        }
+    }
+
+    var acl: 'a logic;
+    assign acl = ctrl[2];
+
+    var r0: 'a logic<54>;
+    var r1: 'a logic<54>;
+    var r2: 'a logic<54>;
+    var r3: 'a logic<54>;
+    var r4: 'a logic<54>;
+    var r5: 'a logic<54>;
+    var r6: 'a logic<54>;
+    var r7: 'a logic<54>;
+    var r8: 'a logic<54>;
+
+    // 符号拡張した値（54 ビット）
+    var sa0: 'a logic<54>;
+    var sb0: 'a logic<54>;
+    var sa1: 'a logic<54>;
+    var sb1: 'a logic<54>;
+    assign sa0 = {a0[17] repeat 36, a0};
+    assign sb0 = {b0[17] repeat 36, b0};
+    assign sa1 = {a1[17] repeat 36, a1};
+    assign sb1 = {b1[17] repeat 36, b1};
+    var clr: 'a logic;
+    assign clr = ctrl[5];
+
+    // 組合せ
+    assign r0 = a0 * b0 + c;
+    assign r1 = sa0 * sb0 - c;
+    assign r2 = c - a0 * sb0;
+    assign r3 = a0 * b0 + a1 * b1;
+    assign r4 = sa0 * sb0 - sa1 * sb1 + c;
+
+    var ra: 'a logic<18>;
+    var rb: 'a logic<18>;
+    var rc: 'a logic<54>;
+
+    // 累算（「1 歩」= stp のときだけ進む）
+    always_ff (i_clk) {
+        if stp {
+            // r5: ACCLOAD = acl（0 なら積から始め直す）
+            if acl {
+                r5 = r5 + sa0 * b0;
+            } else {
+                r5 = sa0 * b0;
+            }
+            // r6: clr で 0 に（DSP の RESET）、ほかは引いていく
+            if clr {
+                r6 = 0;
+            } else {
+                r6 = r6 - a0 * b0;
+            }
+            // r7: 2 つの積の和を累算
+            r7 = sa0 * sb0 + a1 * b1 + (if acl ? r7 : 54'd0);
+            // r8: 入力も出力もレジスタ（A・B・C の FF を DSP に取り込む）
+            ra = a0;
+            rb = b0;
+            rc = c;
+            r8 = ra * {rb[17] repeat 36, rb} + rc;
+        }
+    }
+    var rd: 'a logic<64>;
+    always_comb {
+        case sel {
+            7'd1   : rd = {46'd0, a0};
+            7'd2   : rd = {46'd0, b0};
+            7'd3   : rd = {46'd0, a1};
+            7'd4   : rd = {46'd0, b1};
+            7'd5   : rd = {10'd0, c};
+            7'd6   : rd = {10'd0, d};
+            7'd7   : rd = {56'd0, ctrl};
+            7'h10  : rd = {10'd0, r0};
+            7'h11  : rd = {10'd0, r1};
+            7'h12  : rd = {10'd0, r2};
+            7'h13  : rd = {10'd0, r3};
+            7'h14  : rd = {10'd0, r4};
+            7'h15  : rd = {10'd0, r5};
+            7'h16  : rd = {10'd0, r6};
+            7'h17  : rd = {10'd0, r7};
+            7'h18  : rd = {10'd0, r8};
+            default: rd = 64'h0123_4567_89ab_cdef;
+        }
+    }
+    assign cap = {8'h5c, rd};
+
+    inst u_dr: gowin::JtagDr #(
+        W: 72,
+    ) (
+        i_clk             ,
+        i_capture: cap    ,
+        o_update : upd    ,
+        o_updated: updated,
+    );
+}

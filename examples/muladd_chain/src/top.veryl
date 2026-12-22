@@ -1,0 +1,43 @@
+/// 3 つ以上の積の和（DSP の演算子の鎖 CASO → CASI でつなぐ）を sim_compare.py で確かめる（実機では使わない）。
+module Top (
+    i_clk  : input  'a clock               ,
+    i_rst_n: input  'a reset_async_low     ,
+    i_clr  : input  'a logic               ,
+    i_a0   : input  'a logic        <16>   ,
+    i_b0   : input  'a logic        <16>   ,
+    i_a1   : input  'a logic        <16>   ,
+    i_b1   : input  'a logic        <16>   ,
+    i_a2   : input  'a signed logic <18>   ,
+    i_b2   : input  'a signed logic <18>   ,
+    i_a3   : input  'a logic        <12>   ,
+    i_b3   : input  'a logic        <12>   ,
+    i_c    : input  'a logic        <40>   ,
+    o_dot4 : output 'a logic        <40>   ,
+    o_mix  : output 'a logic        <44>   ,
+    o_acc  : output 'a logic        <48>   ,
+    o_neg  : output 'a signed logic <48>   ,
+) {
+    // 4 つの積の和（MULTADDALU18X18 2 つ）
+    assign o_dot4 = i_a0 * i_b0 + i_a1 * i_b1 + i_a3 * i_b3 + i_a0 * i_b1;
+
+    // 足す・引く積と C
+    assign o_mix = i_a0 * i_b0 - i_a1 * i_b1 + i_a3 * i_b3 + i_c;
+
+    // 累算（3 つの積。最後は MULTALU18X18 のモード 1）
+    always_ff (i_clk) {
+        if i_clr {
+            o_acc = 0;
+        } else {
+            o_acc += i_a0 * i_b0 + i_a1 * i_b1 - i_a3 * i_b3;
+        }
+    }
+
+    // 符号付きで、積を全部引く
+    var c48: 'a signed logic<48>;
+    var b0s: 'a signed logic<18>;
+    var a1s: 'a signed logic<18>;
+    assign c48   = {8'd0, i_c};
+    assign b0s   = {2'b00, i_b0};
+    assign a1s   = {2'b00, i_a1};
+    assign o_neg = c48 - i_a2 * i_b2 - i_a2 * b0s - a1s * i_b2;
+}

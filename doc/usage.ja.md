@@ -1,0 +1,92 @@
+# 使い方
+
+[English](usage.md)
+
+## プロジェクトの設定
+
+`veryl-gowin` は、普通の Veryl のプロジェクトを読みます。本ツールの設定は、`Veryl.toml` の `[metadata.gowin]` に
+書きます:
+
+```toml
+[metadata.gowin]
+top = "Top"                                   # トップのモジュール
+device = "GW2A-LV18PG256C8/I7"                # 型番（パッケージとスピードグレード）
+family = "GW2A-18C"                           # Apicula のファミリ名
+constraints = ["constraints/pins.cst", "constraints/timing.sdc"]
+sv_sources = ["ip/crc8.v"]                    # 任意: Yosys で合成する SystemVerilog の IP
+gpio_pins = ["SSPI", "READY", "DONE"]         # 任意: 普通の IO に使う兼用ピン
+```
+
+Gowin のプリミティブを使うときは、ラッパーのライブラリを依存に足します:
+
+```toml
+[dependencies]
+gowin = { path = "<このリポジトリの場所>/lib/gowin" }
+```
+
+## 制約
+
+- **CST**: `IO_LOC`（ピン）と `IO_PORT`（IO の規格、プルアップ・プルダウン、駆動の強さなど）を読みます。
+  文の終わりは `;` でも行の終わりでもかまいません。ほかの文は無視します。
+- **SDC**: `create_clock` だけを読みます（`-period`、`-name`、デューティ 50% の `-waveform`、`[get_ports …]`、
+  `[get_nets …]`）。`report_*` は読み飛ばします。`set_false_path` などほかのコマンドは、警告を出して無視します。
+
+クロックの制約は、合成の方針にも使います。どのクロックにも余裕があれば小ささを優先し、そうでなければ速さを
+優先します（下の `--area`・`--speed` も参照）。
+
+## プリミティブ
+
+`lib/gowin` の Veryl のラッパー（`gowin::rPLL`、`gowin::OSER10` など）をインスタンスします。ラッパーの本体は空で、
+本ツールが Gowin のセルにします。
+
+| 種類 | プリミティブ |
+|---|---|
+| クロック | `rPLL`、`CLKDIV` |
+| IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY` |
+| 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF` |
+| メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |
+| DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します） |
+| JTAG | `GW_JTAG`、`JtagDr`（ユーザーの JTAG 命令で読み書きできるデータレジスタ） |
+
+## 推論するもの
+
+- **算術**: 加算・減算・比較は、LUT より小さいか速いときに ALU のチェーンにします。
+- **乗算**: `*` を MULT9X9・MULT18X18・MULT36X36 にします。設計が許せば、前置加算器とレジスタも取り込みます。
+- **メモリ**: `always_ff` で書く配列を、大きさと読み方に応じて BSRAM（SP・SDPB。読み出しの番地と出力のレジスタを
+  取り込みます）、SSRAM（RAM16SDP4）、FF のどれかにします。512 ビットまでのメモリは SSRAM を優先します。
+  SSRAM のタイルがないデバイス（GW1NS-4）では FF にします。
+- **定数の表**: 初期値のある読み出し専用の配列は、pROM か論理にします。
+- 読み出しポートがブロックの持つ数より多いメモリは、複製します。
+
+## `build` のオプション
+
+| オプション | 意味 |
+|---|---|
+| `--top <名前>` | トップのモジュールを変える |
+| `-o <ファイル>` | 出力（既定は `<dir>/build/gowin/<top>.fs`） |
+| `--tries <n>` | シードを変えて `n` 通りを並行して配置配線し、タイミングのいちばん良いものを使う（既定 8） |
+| `--seed <n>` | 最初のシード |
+| `--fast` | 配置の探索を減らす（大きな設計で 1〜2 割速く、最大周波数は平均 1〜2% 下がる） |
+| `--area` | 速さより LUT の少なさを優先する |
+| `--speed` | クロックの制約に余裕があっても、速さを優先する |
+| `--no-io-ff` | パッドの隣の FF を IO の中に入れない |
+
+ほかのサブコマンド（`front`、`synth`、`pnr`、`sta`、`pack`、`check-route`）は、それぞれ 1 段だけを行います。
+`--help` を参照してください。
+
+## 環境変数
+
+| 変数 | 意味 |
+|---|---|
+| `APYCULA_DIR` | インストールした `apycula` パッケージの場所 |
+| `OSS_CAD_SUITE` | OSS CAD Suite の場所（Apicula と Yosys を探すのに使う） |
+| `YOSYS` | Yosys の実行ファイル（`sv_sources` に使う） |
+| `GOWIN_LOG` | 情報のメッセージも出す（値は何でもよい。`debug` ならデバッグのメッセージも） |
+| `GOWIN_SYNTH_OPTS`、`GOWIN_PLACE_OPTS`、`GOWIN_ROUTE_OPTS` | 試験用の調整（例: `GOWIN_SYNTH_OPTS="ssram=0,dsp=0"`） |
+
+## 制限
+
+- ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW5A と、GW1NS-4 の PLLVR には、まだ対応していません。
+- Veryl: `if_reset` の中の FF にはリセット値が要ります。構造体の構築式にはまだ対応していません。どちらもエラーで
+  止まります。
+- SDC: `create_clock` だけです。

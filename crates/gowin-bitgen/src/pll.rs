@@ -1,0 +1,230 @@
+//! rPLL の属性からヒューズを決める（`gowin_pack.py` の `get_pll_attrvals`・`get_pll_pump`。定数は GW1N-9C と GW2A 系）。
+
+use std::collections::{BTreeMap, HashSet};
+
+use anyhow::{Result, anyhow, bail};
+use gowin_chipdb::ChipDb;
+
+use crate::Series;
+
+/// 属性の値。文字列は `pll_attrvals` で引き、数値はそのまま使う。
+enum V<'a> {
+    S(&'a str),
+    N(i64),
+}
+
+/// (最大入力, 最大出力, 最小出力, 最大 VCO, 最小 VCO) [MHz]。
+fn permitted(s: Series) -> (f64, f64, f64, f64, f64) {
+    match s {
+        Series::Gw1n => (400., 600., 3.125, 1200., 400.),
+        Series::Gw2a => (500., 625., 3.90625, 1250., 500.),
+    }
+}
+
+/// (この周波数より上で使える, 抵抗値)。
+fn freq_r(s: Series) -> &'static [(f64, f64); 8] {
+    match s {
+        Series::Gw1n => &GW1N_FREQ_R,
+        Series::Gw2a => &GW2A_FREQ_R,
+    }
+}
+
+const GW2A_FREQ_R: [(f64, f64); 8] = [
+    (2.4, 69410.0),
+    (3.53, 47150.0),
+    (6.82, 24430.0),
+    (12.93, 12880.0),
+    (25.7, 6480.0),
+    (51.4, 3240.0),
+    (102.81, 1620.0),
+    (187.13, 890.0),
+];
+
+const GW1N_FREQ_R: [(f64, f64); 8] = [
+    (2.6, 65100.0),
+    (3.87, 43800.0),
+    (7.53, 22250.0),
+    (14.35, 11800.0),
+    (28.51, 5940.0),
+    (57.01, 2970.0),
+    (114.41, 1480.0),
+    (206.34, 820.0),
+];
+
+fn coeffs(s: Series, fvco: f64) -> (f64, f64) {
+    let k1 = match s {
+        Series::Gw1n => {
+            let k0 = (497.5 - (247506.25 - (2675.4 - fvco) * 78.46).sqrt()) / 39.23;
+            4.8714 * k0 * k0 + 6.5257 * k0 + 142.67
+        }
+        Series::Gw2a => {
+            let k0 = (-28.938 + (837.407844 - (385.07 - fvco) * 0.9892).sqrt()) / 0.4846;
+            0.1942 * k0 * k0 - 13.173 * k0 + 518.86
+        }
+    };
+    (k1, 6.69244e-11)
+}
+
+/// (FLDCOUNT, ICPSEL, LPR の番号)。
+fn pump(s: Series, fref: f64, fvco: f64) -> (i64, i64, Option<usize>) {
+    let freq_r = freq_r(s);
+    let mut fclkin_idx = ((fref - 1.0) / 30.0).floor() as i64;
+    if (fclkin_idx == 13 && fref <= 395.0) || (fclkin_idx == 14 && fref <= 430.0) || (fclkin_idx == 15 && fref <= 465.0) || fclkin_idx == 16 {
+        fclkin_idx -= 1;
+    }
+    let mut r_vals: Vec<(f64, usize)> =
+        freq_r.iter().enumerate().filter(|(_, fr)| fr.0 < fref).map(|(i, fr)| (fr.1, freq_r.len() - 1 - i)).collect();
+    r_vals.reverse();
+    let (k1, c1) = coeffs(s, fvco);
+    let kvco = 1000000.0 * k1;
+    let ndiv = fvco / fref;
+    let ic_of = |r: f64| (1.8769 / (r * r * kvco * c1)) * 4.0 * ndiv;
+    let mut res = None;
+    for (r1, r_idx) in r_vals {
+        let ic = ic_of(r1);
+        if ic <= 0.00028 {
+            res = Some(((ic * 100000.0 + 0.5) as i64 * 10, Some(r_idx)));
+            break;
+        }
+    }
+    let (icp, r_idx) = res.unwrap_or_else(|| ((ic_of(200000.0) * 100000.0 + 0.5) as i64 * 10, None));
+    ((fclkin_idx + 1) * 16, icp, r_idx)
+}
+
+/// 2 進数の文字列（Yosys の JSON の整数パラメータ）。
+fn bin(s: &str) -> Result<i64> {
+    i64::from_str_radix(s.trim(), 2).map_err(|_| anyhow!("2 進数でない: {s}"))
+}
+
+/// PLL の機能番号の集合。
+pub fn attrvals(db: &ChipDb, series: Series, parms: &BTreeMap<String, String>) -> Result<HashSet<i64>> {
+    let permitted = permitted(series);
+    let mut av = HashSet::new();
+    let mut set = |a: &str, v: V| -> Result<()> {
+        match v {
+            V::S(s) => db.add_attr_val("PLL", "pll", a, s, &mut av),
+            V::N(n) => db.add_attr_num("PLL", "pll", a, n, &mut av),
+        }
+    };
+    let get = |k: &str, d: &'static str| parms.get(k).map(String::as_str).unwrap_or(d);
+
+    let fclkin: f64 = get("FCLKIN", "100.00").trim().parse().map_err(|_| anyhow!("FCLKIN が数でない"))?;
+    if !(3.0..=permitted.0).contains(&fclkin) {
+        bail!("FCLKIN {fclkin} MHz が 3〜{} MHz の外", permitted.0);
+    }
+    let fbdiv = 1 + bin(get("FBDIV_SEL", "0"))?;
+    set("FDIV", V::N(fbdiv))?;
+    let idiv = 1 + bin(get("IDIV_SEL", "0"))?;
+    set("IDIV", V::N(idiv))?;
+    let odiv = bin(get("ODIV_SEL", "1000"))?;
+    set("ODIV", V::N(odiv))?;
+
+    let t = |k: &str| get(k, "FALSE").eq_ignore_ascii_case("TRUE");
+    let (dyn_i, dyn_f, dyn_o) = (t("DYN_IDIV_SEL"), t("DYN_FBDIV_SEL"), t("DYN_ODIV_SEL"));
+    if dyn_i {
+        set("IDIVSEL", V::S("DYN"))?;
+    }
+    if dyn_f {
+        set("FDIVSEL", V::S("DYN"))?;
+    }
+    if dyn_o {
+        set("ODIVSEL", V::S("DYN"))?;
+    }
+    let (fb, id, od) = (fbdiv as f64, idiv as f64, odiv as f64);
+    if !(dyn_i || dyn_f || dyn_o) {
+        check_static(series, fclkin, fb, id, od)?;
+    }
+
+    let fref = fclkin / id;
+    let fvco = (od * fb * fclkin) / id;
+    let (fclkin_idx, icp, r_idx) = pump(series, fref, fvco);
+    set("ICPSEL", V::N(icp))?;
+    if let Some(r) = r_idx {
+        set("LPR", V::S(&format!("R{r}")))?;
+    }
+    set("FLDCOUNT", V::N(fclkin_idx))?;
+
+    if t("DYN_DA_EN") {
+        set("DPSEL", V::S("DYN"))?;
+        set("DUTY", V::N(0))?;
+        set("PHASE", V::N(0))?;
+        set("PASEL", V::S("DISABLE"))?;
+        set("OPDLY", V::N(bin(get("CLKOUT_DLY_STEP", "0"))? * 50))?;
+        set("OSDLY", V::N(bin(get("CLKOUTP_DLY_STEP", "0"))? * 50))?;
+    } else {
+        set("OSDLY", V::S("DISABLE"))?;
+        set("OPDLY", V::S("DISABLE"))?;
+        let phase = bin(get("PSDA_SEL", "0"))?;
+        set("PHASE", V::N(phase))?;
+        set("PASEL", V::N(0))?;
+        let duty = bin(get("DUTYDA_SEL", "1000"))?;
+        let duty = if phase + duty < 16 { phase + duty } else { phase + duty - 16 };
+        set("DUTY", V::N(duty))?;
+    }
+
+    set("SDIV", V::N(bin(get("DYN_SDIV_SEL", "10"))?))?;
+    if get("CLKOUTD_SRC", "CLKOUT") == "CLKOUTP" {
+        set("CLKOUTDIVSEL", V::S("CLKOUTPS"))?;
+    }
+    if get("CLKOUTD3_SRC", "CLKOUT") == "CLKOUTP" {
+        set("CLKOUTDIV3SEL", V::S("CLKOUTPS"))?;
+    }
+    if t("CLKOUT_BYPASS") {
+        set("BYPCK", V::S("BYPASS"))?;
+    }
+    if t("CLKOUTP_BYPASS") {
+        set("BYPCKPS", V::S("BYPASS"))?;
+    }
+    if t("CLKOUTD_BYPASS") {
+        set("BYPCKDIV", V::S("BYPASS"))?;
+    }
+    set("INSEL", V::S(get("INSEL", "CLKIN1")))?;
+    // 静的な出力分周 32 では SFTDLY を立てる（GW1N-2 以外）
+    if !dyn_o && odiv == 32 {
+        set("SFTDLY", V::N(1))?;
+    }
+    for (a, v) in [
+        ("FBSEL", V::S("CLKFB3")),
+        ("PLOCK", V::S("ENABLE")),
+        ("FLOCK", V::S("ENABLE")),
+        ("FLTOP", V::S("ENABLE")),
+        ("GMCMODE", V::N(15)),
+        ("GMCGAIN", V::N(0)),
+        ("CLKOUTDIV3", V::S("ENABLE")),
+        ("CLKOUTDIV", V::S("ENABLE")),
+        ("CLKOUTPS", V::S("ENABLE")),
+        ("PDN", V::S("ENABLE")),
+        ("IRSTEN", V::S("DISABLE")),
+        ("SRSTEN", V::S("DISABLE")),
+        ("PWDEN", V::S("ENABLE")),
+        ("RSTEN", V::S("ENABLE")),
+        ("VCOBIAS_EN_D", V::S("ENABLE")),
+        ("VCOBIAS_EN_U", V::S("ENABLE")),
+    ] {
+        set(a, v)?;
+    }
+    Ok(av)
+}
+
+/// 静的な分周比で、CLKOUT・PFD・VCO が範囲内か。
+pub fn check_static(series: Series, fclkin: f64, fbdiv: f64, idiv: f64, odiv: f64) -> Result<()> {
+    let (max_in, max_out, min_out, max_vco, min_vco) = permitted(series);
+    let clkout = fclkin * fbdiv / idiv;
+    if clkout <= min_out || clkout > max_out {
+        bail!("CLKOUT = FCLKIN*(FBDIV_SEL+1)/(IDIV_SEL+1) = {clkout} MHz が {min_out}〜{max_out} MHz の外");
+    }
+    let pfd = fclkin / idiv;
+    if !(3.0..=max_in).contains(&pfd) {
+        bail!("PFD = FCLKIN/(IDIV_SEL+1) = {pfd} MHz が 3〜{max_in} MHz の外");
+    }
+    let fvco = odiv * fclkin * fbdiv / idiv;
+    if fvco < min_vco || fvco > max_vco {
+        bail!("VCO = FCLKIN*(FBDIV_SEL+1)*ODIV_SEL/(IDIV_SEL+1) = {fvco} MHz が {min_vco}〜{max_vco} MHz の外");
+    }
+    Ok(())
+}
+
+/// PLL が使うタイル（GW1N-9C・GW2A: 中央より右なら左へ、左なら右へ 4 タイル）。
+pub fn tiles(x: usize, y: usize) -> Vec<(usize, usize)> {
+    (0..4).map(|o| if x > 27 { (x - o, y) } else { (x + o, y) }).collect()
+}

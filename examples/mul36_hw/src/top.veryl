@@ -1,0 +1,120 @@
+/// DSP の 36 ビットの乗算器（MULT36X36・MULTALU36X18）を実機で確かめる。ホストが JTAG（ER1）でオペランドを書き、結果を読む
+/// （scripts/mul36_test.py。期待値は Python で計算）。DR は examples/dsp_alu と同じ形（読むと {8'h36, 値 64 ビット}）。
+/// 番地: 1・2 = x・y（36 ビット）、8 = 1 歩（r4・r5・r6 を進める）。結果は 64 ビットずつ: 0x10・0x11 = r0 の下位・上位など。
+module Top (
+    i_clk  : input  'a clock          ,
+    i_rst_n: input  'a reset_async_low,
+    o_led  : output 'a logic       <6>,
+) {
+    var cnt: 'a logic<25>;
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            cnt = 0;
+        } else {
+            cnt += 1;
+        }
+    }
+    assign o_led = ~{cnt[24], 5'd0};
+
+    var cap    : 'a logic<72>;
+    var upd    : 'a logic<72>;
+    var updated: 'a logic    ;
+
+    var x  : 'a logic<36>;
+    var y  : 'a logic<36>;
+    var sel: 'a logic<7> ;
+    var stp: 'a logic    ;
+
+    always_ff (i_clk) {
+        stp = 0;
+        if updated {
+            sel = upd[70:64];
+            if upd[71] {
+                case upd[70:64] {
+                    7'd1   : x   = upd[35:0];
+                    7'd2   : y   = upd[35:0];
+                    7'd8   : stp = 1;
+                    default: {}
+                }
+            }
+        }
+    }
+
+    // 符号なし 36 × 36 → 72（MULT36X36）
+    var r0: 'a logic<72>;
+    assign r0 = {36'd0, x} * {36'd0, y};
+    // 符号付き 36 × 36 → 72（MULT36X36）
+    var sx: 'a signed logic<72>;
+    var sy: 'a signed logic<72>;
+    var r1: 'a logic<72>;
+    assign sx = {x[35] repeat 36, x};
+    assign sy = {y[35] repeat 36, y};
+    assign r1 = sx * sy;
+    // 符号なし 36 × 18 → 54（MULTALU36X18）
+    var r2: 'a logic<54>;
+    assign r2 = {18'd0, x} * {36'd0, y[17:0]};
+    // 符号付き 30 × 符号付き 12 → 42（MULTALU36X18）
+    var ax: 'a signed logic<42>;
+    var by: 'a signed logic<42>;
+    var r3: 'a logic<42>;
+    assign ax = {x[29] repeat 12, x[29:0]};
+    assign by = {y[11] repeat 30, y[11:0]};
+    assign r3 = ax * by;
+    // 符号なし 20 × 符号付き 18、レジスタの後ろ（MULTALU36X18）
+    var r4: 'a logic<38>;
+    var ux: 'a signed logic<38>;
+    var vy: 'a signed logic<38>;
+    assign ux = {18'd0, x[19:0]};
+    assign vy = {y[35] repeat 20, y[35:18]};
+    always_ff (i_clk) {
+        if stp {
+            r4 = ux * vy;
+        }
+    }
+
+    // 符号付き 36 × 36 のレジスタの後ろ（MULT36X36 の OUT0_REG・OUT1_REG）
+    var r5: 'a logic<72>;
+    always_ff (i_clk) {
+        if stp {
+            r5 = sx * sy;
+        }
+    }
+    // 符号なし 36 × 18 の 2 段のレジスタの後ろ（MULTALU36X18 の OUT_REG・PIPE_REG）
+    var r6a: 'a logic<54>;
+    var r6 : 'a logic<54>;
+    always_ff (i_clk) {
+        if stp {
+            r6a = {18'd0, y} * {36'd0, x[35:18]};
+            r6  = r6a;
+        }
+    }
+
+    var rd: 'a logic<64>;
+    always_comb {
+        case sel {
+            7'd1   : rd = {28'd0, x};
+            7'd2   : rd = {28'd0, y};
+            7'h10  : rd = r0[63:0];
+            7'h11  : rd = {56'd0, r0[71:64]};
+            7'h12  : rd = r1[63:0];
+            7'h13  : rd = {56'd0, r1[71:64]};
+            7'h14  : rd = {10'd0, r2};
+            7'h15  : rd = {22'd0, r3};
+            7'h16  : rd = {26'd0, r4};
+            7'h17  : rd = r5[63:0];
+            7'h18  : rd = {56'd0, r5[71:64]};
+            7'h19  : rd = {10'd0, r6};
+            default: rd = 64'h0123_4567_89ab_cdef;
+        }
+    }
+    assign cap = {8'h36, rd};
+
+    inst u_dr: gowin::JtagDr #(
+        W: 72,
+    ) (
+        i_clk             ,
+        i_capture: cap    ,
+        o_update : upd    ,
+        o_updated: updated,
+    );
+}

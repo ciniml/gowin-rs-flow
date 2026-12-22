@@ -1,0 +1,23 @@
+/// Tang Primer 20K（ドック）の LED 4 個を順に点灯させる（約 4 Hz、LED は負論理）。リセットは起動時に内部で作る。
+module Top (
+    i_clk: input  'a clock   ,
+    o_led: output 'a logic<4>,
+) {
+    var por: 'a logic<4> ;
+    var cnt: 'a logic<23>;
+    var led: 'a logic<4> ;
+
+    always_ff (i_clk) {
+        if por != 4'hf {
+            por += 1;
+            cnt =  0;
+            led =  4'b1110;
+        } else if cnt == 23'd6_749_999 {
+            cnt = 0;
+            led = {led[2:0], led[3]};
+        } else {
+            cnt += 1;
+        }
+    }
+    assign o_led = led;
+}

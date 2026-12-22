@@ -1,0 +1,237 @@
+/// 18 ビットより広い乗算の実機確認（自己検査）。このファイルは gen.py で作る。リセットは同期。
+///
+/// 128 クロックを 1 回の試行とし、試行の始めに LFSR から x・y（48 ビット）を取り込む。組合せの積（`*`。DSP の切れ端に
+/// 分けて足す）と、1 クロックに 1 ビットずつ足していく逐次の乗算器（72 クロック）の結果を試行の終わりに比べ、
+/// 一度でも違えばその LED を消す。
+///
+/// LED（負論理）:
+/// - LED0 = 符号なし 32 × 32 → 64
+/// - LED1 = 符号なし 32 × 32 の下位 32 ビット
+/// - LED2 = 符号付き 36 × 36 → 72
+/// - LED3 = 符号付き 24 × 12 → 36、符号なし 20 × 8 → 28
+/// - LED4 = 符号なし 48 × 18 → 66
+/// - LED5 = 動作中の点滅
+/// ボタン S2（ピン 3）を押している間は逐次の乗算器の結果を反転する（検査が働いていれば LED0〜4 が消える）。S1 でリセット。
+module Top (
+    i_clk  : input  clock         ,
+    i_rst_n: input  reset_sync_low,
+    i_btn_n: input  logic         ,
+    o_led  : output logic      <6>,
+) {
+    var cnt : logic<7> ;
+    var lfsr: logic<64>;
+    var x   : logic<48>;
+    var y   : logic<48>;
+    always_ff {
+        if_reset {
+            cnt  = 0;
+            lfsr = 64'h0123_4567_89AB_CDEF;
+            x    = 0;
+            y    = 0;
+        } else {
+            cnt  += 1;
+            lfsr =  {lfsr[62:0], lfsr[63] ^ lfsr[62] ^ lfsr[60] ^ lfsr[59]};
+            if cnt == 127 {
+                x = lfsr[47:0];
+                y = lfsr[63:16] ^ {lfsr[15:0], lfsr[47:16]};
+            }
+        }
+    }
+
+    var btn_s: logic<2>;
+    always_ff {
+        if_reset {
+            btn_s = 2'b11;
+        } else {
+            btn_s = {btn_s[0], i_btn_n};
+        }
+    }
+    var inj: logic;
+    assign inj = ~btn_s[1];
+
+    // ---- 組合せの積 ----
+    var p0a: logic<32>;
+    assign p0a = x[31:0];
+    var p0b: logic<32>;
+    assign p0b = y[31:0];
+    var p0: logic<64>;
+    assign p0 = p0a * p0b;  // 符号なし 32 × 32 → 64
+    var p1a: logic<32>;
+    assign p1a = x[31:0];
+    var p1b: logic<32>;
+    assign p1b = y[31:0];
+    var p1: logic<32>;
+    assign p1 = p1a * p1b;  // 符号なし 32 × 32 の下位 32 ビット
+    var p2a: signed logic<36>;
+    assign p2a = x[35:0];
+    var p2b: signed logic<36>;
+    assign p2b = y[35:0];
+    var p2: signed logic<72>;
+    assign p2 = p2a * p2b;  // 符号付き 36 × 36 → 72
+    var p3a: signed logic<24>;
+    assign p3a = x[23:0];
+    var p3b: signed logic<12>;
+    assign p3b = y[11:0];
+    var p3: signed logic<36>;
+    assign p3 = p3a * p3b;  // 符号付き 24 × 12 → 36
+    var q3a: logic<20>;
+    assign q3a = x[19:0];
+    var q3b: logic<8>;
+    assign q3b = y[7:0];
+    var q3: logic<28>;
+    assign q3 = q3a * q3b;  // 符号なし 20 × 8 → 28
+    var p4a: logic<48>;
+    assign p4a = x[47:0];
+    var p4b: logic<18>;
+    assign p4b = y[17:0];
+    var p4: logic<66>;
+    assign p4 = p4a * p4b;  // 符号なし 48 × 18 → 66
+
+    // ---- 逐次の乗算器（72 ビットに拡張した被乗数を 1 ビットずつ足す） ----
+    var ea_p0: logic<72>;
+    var eb_p0: logic<72>;
+    var ac_p0: logic<72>;
+    always_ff {
+        if_reset {
+            ea_p0 = 0;
+            eb_p0 = 0;
+            ac_p0 = 0;
+        } else if cnt == 0 {
+            ea_p0 = {40'd0, p0a};
+            eb_p0 = {40'd0, p0b};
+            ac_p0 = 0;
+        } else {
+            if eb_p0[0] {
+                ac_p0 = ac_p0 + ea_p0;
+            }
+            ea_p0 = {ea_p0[70:0], 1'b0};
+            eb_p0 = {1'b0, eb_p0[71:1]};
+        }
+    }
+    var ea_p1: logic<72>;
+    var eb_p1: logic<72>;
+    var ac_p1: logic<72>;
+    always_ff {
+        if_reset {
+            ea_p1 = 0;
+            eb_p1 = 0;
+            ac_p1 = 0;
+        } else if cnt == 0 {
+            ea_p1 = {40'd0, p1a};
+            eb_p1 = {40'd0, p1b};
+            ac_p1 = 0;
+        } else {
+            if eb_p1[0] {
+                ac_p1 = ac_p1 + ea_p1;
+            }
+            ea_p1 = {ea_p1[70:0], 1'b0};
+            eb_p1 = {1'b0, eb_p1[71:1]};
+        }
+    }
+    var ea_p2: logic<72>;
+    var eb_p2: logic<72>;
+    var ac_p2: logic<72>;
+    always_ff {
+        if_reset {
+            ea_p2 = 0;
+            eb_p2 = 0;
+            ac_p2 = 0;
+        } else if cnt == 0 {
+            ea_p2 = {p2a[35] repeat 36, p2a};
+            eb_p2 = {p2b[35] repeat 36, p2b};
+            ac_p2 = 0;
+        } else {
+            if eb_p2[0] {
+                ac_p2 = ac_p2 + ea_p2;
+            }
+            ea_p2 = {ea_p2[70:0], 1'b0};
+            eb_p2 = {1'b0, eb_p2[71:1]};
+        }
+    }
+    var ea_p3: logic<72>;
+    var eb_p3: logic<72>;
+    var ac_p3: logic<72>;
+    always_ff {
+        if_reset {
+            ea_p3 = 0;
+            eb_p3 = 0;
+            ac_p3 = 0;
+        } else if cnt == 0 {
+            ea_p3 = {p3a[23] repeat 48, p3a};
+            eb_p3 = {p3b[11] repeat 60, p3b};
+            ac_p3 = 0;
+        } else {
+            if eb_p3[0] {
+                ac_p3 = ac_p3 + ea_p3;
+            }
+            ea_p3 = {ea_p3[70:0], 1'b0};
+            eb_p3 = {1'b0, eb_p3[71:1]};
+        }
+    }
+    var ea_q3: logic<72>;
+    var eb_q3: logic<72>;
+    var ac_q3: logic<72>;
+    always_ff {
+        if_reset {
+            ea_q3 = 0;
+            eb_q3 = 0;
+            ac_q3 = 0;
+        } else if cnt == 0 {
+            ea_q3 = {52'd0, q3a};
+            eb_q3 = {64'd0, q3b};
+            ac_q3 = 0;
+        } else {
+            if eb_q3[0] {
+                ac_q3 = ac_q3 + ea_q3;
+            }
+            ea_q3 = {ea_q3[70:0], 1'b0};
+            eb_q3 = {1'b0, eb_q3[71:1]};
+        }
+    }
+    var ea_p4: logic<72>;
+    var eb_p4: logic<72>;
+    var ac_p4: logic<72>;
+    always_ff {
+        if_reset {
+            ea_p4 = 0;
+            eb_p4 = 0;
+            ac_p4 = 0;
+        } else if cnt == 0 {
+            ea_p4 = {24'd0, p4a};
+            eb_p4 = {54'd0, p4b};
+            ac_p4 = 0;
+        } else {
+            if eb_p4[0] {
+                ac_p4 = ac_p4 + ea_p4;
+            }
+            ea_p4 = {ea_p4[70:0], 1'b0};
+            eb_p4 = {1'b0, eb_p4[71:1]};
+        }
+    }
+
+    // ---- 比較（試行の終わり） ----
+    var bad: logic<5>;
+    assign bad = if cnt == 127 ? {((p4 != (ac_p4[65:0] ^ {inj repeat 66}))), ((p3 != (ac_p3[35:0] ^ {inj repeat 36})) || (q3 != (ac_q3[27:0] ^ {inj repeat 28}))), ((p2 != (ac_p2[71:0] ^ {inj repeat 72}))), ((p1 != (ac_p1[31:0] ^ {inj repeat 32}))), ((p0 != (ac_p0[63:0] ^ {inj repeat 64})))} : 5'b0;
+    var ok  : logic<5>;
+    var seen: logic;
+    always_ff {
+        if_reset {
+            ok   = 5'b11111;
+            seen = 0;
+        } else {
+            ok   = ok & ~bad;
+            seen = seen | (cnt == 127);
+        }
+    }
+
+    var blink: logic<24>;
+    always_ff {
+        if_reset {
+            blink = 0;
+        } else {
+            blink += 1;
+        }
+    }
+
+    assign o_led = ~{blink[23], ok & {seen repeat 5}};
+}

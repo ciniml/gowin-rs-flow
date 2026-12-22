@@ -1,0 +1,18 @@
+// Tang Nano 20K（GW2AR-LV18QN88C8/I7）: 27 MHz（ピン 4）、リセットはピン 88 のボタン（極性は確かめていない）、LED 15〜20（負論理）。
+// 公式ツールとヒューズを比べるための設計で、実機では確かめていない。バンク 2・3・6・7 は 3.3 V に固定（内蔵 SDRAM）
+IO_LOC  "i_clk" 4;
+IO_PORT "i_clk" IO_TYPE=LVCMOS33;
+IO_LOC  "i_rst_n" 88;
+IO_PORT "i_rst_n" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC  "o_led[0]" 15;
+IO_LOC  "o_led[1]" 16;
+IO_LOC  "o_led[2]" 17;
+IO_LOC  "o_led[3]" 18;
+IO_LOC  "o_led[4]" 19;
+IO_LOC  "o_led[5]" 20;
+IO_PORT "o_led[0]" IO_TYPE=LVCMOS33;
+IO_PORT "o_led[1]" IO_TYPE=LVCMOS33;
+IO_PORT "o_led[2]" IO_TYPE=LVCMOS33;
+IO_PORT "o_led[3]" IO_TYPE=LVCMOS33;
+IO_PORT "o_led[4]" IO_TYPE=LVCMOS33;
+IO_PORT "o_led[5]" IO_TYPE=LVCMOS33;

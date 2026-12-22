@@ -1,0 +1,231 @@
+/// SystemVerilog の IP（ip/crc8.v、ip/popcount.v、ip/delay_line.v）を Yosys で合成して取り込む例（Yosys との混在モード）。実機確認用の自己検査。
+/// このファイルは gen.py で作る。
+///
+/// LFSR で作るデータを IP に入れ、Veryl で書いた（展開した）同じ計算と毎クロック比べる。一度でも違えばその LED を消す。
+/// LED（負論理）: LED0 = CRC-8（多項式 07）、LED1 = CRC-8（多項式 1D。同じ IP をパラメータを変えて使う）、
+/// LED2 = popcount（32 ビット）、LED3 = 遅延線（IP の中のメモリ 16 ビット × 512 → BSRAM。513 クロック遅れて動かした
+/// 同じ LFSR と比べる）、LED5 = 動作中の点滅。
+/// ボタン S2（ピン 3）を押している間は比べる側のデータを反転する（検査が働いていれば LED0〜3 が消える）。S1 でリセット。
+module Top (
+    i_clk  : input  clock          ,
+    i_rst_n: input  reset_async_low,
+    i_btn_n: input  logic          ,
+    o_led  : output logic       <6>,
+) {
+    var lfsr: logic<32>;
+    always_ff {
+        if_reset {
+            lfsr = 32'h1;
+        } else {
+            lfsr = {lfsr[30:0], lfsr[31] ^ lfsr[21] ^ lfsr[1] ^ lfsr[0]};
+        }
+    }
+    var en: logic;
+    assign en = lfsr[5];
+
+    var btn_s: logic<2>;
+    always_ff {
+        if_reset {
+            btn_s = 2'b11;
+        } else {
+            btn_s = {btn_s[0], i_btn_n};
+        }
+    }
+    var rd: logic<32>;
+    assign rd = lfsr ^ {~btn_s[1] repeat 32};
+
+    // ---- IP ----
+    var crc_a: logic<8>;
+    var crc_b: logic<8>;
+    var pc   : logic<6>;
+    inst u_crc_a: crc8 #(
+        POLY: 8'h07,
+        INIT: 8'h00,
+    ) (
+        clk  : i_clk      ,
+        rst_n: i_rst_n    ,
+        en   : en         ,
+        din  : lfsr[7:0]  ,
+        crc  : crc_a      ,
+    );
+    inst u_crc_b: crc8 #(
+        POLY: 8'h1D,
+        INIT: 8'hFF,
+    ) (
+        clk  : i_clk      ,
+        rst_n: i_rst_n    ,
+        en   : en         ,
+        din  : lfsr[15:8] ,
+        crc  : crc_b      ,
+    );
+    inst u_pc: popcount #(
+        W: 32,
+    ) (
+        a: lfsr,
+        n: pc  ,
+    );
+    var dl: logic<16>;
+    inst u_dl: delay_line #(
+        W : 16,
+        AW: 9 ,
+    ) (
+        clk  : i_clk      ,
+        rst_n: i_rst_n    ,
+        din  : lfsr[15:0] ,
+        dout : dl         ,
+    );
+
+    // ---- 比べる側 ----
+    var ref_a: logic<8>;
+    var ref_b: logic<8>;
+    var sa0: logic<8>;
+    assign sa0 = ref_a ^ rd[7:0];
+    var sa1: logic<8>;
+    assign sa1 = if sa0[7] ? {sa0[6:0], 1'b0} ^ 8'h07 : {sa0[6:0], 1'b0};
+    var sa2: logic<8>;
+    assign sa2 = if sa1[7] ? {sa1[6:0], 1'b0} ^ 8'h07 : {sa1[6:0], 1'b0};
+    var sa3: logic<8>;
+    assign sa3 = if sa2[7] ? {sa2[6:0], 1'b0} ^ 8'h07 : {sa2[6:0], 1'b0};
+    var sa4: logic<8>;
+    assign sa4 = if sa3[7] ? {sa3[6:0], 1'b0} ^ 8'h07 : {sa3[6:0], 1'b0};
+    var sa5: logic<8>;
+    assign sa5 = if sa4[7] ? {sa4[6:0], 1'b0} ^ 8'h07 : {sa4[6:0], 1'b0};
+    var sa6: logic<8>;
+    assign sa6 = if sa5[7] ? {sa5[6:0], 1'b0} ^ 8'h07 : {sa5[6:0], 1'b0};
+    var sa7: logic<8>;
+    assign sa7 = if sa6[7] ? {sa6[6:0], 1'b0} ^ 8'h07 : {sa6[6:0], 1'b0};
+    var sa8: logic<8>;
+    assign sa8 = if sa7[7] ? {sa7[6:0], 1'b0} ^ 8'h07 : {sa7[6:0], 1'b0};
+    var sb0: logic<8>;
+    assign sb0 = ref_b ^ rd[15:8];
+    var sb1: logic<8>;
+    assign sb1 = if sb0[7] ? {sb0[6:0], 1'b0} ^ 8'h1D : {sb0[6:0], 1'b0};
+    var sb2: logic<8>;
+    assign sb2 = if sb1[7] ? {sb1[6:0], 1'b0} ^ 8'h1D : {sb1[6:0], 1'b0};
+    var sb3: logic<8>;
+    assign sb3 = if sb2[7] ? {sb2[6:0], 1'b0} ^ 8'h1D : {sb2[6:0], 1'b0};
+    var sb4: logic<8>;
+    assign sb4 = if sb3[7] ? {sb3[6:0], 1'b0} ^ 8'h1D : {sb3[6:0], 1'b0};
+    var sb5: logic<8>;
+    assign sb5 = if sb4[7] ? {sb4[6:0], 1'b0} ^ 8'h1D : {sb4[6:0], 1'b0};
+    var sb6: logic<8>;
+    assign sb6 = if sb5[7] ? {sb5[6:0], 1'b0} ^ 8'h1D : {sb5[6:0], 1'b0};
+    var sb7: logic<8>;
+    assign sb7 = if sb6[7] ? {sb6[6:0], 1'b0} ^ 8'h1D : {sb6[6:0], 1'b0};
+    var sb8: logic<8>;
+    assign sb8 = if sb7[7] ? {sb7[6:0], 1'b0} ^ 8'h1D : {sb7[6:0], 1'b0};
+    always_ff {
+        if_reset {
+            ref_a = 8'h00;
+            ref_b = 8'hFF;
+        } else if en {
+            ref_a = sa8;
+            ref_b = sb8;
+        }
+    }
+    var pt1_0: logic<2>;
+    assign pt1_0 = {1'b0, rd[0]} + {1'b0, rd[1]};
+    var pt1_1: logic<2>;
+    assign pt1_1 = {1'b0, rd[2]} + {1'b0, rd[3]};
+    var pt1_2: logic<2>;
+    assign pt1_2 = {1'b0, rd[4]} + {1'b0, rd[5]};
+    var pt1_3: logic<2>;
+    assign pt1_3 = {1'b0, rd[6]} + {1'b0, rd[7]};
+    var pt1_4: logic<2>;
+    assign pt1_4 = {1'b0, rd[8]} + {1'b0, rd[9]};
+    var pt1_5: logic<2>;
+    assign pt1_5 = {1'b0, rd[10]} + {1'b0, rd[11]};
+    var pt1_6: logic<2>;
+    assign pt1_6 = {1'b0, rd[12]} + {1'b0, rd[13]};
+    var pt1_7: logic<2>;
+    assign pt1_7 = {1'b0, rd[14]} + {1'b0, rd[15]};
+    var pt1_8: logic<2>;
+    assign pt1_8 = {1'b0, rd[16]} + {1'b0, rd[17]};
+    var pt1_9: logic<2>;
+    assign pt1_9 = {1'b0, rd[18]} + {1'b0, rd[19]};
+    var pt1_10: logic<2>;
+    assign pt1_10 = {1'b0, rd[20]} + {1'b0, rd[21]};
+    var pt1_11: logic<2>;
+    assign pt1_11 = {1'b0, rd[22]} + {1'b0, rd[23]};
+    var pt1_12: logic<2>;
+    assign pt1_12 = {1'b0, rd[24]} + {1'b0, rd[25]};
+    var pt1_13: logic<2>;
+    assign pt1_13 = {1'b0, rd[26]} + {1'b0, rd[27]};
+    var pt1_14: logic<2>;
+    assign pt1_14 = {1'b0, rd[28]} + {1'b0, rd[29]};
+    var pt1_15: logic<2>;
+    assign pt1_15 = {1'b0, rd[30]} + {1'b0, rd[31]};
+    var pt2_0: logic<3>;
+    assign pt2_0 = {1'b0, pt1_0} + {1'b0, pt1_1};
+    var pt2_1: logic<3>;
+    assign pt2_1 = {1'b0, pt1_2} + {1'b0, pt1_3};
+    var pt2_2: logic<3>;
+    assign pt2_2 = {1'b0, pt1_4} + {1'b0, pt1_5};
+    var pt2_3: logic<3>;
+    assign pt2_3 = {1'b0, pt1_6} + {1'b0, pt1_7};
+    var pt2_4: logic<3>;
+    assign pt2_4 = {1'b0, pt1_8} + {1'b0, pt1_9};
+    var pt2_5: logic<3>;
+    assign pt2_5 = {1'b0, pt1_10} + {1'b0, pt1_11};
+    var pt2_6: logic<3>;
+    assign pt2_6 = {1'b0, pt1_12} + {1'b0, pt1_13};
+    var pt2_7: logic<3>;
+    assign pt2_7 = {1'b0, pt1_14} + {1'b0, pt1_15};
+    var pt3_0: logic<4>;
+    assign pt3_0 = {1'b0, pt2_0} + {1'b0, pt2_1};
+    var pt3_1: logic<4>;
+    assign pt3_1 = {1'b0, pt2_2} + {1'b0, pt2_3};
+    var pt3_2: logic<4>;
+    assign pt3_2 = {1'b0, pt2_4} + {1'b0, pt2_5};
+    var pt3_3: logic<4>;
+    assign pt3_3 = {1'b0, pt2_6} + {1'b0, pt2_7};
+    var pt4_0: logic<5>;
+    assign pt4_0 = {1'b0, pt3_0} + {1'b0, pt3_1};
+    var pt4_1: logic<5>;
+    assign pt4_1 = {1'b0, pt3_2} + {1'b0, pt3_3};
+    var pt5_0: logic<6>;
+    assign pt5_0 = {1'b0, pt4_0} + {1'b0, pt4_1};
+    var ref_pc: logic<6>;
+    assign ref_pc = pt5_0;
+
+    // 遅延線: 同じ LFSR を 513 クロック遅れて動かす（リセットの後 513 クロック目から比べる）
+    var cnt  : logic<10>;
+    var lfsr2: logic<32>;
+    always_ff {
+        if_reset {
+            cnt   = 0;
+            lfsr2 = 32'h1;
+        } else {
+            if cnt != 1023 {
+                cnt += 1;
+            }
+            if cnt >= 513 {
+                lfsr2 = {lfsr2[30:0], lfsr2[31] ^ lfsr2[21] ^ lfsr2[1] ^ lfsr2[0]};
+            }
+        }
+    }
+    var ref_dl: logic<16>;
+    assign ref_dl = lfsr2[15:0] ^ {~btn_s[1] repeat 16};
+    var bad_dl: logic;
+    assign bad_dl = cnt >= 513 && dl != ref_dl;
+
+    var ok: logic<4>;
+    always_ff {
+        if_reset {
+            ok = 4'b1111;
+        } else {
+            ok = ok & ~{bad_dl, pc != ref_pc, crc_b != ref_b, crc_a != ref_a};
+        }
+    }
+
+    var blink: logic<24>;
+    always_ff {
+        if_reset {
+            blink = 0;
+        } else {
+            blink += 1;
+        }
+    }
+
+    assign o_led = ~{blink[23], 1'b0, ok};
+}

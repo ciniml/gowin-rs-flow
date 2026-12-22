@@ -1,0 +1,46 @@
+/// 差動入力の例（Tang Primer 20K）。真の LVDS の入力を IDDR で受け、エミュレーションの LVDS の入力と合わせて LED に出す。
+/// 受けたデータは LVDS の出力でも送り返す。差動の信号源がないと動作は確かめられない。
+module Top (
+    i_clk   : input  'a clock   ,
+    i_data_p: input  'a logic   ,
+    i_data_n: input  'a logic   ,
+    i_aux_p : input  'a logic   ,
+    i_aux_n : input  'a logic   ,
+    o_data_p: output 'a logic   ,
+    o_data_n: output 'a logic   ,
+    o_led   : output 'a logic<4>,
+) {
+    var data: 'a logic   ;
+    var aux : 'a logic   ;
+    var q0  : 'a logic   ;
+    var q1  : 'a logic   ;
+    var sync: 'a logic<2>;
+    var led : 'a logic<4>;
+
+    inst u_data: gowin::TLVDS_IBUF (
+        I : i_data_p,
+        IB: i_data_n,
+        O : data    ,
+    );
+    inst u_aux: gowin::ELVDS_IBUF (
+        I : i_aux_p,
+        IB: i_aux_n,
+        O : aux    ,
+    );
+    inst u_iddr: gowin::IDDR (
+        D  : data ,
+        CLK: i_clk,
+        Q0 : q0   ,
+        Q1 : q1   ,
+    );
+    always_ff (i_clk) {
+        sync = {sync[0], aux};
+        led  = ~{sync[1], q0 ^ q1, q1, q0};
+    }
+    inst u_out: gowin::TLVDS_OBUF (
+        I : q0 & sync[1],
+        O : o_data_p    ,
+        OB: o_data_n    ,
+    );
+    assign o_led = led;
+}

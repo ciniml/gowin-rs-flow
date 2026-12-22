@@ -1,0 +1,13 @@
+[package]
+name = "gowin-place"
+description = "GOWIN FPGA のパッキングと配置（焼きなまし法）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gowin-chipdb.workspace = true
+gowin-sta.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

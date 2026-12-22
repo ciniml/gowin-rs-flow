@@ -1,0 +1,32 @@
+/// Gowin の GW_JTAG プリミティブのラッパー（ユーザー回路から JTAG を使う）。
+/// ホストが IR に ER1（0x42）か ER2（0x43）を入れると、DR の操作がこのセルの出力に出る。
+/// JTAG の 4 本のピンは専用なので、パッドのポート（tck_pad_i など）はここでは出さない。veryl-gowin は
+/// GW_JTAG があると、JTAG のピンを Gowin EDA と同じく IBUF・OBUF にする。pause_dr_o は配線がないので出さない。
+/// 出力はすべて TCK（tck_o）のドメイン。
+pub module GW_JTAG (
+    tck_o                : output 'j clock,
+    tdi_o                : output 'j logic,
+    test_logic_reset_o   : output 'j logic,
+    run_test_idle_er1_o  : output 'j logic,
+    run_test_idle_er2_o  : output 'j logic,
+    shift_dr_capture_dr_o: output 'j logic,
+    update_dr_o          : output 'j logic,
+    enable_er1_o         : output 'j logic,
+    enable_er2_o         : output 'j logic,
+    tdo_er1_i            : input  'j logic,
+    tdo_er2_i            : input  'j logic,
+) {
+    inst u_prim: $sv::GW_JTAG (
+        tck_o                ,
+        tdi_o                ,
+        test_logic_reset_o   ,
+        run_test_idle_er1_o  ,
+        run_test_idle_er2_o  ,
+        shift_dr_capture_dr_o,
+        update_dr_o          ,
+        enable_er1_o         ,
+        enable_er2_o         ,
+        tdo_er1_i            ,
+        tdo_er2_i            ,
+    );
+}

@@ -1,0 +1,1742 @@
+//! 配置（焼きなまし法）。
+//!
+//! 単位は ALU チェーン（タイルの ALU0 から x 方向に連続）、LUT + FF の組、MUX2_LUT の組、SSRAM（M タイルを丸ごと使う）、
+//! DSP のサイトの中身（2 つのマクロを丸ごと、別のサイトと入れ替える。DSP のピンの位置はサイトの左端からのずれで見る）。費用は各ネットの外接矩形の半周長（HPWL）の和
+//! （クロックと定数のネットは除く）。温度・探索範囲の調整は VPR と同じ方式。
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Result, bail};
+use gowin_chipdb::arch::{Arch, TileClass};
+
+use crate::design::{CellId, Design, NetId};
+use crate::pack::{Packed, ff_key};
+use crate::timing::{DelayTable, build_graph};
+use gowin_sta::delay::{Delay, DelayModel};
+use gowin_sta::graph::TimingGraph;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Occ {
+    Free,
+    Lc(usize),
+    Chain(usize),
+    Wide(usize),
+    Ssram(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Unit {
+    Lc(usize),
+    Chain(usize),
+    Wide(usize),
+    Ssram(usize),
+    Fixed(usize, usize),
+    /// DSP のセル（`DspPlan::cells` の番号）。
+    Dsp(usize),
+}
+
+/// LUT がデバイスに入りきらない。
+#[derive(Debug)]
+pub struct NoRoom {
+    /// 置きたい LUT（FF だけのものも 1 つ使う）の数。
+    pub lcs: usize,
+    /// そのうち FF の D に素通しする LUT の数。
+    pub pass: usize,
+    /// ALU・SSRAM・MUX2_LUT の組を置いたあとの、空いている場所の数。
+    pub free: usize,
+}
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LUT を置ける場所がない（置きたい数 {}（うち FF への素通し {}）、ALU などを置いたあとの空き {}）", self.lcs, self.pass, self.free)
+    }
+}
+
+impl std::error::Error for NoRoom {}
+
+#[derive(Clone, Debug)]
+pub struct PlaceOptions {
+    pub seed: u64,
+    /// 温度ごとの試行回数の係数（試行回数 = inner × 単位数^(4/3)）。
+    pub inner: f64,
+    /// 費用のうちタイミングの割合（0 なら配線長だけ）。
+    pub timing: f64,
+    /// 重要度の指数の最終値（1 から上げていく）。
+    pub crit_exp: f64,
+    /// 温度ごとの試行回数の上限（単位数が [`SCALE_UNITS`] まで。それより大きな設計では単位数の 1.5 乗に比例して増やす）。
+    /// inner × 単位数^(4/3) まで増やさなくても、最大周波数はシードによるばらつきの中に収まる。
+    pub max_moves: usize,
+    /// 試行回数の上限に掛ける倍率（混雑で配線できなかったときに増やす）。
+    pub effort: f64,
+    /// 重要な接続の相手へ寄せる移動の割合。
+    pub crit_move: f64,
+    /// 広い探索: 探索範囲をゆっくり狭め、つながる相手の中央へ向かう移動を混ぜる。セルを遠くまで運べるので、大きな設計の
+    /// 配線長が大きく縮む。小さな設計では最大周波数が下がる。None なら単位数で決める（[`WIDE_UNITS`]。
+    /// `effort` を上げたときも使う）。
+    pub wide: Option<bool>,
+    /// 初期温度 = ランダムな移動の費用変化の標準偏差 × これ。
+    pub t0_scale: f64,
+    /// 冷却の速さ λ。次の温度 = t × exp(−λ t / σ)（Huang の方式。σ はその温度での費用の揺らぎの標準偏差）。
+    /// 高温では費用が温度のわりに揺れない（何も決まっていない）ので速く、配置が固まっていく温度ではゆっくり冷やす。
+    pub cooling: f64,
+    /// 出力のパッドだけを駆動する FF・入力のパッドの値をそのまま取り込む FF を IO の中に入れる（公式ツールの既定と同じ）。
+    pub io_ff: bool,
+    /// 普通の IO に使う兼用ピンの種類（`SSPI`・`MSPI`・`READY`・`DONE`・`JTAG`。公式ツールの use_sspi_as_gpio など）。
+    pub gpio_pins: Vec<String>,
+}
+
+impl PlaceOptions {
+    /// 最大周波数より速さを優先する設定。
+    pub fn fast(mut self) -> Self {
+        self.cooling = 5.0;
+        self.max_moves = 50_000;
+        self
+    }
+}
+
+impl Default for PlaceOptions {
+    fn default() -> Self {
+        PlaceOptions {
+            seed: 1,
+            inner: 10.0,
+            timing: 0.35,
+            crit_exp: 20.0,
+            max_moves: 100_000,
+            effort: 1.0,
+            crit_move: 0.2,
+            wide: None,
+            t0_scale: 20.0,
+            io_ff: true,
+            gpio_pins: Vec::new(),
+            cooling: 3.0,
+        }
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+struct Placer<'a> {
+    /// 費用を評価した移動の数。
+    evals: usize,
+    /// 中央へ向かう移動の割合。
+    median: f64,
+    /// 重要な接続の相手へ寄せる移動の割合。
+    crit_move: f64,
+    /// 中央を求める作業領域。
+    buf_med: [Vec<u32>; 2],
+    d: &'a Design,
+    p: &'a Packed,
+    cols: usize,
+    rows: usize,
+    logic: Vec<Vec<bool>>,
+    /// SSRAM を置けるタイル（M タイル）。
+    mtile: Vec<Vec<bool>>,
+    ssram_loc: Vec<(usize, usize)>,
+    ssram_nets: Vec<Vec<NetId>>,
+    ssram_conns: Vec<Vec<usize>>,
+    /// occ[y][x][z]
+    occ: Vec<Vec<[Occ; 8]>>,
+    lc_loc: Vec<(usize, usize, usize)>,
+    chain_loc: Vec<(usize, usize)>,
+    /// (x, y, z0)
+    wide_loc: Vec<(usize, usize, usize)>,
+    wide_nets: Vec<Vec<NetId>>,
+    wide_conns: Vec<Vec<usize>>,
+    wide_key: Vec<Vec<u32>>,
+    /// ネット → 単位
+    net_units: Vec<Vec<Unit>>,
+    /// 単位の多いネットの外接矩形を差分で求めるための情報。
+    big: BigNets,
+    /// (チェーン, ネット) → そのネットにつながる最初の ALU のタイルのずれ。
+    chain_net_dx: FastMap<(usize, NetId), usize>,
+    /// ネットの外接矩形（いまの配置）。
+    boxes: Vec<Box4>,
+    /// delta の結果（試している移動のあとのネットの外接矩形・接続の遅延）と、LC の移動の作業用の並び。
+    new_box: Vec<Box4>,
+    new_delay: Vec<f64>,
+    buf_nets: Vec<NetId>,
+    buf_conns: Vec<usize>,
+    /// 単位 → ネット
+    lc_nets: Lists,
+    chain_nets: Vec<Vec<NetId>>,
+    net_cost: Vec<f64>,
+    /// FF の制御信号の組の番号（同じ組なら同じ番号。FF がなければ 0）。
+    lc_key: Vec<u32>,
+    table: &'a DelayTable,
+    /// セル → (単位, チェーン内のタイルのずれ)。
+    cell_unit: Vec<Option<(Unit, usize)>>,
+    /// タイミングの対象の接続。
+    conns: Vec<Conn>,
+    /// `conns` と同じ並び。
+    wires: Vec<Wire>,
+    flat: Flat,
+    lc_conns: Lists,
+    chain_conns: Vec<Vec<usize>>,
+    /// 費用の重み。
+    w_wire: f64,
+    w_time: f64,
+    /// DSP: 中身の組（最初のサイトの番号）→ いまのサイト。
+    dsp_site: Vec<usize>,
+    /// 中身の組 → セル（`DspPlan::cells` の番号）。
+    dsp_group: Vec<Vec<usize>>,
+    /// (セル, ネット) → そのネットのピンのサイトの左端からの x のずれ。
+    dsp_pin_dx: FastMap<(usize, NetId), usize>,
+    dsp_nets: Vec<Vec<NetId>>,
+    dsp_conns: Vec<Vec<usize>>,
+    /// 動かせる組（セルがあり、サイトをまたぐ鎖がない）。
+    dsp_movable: Vec<usize>,
+}
+
+/// 単位の多いネット（リセット・CE など）は、動かすたびに全部の単位の位置を見直すと遅い。
+/// 列・行ごとの単位の数を持っておき、動いた単位の分だけ直して外接矩形を求める。
+#[derive(Default)]
+struct BigNets {
+    /// ネット → 番号（単位の多いネットでなければ u32::MAX）
+    id: Vec<u32>,
+    /// (単位, 番号) → そのネットのピンの、単位の位置からの x のずれ
+    dx: FastMap<(Unit, usize), u32>,
+    /// 番号 → 列ごと・行ごとの単位の数
+    hx: Vec<Vec<u32>>,
+    hy: Vec<Vec<u32>>,
+    /// いま試している移動で変わる位置（番号, 元の位置, 新しい位置）。commit で確定する
+    pending: Vec<(usize, Pos, Pos)>,
+}
+
+impl BigNets {
+    fn shift(&mut self, b: usize, from: Pos, to: Pos) {
+        self.hx[b][from.0 as usize] -= 1;
+        self.hy[b][from.1 as usize] -= 1;
+        self.hx[b][to.0 as usize] += 1;
+        self.hy[b][to.1 as usize] += 1;
+    }
+}
+
+type Pos = (u32, u32);
+
+/// 外接矩形（両端を含む）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Box4 {
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+}
+
+impl Box4 {
+    fn half(self) -> f64 {
+        ((self.x1 - self.x0) + (self.y1 - self.y0)) as f64
+    }
+}
+
+/// 区間 `lo..=hi` の中の点の 1 つが `from` から `to` へ動いたあとの区間。残りの点を見ないと決まらなければ None。
+fn shift_span((lo, hi): (u32, u32), from: u32, to: u32) -> Option<(u32, u32)> {
+    if from == to {
+        return Some((lo, hi));
+    }
+    if (from == lo && to > lo) || (from == hi && to < hi) {
+        return None;
+    }
+    Some((lo.min(to), hi.max(to)))
+}
+
+/// [`shift_span`] と同じ。位置ごとの点の数 `h`（動く前のもの）から必ず決まる。
+fn shift_span_counted((mut lo, mut hi): (u32, u32), from: u32, to: u32, h: &[u32]) -> (u32, u32) {
+    if from != to && h[from as usize] == 1 {
+        if from == lo {
+            lo += 1;
+            while lo < to && h.get(lo as usize) == Some(&0) {
+                lo += 1;
+            }
+        }
+        if from == hi {
+            hi = hi.saturating_sub(1);
+            while hi > to && h[hi as usize] == 0 {
+                hi -= 1;
+            }
+        }
+    }
+    (lo.min(to), hi.max(to))
+}
+
+/// 配置の中で何度も引く表に使う速いハッシュ（FxHash と同じ方式。標準の SipHash は遅い）。
+#[derive(Default, Clone, Copy)]
+struct FastHasher(u64);
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(v as u64);
+    }
+}
+type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+
+/// これより単位の多いネットを [`BigNets`] で扱う。
+const BIG_NET: usize = 32;
+/// 中央へ向かう移動の、中央からのずれの上限（タイル）。
+const MEDIAN_RANGE: i64 = 3;
+/// 広い探索での、中央へ向かう移動の割合。
+const MEDIAN_SHARE: f64 = 0.8;
+/// 試行回数の上限を増やし始める単位数。
+const SCALE_UNITS: f64 = 6000.0;
+/// これより単位の多い設計では広い探索にする。
+const WIDE_UNITS: usize = 12_000;
+
+/// 数の表の 0 でない最初と最後の添字。
+fn span(h: &[u32]) -> (u32, u32) {
+    let lo = h.iter().position(|&c| c > 0).unwrap_or(0);
+    let hi = h.iter().rposition(|&c| c > 0).unwrap_or(0);
+    (lo as u32, hi as u32)
+}
+
+struct Conn {
+    /// グラフのシンクのピン。
+    pin: usize,
+    from: (Unit, usize),
+    to: (Unit, usize),
+}
+
+/// 接続の、費用の計算に使う分（移動のたびに引くので小さくまとめる）。
+#[derive(Clone, Copy)]
+struct Wire {
+    crit: f64,
+    /// 現在の遅延（ps）。
+    delay: f64,
+    from: Term,
+    to: Term,
+}
+
+/// 単位の番号（[`Flat::pos`] の添字）と、単位の位置からの x のずれ。
+#[derive(Clone, Copy)]
+struct Term {
+    unit: u32,
+    dx: u32,
+}
+
+/// 焼きなましの中で引く、全部の単位の位置とネットの端点。種類ごとの表（`lc_loc` など）を引くより、分岐もハッシュも要らない。
+/// 位置は `delta` で動いた単位だけ直し、採用されなければ次の `delta` の前に戻す。
+#[derive(Default)]
+struct Flat {
+    pos: Vec<(u32, u32)>,
+    /// 種類ごとの番号の始まり: LC、チェーン、Wide、SSRAM、DSP（固定の単位はそのあと）。
+    base: [u32; 5],
+    /// ネットの端点（CSR 形式）。
+    start: Vec<u32>,
+    terms: Vec<Term>,
+    /// 試している移動で変えた単位の、元の位置。
+    undo: Vec<(u32, (u32, u32))>,
+}
+
+impl Flat {
+    /// 固定でない単位の番号。
+    fn id(&self, u: Unit) -> u32 {
+        let (k, i) = match u {
+            Unit::Lc(i) => (0, i),
+            Unit::Chain(i) => (1, i),
+            Unit::Wide(i) => (2, i),
+            Unit::Ssram(i) => (3, i),
+            Unit::Dsp(i) => (4, i),
+            Unit::Fixed(..) => unreachable!("固定の単位は動かない"),
+        };
+        self.base[k] + i as u32
+    }
+
+    fn at(&self, t: Term) -> (u32, u32) {
+        let (x, y) = self.pos[t.unit as usize];
+        (x + t.dx, y)
+    }
+
+    /// ネットの外接矩形。
+    fn bbox(&self, n: NetId) -> Box4 {
+        let ts = &self.terms[self.start[n] as usize..self.start[n + 1] as usize];
+        let mut b = Box4 { x0: u32::MAX, x1: 0, y0: u32::MAX, y1: 0 };
+        for &t in ts {
+            let (x, y) = self.at(t);
+            b = Box4 { x0: b.x0.min(x), x1: b.x1.max(x), y0: b.y0.min(y), y1: b.y1.max(y) };
+        }
+        if ts.is_empty() { Box4 { x0: 0, x1: 0, y0: 0, y1: 0 } } else { b }
+    }
+}
+
+/// 単位 → ネット（や接続）の表を 1 本にまとめたもの（CSR 形式）。
+#[derive(Default)]
+struct Lists {
+    start: Vec<u32>,
+    items: Vec<usize>,
+}
+
+impl Lists {
+    fn new(v: &[Vec<usize>]) -> Lists {
+        let mut l = Lists { start: vec![0], items: Vec::new() };
+        for x in v {
+            l.items.extend(x);
+            l.start.push(l.items.len() as u32);
+        }
+        l
+    }
+}
+
+impl std::ops::Index<usize> for Lists {
+    type Output = [usize];
+    fn index(&self, i: usize) -> &[usize] {
+        &self.items[self.start[i] as usize..self.start[i + 1] as usize]
+    }
+}
+
+/// 昇順の 2 つの並びを、昇順にまとめながら `f(値, a にあるか, b にあるか)` を呼ぶ。
+fn merge(a: &[usize], b: &[usize], mut f: impl FnMut(usize, bool, bool)) {
+    let (mut i, mut j) = (0, 0);
+    loop {
+        match (a.get(i), b.get(j)) {
+            (Some(&x), Some(&y)) if x == y => {
+                f(x, true, true);
+                i += 1;
+                j += 1;
+            }
+            (Some(&x), y) if y.is_none_or(|&y| x < y) => {
+                f(x, true, false);
+                i += 1;
+            }
+            (_, Some(&y)) => {
+                f(y, false, true);
+                j += 1;
+            }
+            (_, None) => break,
+        }
+    }
+}
+
+impl Placer<'_> {
+    fn unit_pos(&self, u: Unit, net: NetId) -> (usize, usize) {
+        match u {
+            Unit::Lc(i) => (self.lc_loc[i].0, self.lc_loc[i].1),
+            Unit::Chain(i) => {
+                // ネットにつながる ALU の位置（最初のもの）
+                let (x, y) = self.chain_loc[i];
+                (x + self.chain_net_dx.get(&(i, net)).copied().unwrap_or(0), y)
+            }
+            Unit::Wide(i) => (self.wide_loc[i].0, self.wide_loc[i].1),
+            Unit::Ssram(i) => self.ssram_loc[i],
+            Unit::Fixed(x, y) => (x, y),
+            Unit::Dsp(k) => {
+                let (x, y) = self.dsp_xy(k);
+                (x + self.dsp_pin_dx.get(&(k, net)).copied().unwrap_or(0), y)
+            }
+        }
+    }
+
+    /// DSP のセルのいまのサイトの左端。
+    fn dsp_xy(&self, k: usize) -> (usize, usize) {
+        let g = self.p.dsp.cells[k].1;
+        self.p.dsp.sites[self.dsp_site[g]]
+    }
+
+    fn compute_net(&self, n: NetId) -> f64 {
+        let us = &self.net_units[n];
+        if us.len() < 2 {
+            return 0.0;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        for &u in us {
+            let (x, y) = self.unit_pos(u, n);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        ((x1 - x0) + (y1 - y0)) as f64
+    }
+
+    fn loc(&self, (u, off): (Unit, usize)) -> (usize, usize) {
+        match u {
+            Unit::Lc(i) => (self.lc_loc[i].0, self.lc_loc[i].1),
+            Unit::Chain(i) => (self.chain_loc[i].0 + off, self.chain_loc[i].1),
+            Unit::Wide(i) => (self.wide_loc[i].0 + off, self.wide_loc[i].1),
+            Unit::Ssram(i) => self.ssram_loc[i],
+            Unit::Fixed(x, y) => (x, y),
+            Unit::Dsp(k) => {
+                let (x, y) = self.dsp_xy(k);
+                (x + off, y)
+            }
+        }
+    }
+
+    fn conn_delay(&self, c: usize) -> f64 {
+        {
+            let (a, b) = (self.loc(self.conns[c].from), self.loc(self.conns[c].to));
+            self.table.get((a.0 as u32, a.1 as u32), (b.0 as u32, b.1 as u32)) as f64
+        }
+    }
+
+    /// 移動後の費用の変化。新しい値（ネットの費用、接続の遅延）は `new_cost`・`new_delay` に置く（commit で確定）。
+    /// `moved` は位置の変わった単位（多いネットの差分に使う）。
+    fn delta(&mut self, nets: &[NetId], conns: &[usize], moved: &[Unit]) -> f64 {
+        self.move_units(moved);
+        self.new_box.clear();
+        let mut dw = 0.0;
+        for &n in nets {
+            dw += self.push_net(n, moved);
+        }
+        self.finish_delta(dw, conns)
+    }
+
+    /// LC を 1 つ動かす（行き先に LC があれば入れ替える）ときの [`Self::delta`]。`buf_nets`・`buf_conns` に変わるネットと接続を並べる（commit に渡す）。
+    fn delta_lc(&mut self, i: usize, j: Option<usize>) -> f64 {
+        let moved = [Unit::Lc(i), Unit::Lc(j.unwrap_or(i))];
+        let moved = &moved[..if j.is_some() { 2 } else { 1 }];
+        self.move_units(moved);
+        self.new_box.clear();
+        // 動いた LC の、元の位置と新しい位置（入れ替えなら j はちょうど逆）
+        let (from, to) = (self.flat.undo[0].1, self.flat.pos[self.flat.undo[0].0 as usize]);
+        let (lc_nets, lc_conns) = (std::mem::take(&mut self.lc_nets), std::mem::take(&mut self.lc_conns));
+        let (mut nets, mut conns) = (std::mem::take(&mut self.buf_nets), std::mem::take(&mut self.buf_conns));
+        nets.clear();
+        conns.clear();
+        let mut dw = 0.0;
+        merge(&lc_nets[i], j.map_or(&[], |j| &lc_nets[j]), |n, a, b| {
+            // 両方がつながるネットは、端点が入れ替わるだけで外接矩形は変わらない
+            if a && b {
+                return;
+            }
+            nets.push(n);
+            dw += if a { self.push_lc_net(n, from, to) } else { self.push_lc_net(n, to, from) };
+        });
+        merge(&lc_conns[i], j.map_or(&[], |j| &lc_conns[j]), |c, _, _| conns.push(c));
+        let dc = self.finish_delta(dw, &conns);
+        (self.lc_nets, self.lc_conns, self.buf_nets, self.buf_conns) = (lc_nets, lc_conns, nets, conns);
+        dc
+    }
+
+    /// 採用されなかった前の移動を戻し、今度動いた単位の位置を直す。
+    fn move_units(&mut self, moved: &[Unit]) {
+        self.big.pending.clear();
+        while let Some((u, p)) = self.flat.undo.pop() {
+            self.flat.pos[u as usize] = p;
+        }
+        for &u in moved {
+            let (x, y) = self.unit_base(u);
+            let i = self.flat.id(u);
+            let old = std::mem::replace(&mut self.flat.pos[i as usize], (x as u32, y as u32));
+            self.flat.undo.push((i, old));
+        }
+    }
+
+    /// ネットの移動後の外接矩形を `new_box` に積み、費用の変化を返す。
+    fn push_net(&mut self, n: NetId, moved: &[Unit]) -> f64 {
+        let b = self.big.id[n];
+        let v = if b != u32::MAX { self.big_net_box(b as usize, moved) } else { self.flat.bbox(n) };
+        self.new_box.push(v);
+        v.half() - self.boxes[n].half()
+    }
+
+    /// 端点の LC が 1 つだけ `from` から `to` へ動くネットの [`Self::push_net`]。外接矩形の辺から離れるときだけ、ほかの端点を見る。
+    fn push_lc_net(&mut self, n: NetId, from: Pos, to: Pos) -> f64 {
+        let old = self.boxes[n];
+        let (sx, sy) = ((old.x0, old.x1), (old.y0, old.y1));
+        let b = self.big.id[n];
+        let v = if b != u32::MAX {
+            let b = b as usize;
+            self.big.pending.push((b, from, to));
+            let (x0, x1) = shift_span_counted(sx, from.0, to.0, &self.big.hx[b]);
+            let (y0, y1) = shift_span_counted(sy, from.1, to.1, &self.big.hy[b]);
+            Box4 { x0, x1, y0, y1 }
+        } else if let (Some((x0, x1)), Some((y0, y1))) = (shift_span(sx, from.0, to.0), shift_span(sy, from.1, to.1)) {
+            Box4 { x0, x1, y0, y1 }
+        } else {
+            self.flat.bbox(n)
+        };
+        self.new_box.push(v);
+        v.half() - old.half()
+    }
+
+    /// 配線長の変化 `dw` に、接続の遅延の変化を合わせる。
+    fn finish_delta(&mut self, dw: f64, conns: &[usize]) -> f64 {
+        self.evals += 1;
+        self.new_delay.clear();
+        if self.w_time == 0.0 {
+            return dw * self.w_wire;
+        }
+        let mut dt = 0.0;
+        for &c in conns {
+            let w = &self.wires[c];
+            let v = self.table.get(self.flat.at(w.from), self.flat.at(w.to)) as f64;
+            dt += w.crit * (v - w.delay);
+            self.new_delay.push(v);
+        }
+        dw * self.w_wire + dt * self.w_time
+    }
+
+    /// 単位の多いネットの移動後の外接矩形。動いた単位の分だけ数の表を直して求め、表は元に戻す
+    /// （位置の変化は `pending` に積み、commit で確定する）。
+    fn big_net_box(&mut self, b: usize, moved: &[Unit]) -> Box4 {
+        let start = self.big.pending.len();
+        // `undo` は `moved` と同じ並び
+        for (&u, &(id, (ox, oy))) in moved.iter().zip(&self.flat.undo) {
+            if let Some(&dx) = self.big.dx.get(&(u, b)) {
+                let (x, y) = self.flat.pos[id as usize];
+                if (x, y) != (ox, oy) {
+                    self.big.pending.push((b, (ox + dx, oy), (x + dx, y)));
+                }
+            }
+        }
+        let bg = &mut self.big;
+        for k in start..bg.pending.len() {
+            let (b, from, to) = bg.pending[k];
+            bg.shift(b, from, to);
+        }
+        let ((x0, x1), (y0, y1)) = (span(&bg.hx[b]), span(&bg.hy[b]));
+        for k in start..bg.pending.len() {
+            let (b, from, to) = bg.pending[k];
+            bg.shift(b, to, from);
+        }
+        Box4 { x0, x1, y0, y1 }
+    }
+
+    /// 単位の位置（ピンごとのずれを足す前）。
+    fn unit_base(&self, u: Unit) -> (usize, usize) {
+        self.loc((u, 0))
+    }
+
+    /// いまの配置から [`Flat`] を作る。
+    fn init_flat(&mut self) {
+        let mut f = Flat::default();
+        let lens = [self.lc_loc.len(), self.chain_loc.len(), self.wide_loc.len(), self.ssram_loc.len(), self.p.dsp.cells.len()];
+        let mut at = 0;
+        for (b, n) in f.base.iter_mut().zip(lens) {
+            *b = at;
+            at += n as u32;
+        }
+        let units = (0..lens[0])
+            .map(Unit::Lc)
+            .chain((0..lens[1]).map(Unit::Chain))
+            .chain((0..lens[2]).map(Unit::Wide))
+            .chain((0..lens[3]).map(Unit::Ssram))
+            .chain((0..lens[4]).map(Unit::Dsp));
+        for u in units {
+            let (x, y) = self.unit_base(u);
+            f.pos.push((x as u32, y as u32));
+        }
+        let mut fixed: HashMap<(usize, usize), u32> = HashMap::new();
+        let mut id = |f: &mut Flat, u: Unit| match u {
+            Unit::Fixed(x, y) => *fixed.entry((x, y)).or_insert_with(|| {
+                f.pos.push((x as u32, y as u32));
+                f.pos.len() as u32 - 1
+            }),
+            u => f.id(u),
+        };
+        f.start.push(0);
+        for (n, us) in self.net_units.iter().enumerate() {
+            for &u in us {
+                let dx = match u {
+                    Unit::Chain(i) => self.chain_net_dx.get(&(i, n)).copied().unwrap_or(0),
+                    Unit::Dsp(k) => self.dsp_pin_dx.get(&(k, n)).copied().unwrap_or(0),
+                    _ => 0,
+                };
+                let unit = id(&mut f, u);
+                f.terms.push(Term { unit, dx: dx as u32 });
+            }
+            f.start.push(f.terms.len() as u32);
+        }
+        // `loc` と同じく、チェーン・Wide・DSP だけずれがある
+        let off = |(u, o): (Unit, usize)| if matches!(u, Unit::Chain(_) | Unit::Wide(_) | Unit::Dsp(_)) { o as u32 } else { 0 };
+        self.wires.clear();
+        for c in &self.conns {
+            let from = Term { unit: id(&mut f, c.from.0), dx: off(c.from) };
+            let to = Term { unit: id(&mut f, c.to.0), dx: off(c.to) };
+            self.wires.push(Wire { crit: 0.0, delay: 0.0, from, to });
+        }
+        self.boxes = (0..self.net_units.len()).map(|n| f.bbox(n)).collect();
+        self.flat = f;
+    }
+
+    /// 単位の多いネットの数の表を、いまの配置から作る。
+    fn init_big_nets(&mut self) {
+        let mut big = BigNets { id: vec![u32::MAX; self.net_units.len()], ..Default::default() };
+        for n in 0..self.net_units.len() {
+            if self.net_units[n].len() <= BIG_NET {
+                continue;
+            }
+            let b = big.hx.len();
+            big.id[n] = b as u32;
+            let (mut hx, mut hy) = (vec![0u32; self.cols], vec![0u32; self.rows]);
+            for &u in &self.net_units[n] {
+                let p = self.unit_pos(u, n);
+                if !matches!(u, Unit::Fixed(..)) {
+                    big.dx.insert((u, b), (p.0 - self.unit_base(u).0) as u32);
+                }
+                hx[p.0] += 1;
+                hy[p.1] += 1;
+            }
+            big.hx.push(hx);
+            big.hy.push(hy);
+        }
+        self.big = big;
+    }
+
+    fn commit(&mut self, nets: &[NetId], conns: &[usize]) {
+        self.flat.undo.clear();
+        for (&n, &v) in nets.iter().zip(&self.new_box) {
+            self.boxes[n] = v;
+            self.net_cost[n] = v.half();
+        }
+        for (&c, &v) in conns.iter().zip(&self.new_delay) {
+            self.wires[c].delay = v;
+        }
+        while let Some((b, from, to)) = self.big.pending.pop() {
+            self.big.shift(b, from, to);
+        }
+    }
+
+    /// 現在の配置で重要度を計算し直し、費用の重みを正規化する。最小周期の見積もりを返す。
+    fn update_timing(&mut self, g: &TimingGraph, opts: &PlaceOptions, exp: f64) -> i64 {
+        let mut route = vec![Delay::default(); g.pins.len()];
+        for i in 0..self.conns.len() {
+            let v = self.conn_delay(i);
+            self.wires[i].delay = v;
+            route[self.conns[i].pin] = Delay { min: v as i64, max: v as i64 };
+        }
+        let a = g.analyze(&route, &|_| None);
+        let mut tc = 0.0;
+        for (c, w) in self.conns.iter().zip(&mut self.wires) {
+            w.crit = (a.crit[c.pin] as f64).powf(exp);
+            tc += w.crit * w.delay;
+        }
+        let wc = self.total().max(1.0);
+        // 費用全体を配線長の単位（総配線長）にそろえる
+        (self.w_wire, self.w_time) = if opts.timing > 0.0 && tc > 0.0 { (1.0 - opts.timing, opts.timing * wc / tc) } else { (1.0, 0.0) };
+        a.clocks.iter().map(|c| c.min_period).max().unwrap_or(0)
+    }
+
+    /// `try_move` の番号 `pick` の単位（LC・チェーン・Wide・SSRAM）がつながるネットの、外接矩形の辺の中央値の位置。
+    fn median_of(&mut self, pick: usize) -> Option<(usize, usize)> {
+        let [mut xs, mut ys] = std::mem::take(&mut self.buf_med);
+        xs.clear();
+        ys.clear();
+        let (nl, nc, nw) = (self.lc_loc.len(), self.chain_loc.len(), self.wide_loc.len());
+        let nets: &[usize] = if pick < nl {
+            &self.lc_nets[pick]
+        } else if pick < nl + nc {
+            &self.chain_nets[pick - nl]
+        } else if pick < nl + nc + nw {
+            &self.wide_nets[pick - nl - nc]
+        } else {
+            &self.ssram_nets[pick - nl - nc - nw]
+        };
+        for &n in nets {
+            // 端点の多いネットは全体に広がっていて、行き先を決める役に立たない
+            if self.flat.start[n + 1] - self.flat.start[n] <= BIG_NET as u32 {
+                let b = self.boxes[n];
+                xs.extend([b.x0, b.x1]);
+                ys.extend([b.y0, b.y1]);
+            }
+        }
+        let k = xs.len() / 2;
+        let m = (k > 0).then(|| (*xs.select_nth_unstable(k).1 as usize, *ys.select_nth_unstable(k).1 as usize));
+        self.buf_med = [xs, ys];
+        m
+    }
+
+    /// 単位 `pick` の接続のうち、重要度に比例する確率で選んだ 1 本の、相手の位置。
+    fn crit_of(&self, pick: usize, rng: &mut Rng) -> Option<(usize, usize)> {
+        let (nl, nc, nw) = (self.lc_loc.len(), self.chain_loc.len(), self.wide_loc.len());
+        let (conns, me): (&[usize], u32) = if pick < nl {
+            (&self.lc_conns[pick], pick as u32)
+        } else if pick < nl + nc {
+            (&self.chain_conns[pick - nl], self.flat.base[1] + (pick - nl) as u32)
+        } else if pick < nl + nc + nw {
+            (&self.wide_conns[pick - nl - nc], self.flat.base[2] + (pick - nl - nc) as u32)
+        } else {
+            (&self.ssram_conns[pick - nl - nc - nw], self.flat.base[3] + (pick - nl - nc - nw) as u32)
+        };
+        let sum: f64 = conns.iter().map(|&c| self.wires[c].crit).sum();
+        if sum < 0.05 {
+            return None;
+        }
+        let mut k = rng.unit() * sum;
+        for &c in conns {
+            let w = &self.wires[c];
+            k -= w.crit;
+            if k <= 0.0 {
+                let o = if w.from.unit == me { w.to } else { w.from };
+                let (x, y) = self.flat.at(o);
+                return Some((x as usize, y as usize));
+            }
+        }
+        None
+    }
+
+    fn slice_ok(&self, x: usize, y: usize, z: usize) -> bool {
+        match (self.slot_key(x, y, z & !1), self.slot_key(x, y, z | 1)) {
+            (0, _) | (_, 0) => true,
+            (a, b) => a == b,
+        }
+    }
+
+    /// その位置の FF の制御信号の組の番号（なければ 0。チェーンは 2 個単位で占めるので見なくてよい）。
+    fn slot_key(&self, x: usize, y: usize, z: usize) -> u32 {
+        match self.occ[y][x][z] {
+            Occ::Lc(i) => self.lc_key[i],
+            Occ::Wide(i) => {
+                let (wx, _, z0) = self.wide_loc[i];
+                self.wide_key[i][(x - wx) * 8 + z - z0]
+            }
+            _ => 0,
+        }
+    }
+
+    /// Wide が占める位置（k 順）。
+    fn wide_slots(&self, i: usize, (x, y, z0): (usize, usize, usize)) -> Vec<(usize, usize, usize)> {
+        (0..self.p.wides[i].luts.len()).map(|k| (x + (z0 + k) / 8, y, (z0 + k) % 8)).collect()
+    }
+
+    /// Wide を置ける範囲か（占有は見ない）。
+    fn wide_in_range(&self, i: usize, (x, y, z0): (usize, usize, usize)) -> bool {
+        let w = &self.p.wides[i];
+        x + w.tiles() <= self.cols
+            && z0 % w.step() == 0
+            && (0..w.tiles()).all(|t| self.logic[y][x + t])
+            && w.ffs.iter().enumerate().all(|(k, f)| f.is_none() || (z0 + k) % 8 < 6)
+    }
+
+    fn lc_can_go(&self, i: usize, z: usize) -> bool {
+        self.p.lcs[i].ff.is_none() || z < 6
+    }
+
+    fn chain_fits(&self, i: usize, x: usize, y: usize) -> bool {
+        let ch = &self.p.chains[i];
+        let n = ch.alus.len();
+        if x + ch.tiles() > self.cols {
+            return false;
+        }
+        for k in 0..n {
+            let (tx, z) = (x + k / 6, k % 6);
+            if !self.logic[y][tx] {
+                return false;
+            }
+            match self.occ[y][tx][z] {
+                Occ::Free => {}
+                Occ::Chain(j) if j == i => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn set_chain(&mut self, i: usize, x: usize, y: usize, occ: Occ) {
+        for k in 0..self.p.chains[i].alus.len() {
+            self.occ[y][x + k / 6][k % 6] = occ;
+        }
+    }
+
+    /// 占有の表・単位の位置・FF の組・差分で求めてきた費用が合っているか（移動の処理の誤りを見つけるため、最後に必ず見る）。
+    fn verify(&self) -> Result<()> {
+        let mut occ = vec![vec![[Occ::Free; 8]; self.cols]; self.rows];
+        let mut put = |(x, y, z): (usize, usize, usize), o: Occ| -> Result<()> {
+            if x >= self.cols || !self.logic[y][x] || occ[y][x][z] != Occ::Free {
+                bail!("配置の誤り: {o:?} を ({x}, {y}, {z}) に置けない");
+            }
+            occ[y][x][z] = o;
+            Ok(())
+        };
+        for (i, &l) in self.lc_loc.iter().enumerate() {
+            put(l, Occ::Lc(i))?;
+            if !self.lc_can_go(i, l.2) || !self.slice_ok(l.0, l.1, l.2) {
+                bail!("配置の誤り: LUT {i} を置けない位置 {l:?} に置いた");
+            }
+        }
+        for (i, &(x, y)) in self.chain_loc.iter().enumerate() {
+            for k in 0..self.p.chains[i].alus.len() {
+                put((x + k / 6, y, k % 6), Occ::Chain(i))?;
+            }
+        }
+        for (i, &l) in self.wide_loc.iter().enumerate() {
+            for s in self.wide_slots(i, l) {
+                put(s, Occ::Wide(i))?;
+            }
+        }
+        for (i, &(x, y)) in self.ssram_loc.iter().enumerate() {
+            for z in 0..8 {
+                put((x, y, z), Occ::Ssram(i))?;
+            }
+        }
+        if occ != self.occ {
+            bail!("配置の誤り: 占有の表が単位の位置と合わない");
+        }
+        if let Some(n) = (0..self.net_units.len()).find(|&n| self.compute_net(n) != self.net_cost[n]) {
+            bail!("配置の誤り: ネット {n} の費用 {} が計算し直すと {}", self.net_cost[n], self.compute_net(n));
+        }
+        Ok(())
+    }
+
+    fn total(&self) -> f64 {
+        self.net_cost.iter().sum()
+    }
+}
+
+pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &DelayModel, table: &DelayTable) -> Result<(f64, i64)> {
+    let (cols, rows) = (arch.cols, arch.rows);
+    let logic: Vec<Vec<bool>> = (0..rows)
+        .map(|y| (0..cols).map(|x| arch.tile_class[y][x] == TileClass::Logic && arch.bel(x, y, "LUT0").is_some()).collect())
+        .collect();
+    let mtile: Vec<Vec<bool>> =
+        (0..rows).map(|y| (0..cols).map(|x| logic[y][x] && arch.bel(x, y, "RAM16SDP4").is_some()).collect()).collect();
+
+    // セル → 単位
+    let mut unit_of: Vec<Option<Unit>> = vec![None; d.cells.len()];
+    for (i, lc) in p.lcs.iter().enumerate() {
+        unit_of[lc.lut] = Some(Unit::Lc(i));
+        if let Some(f) = lc.ff {
+            unit_of[f] = Some(Unit::Lc(i));
+        }
+    }
+    for (i, ch) in p.chains.iter().enumerate() {
+        for &a in &ch.alus {
+            unit_of[a] = Some(Unit::Chain(i));
+        }
+        for f in ch.ffs.iter().flatten() {
+            unit_of[*f] = Some(Unit::Chain(i));
+        }
+    }
+    for (i, w) in p.wides.iter().enumerate() {
+        for c in w.luts.iter().copied().chain(w.ffs.iter().flatten().copied()).chain(w.muxes.iter().map(|m| m.2)) {
+            unit_of[c] = Some(Unit::Wide(i));
+        }
+    }
+    for (i, s) in p.ssrams.iter().enumerate() {
+        for c in std::iter::once(s.ram).chain(s.luts) {
+            unit_of[c] = Some(Unit::Ssram(i));
+        }
+    }
+    for f in &p.fixed {
+        unit_of[f.cell] = Some(Unit::Fixed(f.x, f.y));
+    }
+    for (k, &(c, _)) in p.dsp.cells.iter().enumerate() {
+        unit_of[c] = Some(Unit::Dsp(k));
+    }
+    // クロックのネット（費用から除く）
+    let mut skip: HashSet<NetId> = [d.vcc, d.gnd].into_iter().collect();
+    for c in &d.cells {
+        if (c.typ.starts_with("DFF") || c.typ.starts_with(crate::iologic::OREG) || c.typ.starts_with(crate::iologic::IREG))
+            && let Some(n) = c.port("CLK")
+        {
+            skip.insert(n);
+        }
+        if (c.typ == "rPLL" || c.typ == "RAM16SDP4")
+            && let Some(n) = c.port(if c.typ == "rPLL" { "CLKIN" } else { "CLK" })
+        {
+            skip.insert(n);
+        }
+    }
+    // DSP の演算子の鎖（CASO → CASI）は専用の配線なので、配線長にもタイミングの接続にも入れない
+    for c in &d.cells {
+        for pt in &c.ports {
+            if pt.name.starts_with("CASO")
+                && let Some(n) = pt.net
+            {
+                skip.insert(n);
+            }
+        }
+    }
+    let mut net_units: Vec<Vec<Unit>> = vec![Vec::new(); d.nets.len()];
+    for (ci, c) in d.cells.iter().enumerate() {
+        let Some(u) = unit_of[ci] else { continue };
+        for pt in &c.ports {
+            if let Some(n) = pt.net
+                && !skip.contains(&n)
+                && !net_units[n].contains(&u)
+            {
+                net_units[n].push(u);
+            }
+        }
+    }
+    let mut lc_nets = vec![Vec::new(); p.lcs.len()];
+    let mut chain_nets = vec![Vec::new(); p.chains.len()];
+    let mut wide_nets = vec![Vec::new(); p.wides.len()];
+    let mut ssram_nets = vec![Vec::new(); p.ssrams.len()];
+    let mut dsp_nets = vec![Vec::new(); p.dsp.cells.len()];
+    for (n, us) in net_units.iter().enumerate() {
+        if us.len() < 2 {
+            continue;
+        }
+        for u in us {
+            match *u {
+                Unit::Lc(i) => lc_nets[i].push(n),
+                Unit::Chain(i) => chain_nets[i].push(n),
+                Unit::Wide(i) => wide_nets[i].push(n),
+                Unit::Ssram(i) => ssram_nets[i].push(n),
+                Unit::Dsp(i) => dsp_nets[i].push(n),
+                Unit::Fixed(..) => {}
+            }
+        }
+    }
+    // DSP のピンの位置（サイトの左端からの x のずれ。どのサイトも同じ形）。入力はそのノードへの PIP、出力はノードからの PIP の
+    // 位置の最小
+    let pin_dx = |c: CellId, port: &str| -> Option<usize> {
+        let (x, y, bel) = d.cells[c].bel.as_ref()?;
+        // DSP のポート名はパッキングで BEL のピン名にしてある
+        let n = arch.bel(*x, *y, bel)?.pin(port)?;
+        let pips = if arch.uphill(n).is_empty() { arch.downhill(n) } else { arch.uphill(n) };
+        pips.iter().map(|&q| arch.pips[q as usize].x as usize).filter(|&px| px >= *x).map(|px| px - x).min()
+    };
+    let mut dsp_pin_dx = FastMap::default();
+    for (k, &(c, _)) in p.dsp.cells.iter().enumerate() {
+        for pt in &d.cells[c].ports {
+            if let (Some(n), Some(dx)) = (pt.net, pin_dx(c, &pt.name)) {
+                dsp_pin_dx.entry((k, n)).or_insert(dx);
+            }
+        }
+    }
+    let ngroups = p.dsp.sites.len();
+    let mut dsp_group = vec![Vec::new(); ngroups];
+    for (k, &(_, g)) in p.dsp.cells.iter().enumerate() {
+        dsp_group[g].push(k);
+    }
+    let dsp_movable: Vec<usize> = (0..ngroups).filter(|&g| !dsp_group[g].is_empty() && !p.dsp.locked[g]).collect();
+    let mut key_ids: HashMap<crate::pack::FfKey, u32> = HashMap::new();
+    let mut key_of = |f: Option<CellId>| {
+        f.map_or(0, |f| {
+            let k = key_ids.len() as u32 + 1;
+            *key_ids.entry(ff_key(d, f)).or_insert(k)
+        })
+    };
+    let lc_key = p.lcs.iter().map(|lc| key_of(lc.ff)).collect();
+    let wide_key = p.wides.iter().map(|w| w.ffs.iter().map(|&f| key_of(f)).collect()).collect();
+
+    let mut pl = Placer {
+        evals: 0,
+        median: 0.0,
+        crit_move: opts.crit_move,
+        buf_med: Default::default(),
+        d,
+        p,
+        cols,
+        rows,
+        logic,
+        mtile,
+        ssram_loc: vec![(0, 0); p.ssrams.len()],
+        ssram_nets,
+        ssram_conns: vec![Vec::new(); p.ssrams.len()],
+        occ: vec![vec![[Occ::Free; 8]; cols]; rows],
+        lc_loc: vec![(0, 0, 0); p.lcs.len()],
+        chain_loc: vec![(0, 0); p.chains.len()],
+        net_units,
+        big: BigNets::default(),
+        boxes: Vec::new(),
+        new_box: Vec::new(),
+        new_delay: Vec::new(),
+        buf_nets: Vec::new(),
+        buf_conns: Vec::new(),
+        chain_net_dx: {
+            let mut m = FastMap::default();
+            for (i, ch) in p.chains.iter().enumerate() {
+                for (k, &a) in ch.alus.iter().enumerate() {
+                    for c in std::iter::once(a).chain(ch.ffs[k]) {
+                        for pt in &d.cells[c].ports {
+                            if let Some(n) = pt.net {
+                                m.entry((i, n)).or_insert(k / 6);
+                            }
+                        }
+                    }
+                }
+            }
+            m
+        },
+        lc_nets: Lists::new(&lc_nets),
+        chain_nets,
+        net_cost: Vec::new(),
+        lc_key,
+        table,
+        cell_unit: Vec::new(),
+        conns: Vec::new(),
+        wires: Vec::new(),
+        flat: Flat::default(),
+        wide_loc: vec![(0, 0, 0); p.wides.len()],
+        wide_nets: wide_nets.clone(),
+        wide_conns: vec![Vec::new(); p.wides.len()],
+        wide_key,
+        lc_conns: Lists::default(),
+        chain_conns: vec![Vec::new(); p.chains.len()],
+        w_wire: 1.0,
+        w_time: 0.0,
+        dsp_site: (0..ngroups).collect(),
+        dsp_group,
+        dsp_pin_dx,
+        dsp_nets,
+        dsp_conns: vec![Vec::new(); p.dsp.cells.len()],
+        dsp_movable,
+    };
+    // タイミングの対象の接続（クロック・定数・キャリー・同じ単位の中の LUT → FF を除く）
+    let (graph, ids) = build_graph(pl.d, dm);
+    pl.cell_unit = unit_of.iter().map(|u| u.map(|u| (u, 0))).collect();
+    for ch in &p.chains {
+        for (k, &a) in ch.alus.iter().enumerate() {
+            for c in std::iter::once(a).chain(ch.ffs[k]) {
+                if let Some(u) = &mut pl.cell_unit[c] {
+                    u.1 = k / 6;
+                }
+            }
+        }
+    }
+    for w in &p.wides {
+        for (k, &l) in w.luts.iter().enumerate() {
+            for c in std::iter::once(l).chain(w.ffs[k]) {
+                if let Some(u) = &mut pl.cell_unit[c] {
+                    u.1 = k / 8;
+                }
+            }
+        }
+        for &(k, lv, m) in &w.muxes {
+            if let Some(u) = &mut pl.cell_unit[m] {
+                u.1 = crate::pack::Wide::mux_bel(0, k, lv).0;
+            }
+        }
+    }
+    let mut lc_conns = vec![Vec::new(); p.lcs.len()];
+    for (n, drv) in graph.driver.iter().enumerate() {
+        if skip.contains(&n) {
+            continue;
+        }
+        let Some(drv) = *drv else { continue };
+        let Some(mut from) = pl.cell_unit[ids[graph.pins[drv].cell]] else { continue };
+        // DSP はピンの位置（サイトの左端からのずれ）を使う
+        if let Unit::Dsp(k) = from.0 {
+            from.1 = pin_dx(ids[graph.pins[drv].cell], &graph.pins[drv].port).unwrap_or(0);
+            debug_assert!(k < p.dsp.cells.len());
+        }
+        for &s in &graph.sinks[n] {
+            let Some(mut to) = pl.cell_unit[ids[graph.pins[s].cell]] else { continue };
+            if let Unit::Dsp(_) = to.0 {
+                to.1 = pin_dx(ids[graph.pins[s].cell], &graph.pins[s].port).unwrap_or(0);
+            }
+            let port = graph.pins[s].port.as_str();
+            let to_mux = graph.cell_types[graph.pins[s].cell].starts_with("MUX2_LUT") && port != "S0";
+            if port == "CIN" || to_mux || (port == "D" && from.0 == to.0) {
+                continue;
+            }
+            let i = pl.conns.len();
+            pl.conns.push(Conn { pin: s, from, to });
+            let mut add = |u: Unit| match u {
+                Unit::Lc(k) => lc_conns[k].push(i),
+                Unit::Chain(k) => pl.chain_conns[k].push(i),
+                Unit::Wide(k) => pl.wide_conns[k].push(i),
+                Unit::Ssram(k) => pl.ssram_conns[k].push(i),
+                Unit::Dsp(k) => pl.dsp_conns[k].push(i),
+                Unit::Fixed(..) => {}
+            };
+            add(from.0);
+            if to.0 != from.0 {
+                add(to.0);
+            }
+        }
+    }
+
+    pl.lc_conns = Lists::new(&lc_conns);
+
+    // 初期配置: IO の重心の近くから順に詰める
+    let (mut cx, mut cy) = (cols / 2, rows / 2);
+    if !p.fixed.is_empty() {
+        cx = p.fixed.iter().map(|f| f.x).sum::<usize>() / p.fixed.len();
+        cy = p.fixed.iter().map(|f| f.y).sum::<usize>() / p.fixed.len();
+    }
+    let mut tiles: Vec<(usize, usize)> = (0..rows).flat_map(|y| (0..cols).map(move |x| (x, y))).filter(|&(x, y)| pl.logic[y][x]).collect();
+    tiles.sort_by_key(|&(x, y)| (x as i64 - cx as i64).abs() + (y as i64 - cy as i64).abs());
+    for i in 0..p.ssrams.len() {
+        let Some(&(x, y)) = tiles.iter().find(|&&(x, y)| pl.mtile[y][x] && pl.occ[y][x] == [Occ::Free; 8]) else {
+            bail!("SSRAM を置ける M タイルが足りない（{} 個目）", i + 1)
+        };
+        pl.occ[y][x] = [Occ::Ssram(i); 8];
+        pl.ssram_loc[i] = (x, y);
+    }
+    for i in 0..p.chains.len() {
+        let Some(&(x, y)) = tiles.iter().find(|&&(x, y)| pl.chain_fits(i, x, y)) else { bail!("ALU チェーン {i} を置ける場所がない") };
+        pl.set_chain(i, x, y, Occ::Chain(i));
+        pl.chain_loc[i] = (x, y);
+    }
+    let mut order: Vec<usize> = (0..p.wides.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(p.wides[i].luts.len()));
+    'wide: for i in order {
+        for &(x, y) in &tiles {
+            for z0 in (0..8).step_by(p.wides[i].step()) {
+                if !pl.wide_in_range(i, (x, y, z0)) {
+                    continue;
+                }
+                let slots = pl.wide_slots(i, (x, y, z0));
+                if slots.iter().all(|&(x, y, z)| pl.occ[y][x][z] == Occ::Free) {
+                    pl.wide_loc[i] = (x, y, z0);
+                    for &(x, y, z) in &slots {
+                        pl.occ[y][x][z] = Occ::Wide(i);
+                    }
+                    continue 'wide;
+                }
+            }
+        }
+        bail!("MUX2_LUT の組を置ける場所がない");
+    }
+    if !place_lcs(&mut pl, &tiles, (0..p.lcs.len()).collect()) {
+        // ほとんど埋まる設計: FF は各タイルの 6 か所に、制御信号の組がそろうようにしか置けないので、先に組ごとにまとめて置く
+        let mut order: Vec<usize> = (0..p.lcs.len()).collect();
+        order.sort_by_key(|&i| (p.lcs[i].ff.is_none(), pl.lc_key[i]));
+        if !place_lcs(&mut pl, &tiles, order) {
+            let free = pl.occ.iter().flatten().flatten().filter(|o| matches!(o, Occ::Free | Occ::Lc(_))).count();
+            let usable = free - (cols * rows - tiles.len()) * 8;
+            let pass = p.lcs.iter().filter(|l| pl.d.cells[l.lut].name.ends_with(crate::pack::PASSTHROUGH_SUFFIX)).count();
+            return Err(NoRoom { lcs: p.lcs.len(), pass, free: usable }.into());
+        }
+    }
+    pl.net_cost = (0..pl.d.nets.len()).map(|n| pl.compute_net(n)).collect();
+    pl.init_big_nets();
+    pl.init_flat();
+
+    // 焼きなまし
+    let nunits = p.lcs.len() + p.chains.len() + p.wides.len() + p.ssrams.len() + pl.dsp_movable.len();
+    if nunits > 0 {
+        let mut rng = Rng(opts.seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        let mut rlim = cols.max(rows) as f64;
+        let wide = opts.wide.unwrap_or(nunits > WIDE_UNITS || opts.effort > 1.0);
+        pl.median = if wide { MEDIAN_SHARE } else { 0.0 };
+        // 広い探索が要るほど大きな設計では、試行を減らすと配線できなくなる
+        let cap = if wide { opts.max_moves.max(100_000) } else { opts.max_moves } as f64;
+        let cap = cap * opts.effort * (nunits as f64 / SCALE_UNITS).max(1.0).powf(1.5);
+        let inner = (opts.inner * (nunits as f64).powf(4.0 / 3.0)).min(cap).max(100.0) as usize;
+        let nets_used = pl.net_cost.iter().filter(|&&c| c > 0.0).count().max(1);
+        pl.update_timing(&graph, opts, 1.0);
+        // 初期温度: ランダムな移動の費用変化の標準偏差 × 20
+        let mut t = {
+            let mut deltas = Vec::new();
+            for _ in 0..nunits.max(50) {
+                if let Some(dc) = try_move(&mut pl, &mut rng, rlim, f64::INFINITY) {
+                    deltas.push(dc);
+                }
+            }
+            let m = deltas.iter().sum::<f64>() / deltas.len().max(1) as f64;
+            let v = deltas.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / deltas.len().max(1) as f64;
+            opts.t0_scale * v.sqrt().max(0.1)
+        };
+        let rmax = cols.max(rows) as f64;
+        let t0 = std::time::Instant::now();
+        let mut temps = 0usize;
+        loop {
+            temps += 1;
+            // 探索範囲が狭まるにつれて重要度の指数を上げる（VPR と同じ）
+            let exp = 1.0 + (opts.crit_exp - 1.0) * (1.0 - (rlim - 1.0) / (rmax - 1.0));
+            pl.update_timing(&graph, opts, exp);
+            let mut acc = 0usize;
+            pl.evals = 0;
+            let (mut cum, mut s1, mut s2) = (0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..inner {
+                if let Some(dc) = try_move(&mut pl, &mut rng, rlim, t) {
+                    acc += 1;
+                    cum += dc;
+                }
+                (s1, s2) = (s1 + cum, s2 + cum * cum);
+            }
+            let sigma = ((s2 - s1 * s1 / inner as f64) / inner as f64).max(0.0).sqrt();
+            // 受理率（探索範囲はこの値で決める。0.44 を目標に縮める）。置けない場所への移動も分母に入るので、高温でも 0.45 ほどにしかならない
+            let ar = acc as f64 / inner as f64;
+            if std::env::var_os("GOWIN_PLACE_TRACE").is_some() {
+                eprintln!(
+                    "温度 {temps}: t {t:.4} 受理 {ar:.3}（評価した中で {:.3}） rlim {rlim:.1} 費用 {:.0} σ {sigma:.1}",
+                    acc as f64 / pl.evals.max(1) as f64,
+                    pl.total()
+                );
+            }
+            t *= if ar > 0.15 { (-opts.cooling * t / sigma.max(1e-9)).exp().clamp(0.5, 0.95) } else { 0.8 };
+            let rate = if wide { acc as f64 / pl.evals.max(1) as f64 } else { ar };
+            rlim = (rlim * (1.0 - 0.44 + rate)).clamp(1.0, cols.max(rows) as f64);
+            if t < 0.005 * pl.total() / nets_used as f64 {
+                break;
+            }
+        }
+        if std::env::var_os("GOWIN_PLACE_STATS").is_some() {
+            let fan: usize = pl.net_units.iter().filter(|u| u.len() >= 2).map(|u| u.len()).max().unwrap_or(0);
+            eprintln!(
+                "焼きなまし: 単位 {nunits}、温度 {temps}、温度ごとの試行 {inner}、試行 {}、{:.1} 秒、最大ファンアウト（単位） {fan}",
+                temps * inner,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        // 最後に貪欲に（温度 0）
+        for _ in 0..4 {
+            pl.update_timing(&graph, opts, opts.crit_exp);
+            for _ in 0..inner {
+                try_move(&mut pl, &mut rng, 2.0, 0.0);
+            }
+        }
+    }
+
+    pl.verify()?;
+
+    // BEL を書き込む
+    let cost = pl.total();
+    let est = pl.update_timing(&graph, opts, 1.0);
+    let lc_loc = pl.lc_loc.clone();
+    let chain_loc = pl.chain_loc.clone();
+    let wide_loc = pl.wide_loc.clone();
+    let ssram_loc = pl.ssram_loc.clone();
+    let dsp_loc: Vec<(usize, usize)> = (0..p.dsp.cells.len()).map(|k| pl.dsp_xy(k)).collect();
+    for (i, s) in p.ssrams.iter().enumerate() {
+        let (x, y) = ssram_loc[i];
+        d.cells[s.ram].bel = Some((x, y, "RAM16SDP4".into()));
+        for (k, &l) in s.luts.iter().enumerate() {
+            d.cells[l].bel = Some((x, y, format!("LUT{k}")));
+        }
+    }
+    for (i, lc) in p.lcs.iter().enumerate() {
+        let (x, y, z) = lc_loc[i];
+        d.cells[lc.lut].bel = Some((x, y, format!("LUT{z}")));
+        if let Some(f) = lc.ff {
+            d.cells[f].bel = Some((x, y, format!("DFF{z}")));
+        }
+    }
+    for (i, w) in p.wides.iter().enumerate() {
+        let (x, y, z0) = wide_loc[i];
+        for (k, &l) in w.luts.iter().enumerate() {
+            let (dx, z) = ((z0 + k) / 8, (z0 + k) % 8);
+            d.cells[l].bel = Some((x + dx, y, format!("LUT{z}")));
+            if let Some(f) = w.ffs[k] {
+                d.cells[f].bel = Some((x + dx, y, format!("DFF{z}")));
+            }
+        }
+        for &(k, lv, m) in &w.muxes {
+            let (dx, name) = crate::pack::Wide::mux_bel(z0, k, lv);
+            d.cells[m].bel = Some((x + dx, y, name));
+        }
+    }
+    for (k, &(c, _)) in p.dsp.cells.iter().enumerate() {
+        let (x, y) = dsp_loc[k];
+        if let Some((_, _, bel)) = d.cells[c].bel.clone() {
+            d.cells[c].bel = Some((x, y, bel));
+        }
+    }
+    for (i, ch) in p.chains.iter().enumerate() {
+        let (x, y) = chain_loc[i];
+        for (k, &a) in ch.alus.iter().enumerate() {
+            d.cells[a].bel = Some((x + k / 6, y, format!("ALU{}", k % 6)));
+            if let Some(f) = ch.ffs[k] {
+                d.cells[f].bel = Some((x + k / 6, y, format!("DFF{}", k % 6)));
+            }
+        }
+    }
+    Ok((cost, est))
+}
+
+/// 1 回の移動を試す。受理したら費用の変化を返す（温度が無限大なら必ず受理）。
+/// LUT（と FF）を `order` の順に、空いている最初の場所へ置く。置ききれなければ false（置いた分は残るが、次に呼ぶと片づける）。
+fn place_lcs(pl: &mut Placer, tiles: &[(usize, usize)], order: Vec<usize>) -> bool {
+    for o in pl.occ.iter_mut().flatten().flatten() {
+        if matches!(o, Occ::Lc(_)) {
+            *o = Occ::Free;
+        }
+    }
+    'lc: for i in order {
+        for &(x, y) in tiles {
+            for z in 0..8 {
+                if pl.occ[y][x][z] == Occ::Free && pl.lc_can_go(i, z) {
+                    pl.occ[y][x][z] = Occ::Lc(i);
+                    if pl.slice_ok(x, y, z) {
+                        pl.lc_loc[i] = (x, y, z);
+                        continue 'lc;
+                    }
+                    pl.occ[y][x][z] = Occ::Free;
+                }
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn try_move(pl: &mut Placer, rng: &mut Rng, rlim: f64, t: f64) -> Option<f64> {
+    let nl = pl.p.lcs.len();
+    let nc = pl.p.chains.len();
+    let r = rlim.max(1.0) as i64;
+    let nw = pl.p.wides.len();
+    let pick = rng.below(nl + nc + nw + pl.p.ssrams.len() + pl.dsp_movable.len());
+    if pick >= nl + nc + nw + pl.p.ssrams.len() {
+        return move_dsp(pl, rng, pick - nl - nc - nw - pl.p.ssrams.len(), t);
+    }
+    // つながる相手の中央へ向かう移動: 行き先を、ネットの外接矩形の辺の中央値のまわりから選ぶ
+    let target = if pl.median > 0.0 && rng.unit() < pl.median {
+        pl.median_of(pick)
+    } else if pl.crit_move > 0.0 && rng.unit() < pl.crit_move {
+        pl.crit_of(pick, rng)
+    } else {
+        None
+    };
+    let r = if target.is_some() { r.min(MEDIAN_RANGE) } else { r };
+    let jitter = |rng: &mut Rng, v: usize, max: usize| -> usize {
+        let d = rng.below((2 * r + 1) as usize) as i64 - r;
+        (v as i64 + d).clamp(0, max as i64 - 1) as usize
+    };
+    if pick < nl {
+        let i = pick;
+        let (x, y, z) = pl.lc_loc[i];
+        let (cx, cy) = target.unwrap_or((x, y));
+        let (nx, ny) = (jitter(rng, cx, pl.cols), jitter(rng, cy, pl.rows));
+        if !pl.logic[ny][nx] {
+            return None;
+        }
+        let nz = rng.below(8);
+        if (nx, ny, nz) == (x, y, z) || !pl.lc_can_go(i, nz) {
+            return None;
+        }
+        let other = pl.occ[ny][nx][nz];
+        let j = match other {
+            Occ::Chain(_) | Occ::Wide(_) | Occ::Ssram(_) => return None,
+            Occ::Lc(j) => {
+                if !pl.lc_can_go(j, z) {
+                    return None;
+                }
+                Some(j)
+            }
+            Occ::Free => None,
+        };
+        // 適用
+        pl.occ[y][x][z] = match j {
+            Some(j) => Occ::Lc(j),
+            None => Occ::Free,
+        };
+        pl.occ[ny][nx][nz] = Occ::Lc(i);
+        pl.lc_loc[i] = (nx, ny, nz);
+        if let Some(j) = j {
+            pl.lc_loc[j] = (x, y, z);
+        }
+        let legal = pl.slice_ok(x, y, z) && pl.slice_ok(nx, ny, nz);
+        if legal {
+            let dc = pl.delta_lc(i, j);
+            if dc <= 0.0 || (t > 0.0 && rng.unit() < (-dc / t).exp()) {
+                let (nets, conns) = (std::mem::take(&mut pl.buf_nets), std::mem::take(&mut pl.buf_conns));
+                pl.commit(&nets, &conns);
+                (pl.buf_nets, pl.buf_conns) = (nets, conns);
+                return Some(dc);
+            }
+        }
+        // 戻す
+        pl.occ[ny][nx][nz] = other;
+        pl.occ[y][x][z] = Occ::Lc(i);
+        pl.lc_loc[i] = (x, y, z);
+        if let Some(j) = j {
+            pl.lc_loc[j] = (nx, ny, nz);
+        }
+        None
+    } else if pick < nl + nc {
+        let i = pick - nl;
+        let (x, y) = pl.chain_loc[i];
+        let (cx, cy) = target.unwrap_or((x, y));
+        let (nx, ny) = (jitter(rng, cx, pl.cols), jitter(rng, cy, pl.rows));
+        if (nx, ny) == (x, y) {
+            return None;
+        }
+        move_chain(pl, rng, i, (nx, ny), t)
+    } else if pick >= nl + nc + nw {
+        move_ssram(pl, rng, pick - nl - nc - nw, target, &jitter, t)
+    } else {
+        // MUX2_LUT の組: 行き先にある LC とは位置ごとに入れ替える
+        let i = pick - nl - nc;
+        let old = pl.wide_loc[i];
+        let step = pl.p.wides[i].step();
+        let (cx, cy) = target.unwrap_or((old.0, old.1));
+        let new = (jitter(rng, cx, pl.cols), jitter(rng, cy, pl.rows), rng.below(8 / step) * step);
+        if new == old || !pl.wide_in_range(i, new) {
+            return None;
+        }
+        let (os, ns) = (pl.wide_slots(i, old), pl.wide_slots(i, new));
+        if ns.iter().any(|s| os.contains(s)) {
+            return None;
+        }
+        let mut moved: Vec<(usize, usize)> = Vec::new(); // (LC, k)
+        for (k, &(x, y, z)) in ns.iter().enumerate() {
+            match pl.occ[y][x][z] {
+                Occ::Free => {}
+                Occ::Lc(j) if pl.lc_can_go(j, os[k].2) => moved.push((j, k)),
+                _ => return None,
+            }
+        }
+        let mut nets = pl.wide_nets[i].clone();
+        let mut conns = pl.wide_conns[i].clone();
+        for &(j, _) in &moved {
+            nets.extend(&pl.lc_nets[j]);
+            conns.extend(&pl.lc_conns[j]);
+        }
+        nets.sort();
+        nets.dedup();
+        conns.sort();
+        conns.dedup();
+        let apply = |pl: &mut Placer, at: (usize, usize, usize), wide: &[(usize, usize, usize)], other: &[(usize, usize, usize)]| {
+            for &(x, y, z) in other {
+                pl.occ[y][x][z] = Occ::Free;
+            }
+            for &(x, y, z) in wide {
+                pl.occ[y][x][z] = Occ::Wide(i);
+            }
+            pl.wide_loc[i] = at;
+            for &(j, k) in &moved {
+                let (x, y, z) = other[k];
+                pl.occ[y][x][z] = Occ::Lc(j);
+                pl.lc_loc[j] = (x, y, z);
+            }
+        };
+        apply(pl, new, &ns, &os);
+        let legal = os.iter().chain(&ns).all(|&(x, y, z)| pl.slice_ok(x, y, z));
+        if legal {
+            let dc = pl.delta(&nets, &conns, &std::iter::once(Unit::Wide(i)).chain(moved.iter().map(|&(j, _)| Unit::Lc(j))).collect::<Vec<_>>());
+            if dc <= 0.0 || (t > 0.0 && rng.unit() < (-dc / t).exp()) {
+                pl.commit(&nets, &conns);
+                return Some(dc);
+            }
+        }
+        apply(pl, old, &os, &ns);
+        None
+    }
+}
+
+/// ALU のチェーンを動かす。行き先にある LC と、行き先の範囲に収まるチェーンは、空いた元の場所の同じ位置へ移す
+/// （空きへしか動けないと、まわりが LUT で埋まったあとチェーンが動けなくなり、悪い配置に固まる）。
+fn move_chain(pl: &mut Placer, rng: &mut Rng, i: usize, (nx, ny): (usize, usize), t: f64) -> Option<f64> {
+    let (x, y) = pl.chain_loc[i];
+    let ch = &pl.p.chains[i];
+    let (n, tiles) = (ch.alus.len(), ch.tiles());
+    if nx + tiles > pl.cols || !(nx..nx + tiles).all(|tx| pl.logic[ny][tx]) {
+        return None;
+    }
+    let mut lcs: Vec<usize> = Vec::new();
+    let mut chains: Vec<usize> = Vec::new();
+    for k in 0..n {
+        match pl.occ[ny][nx + k / 6][k % 6] {
+            Occ::Free => {}
+            Occ::Lc(j) => lcs.push(j),
+            Occ::Chain(j) if j == i || chains.last() == Some(&j) => {}
+            Occ::Chain(j) => {
+                // 行き先の範囲に丸ごと入っているものだけ
+                let jx = pl.chain_loc[j].0;
+                if jx < nx || (jx - nx) * 6 + pl.p.chains[j].alus.len() > n {
+                    return None;
+                }
+                chains.push(j);
+            }
+            _ => return None,
+        }
+    }
+    let swaps = !lcs.is_empty() || !chains.is_empty();
+    // 元の場所と行き先が重なるときは、ほかの単位の移る先が空かない
+    if swaps && ny == y && nx < x + tiles && x < nx + tiles {
+        return None;
+    }
+    let mut nets = pl.chain_nets[i].clone();
+    let mut conns = pl.chain_conns[i].clone();
+    let mut units = vec![Unit::Chain(i)];
+    for &j in &lcs {
+        nets.extend(&pl.lc_nets[j]);
+        conns.extend(&pl.lc_conns[j]);
+        units.push(Unit::Lc(j));
+    }
+    for &j in &chains {
+        nets.extend(&pl.chain_nets[j]);
+        conns.extend(&pl.chain_conns[j]);
+        units.push(Unit::Chain(j));
+    }
+    if swaps {
+        nets.sort_unstable();
+        nets.dedup();
+        conns.sort_unstable();
+        conns.dedup();
+    }
+    // チェーンを from から to へ、ほかの単位を to から from へ
+    let apply = |pl: &mut Placer, from: (usize, usize), to: (usize, usize)| {
+        pl.set_chain(i, from.0, from.1, Occ::Free);
+        for &j in &chains {
+            let jx = pl.chain_loc[j].0;
+            pl.set_chain(j, jx, to.1, Occ::Free);
+        }
+        for &j in &lcs {
+            let (lx, ly, z) = pl.lc_loc[j];
+            pl.occ[ly][lx][z] = Occ::Free;
+        }
+        pl.set_chain(i, to.0, to.1, Occ::Chain(i));
+        pl.chain_loc[i] = to;
+        for &j in &chains {
+            let jx = pl.chain_loc[j].0 - to.0 + from.0;
+            pl.set_chain(j, jx, from.1, Occ::Chain(j));
+            pl.chain_loc[j] = (jx, from.1);
+        }
+        for &j in &lcs {
+            let (lx, _, z) = pl.lc_loc[j];
+            let lx = lx - to.0 + from.0;
+            pl.occ[from.1][lx][z] = Occ::Lc(j);
+            pl.lc_loc[j] = (lx, from.1, z);
+        }
+    };
+    apply(pl, (x, y), (nx, ny));
+    // 移した LC と隣の LC の FF の制御信号の組
+    let legal = lcs.iter().all(|&j| {
+        let (lx, ly, z) = pl.lc_loc[j];
+        pl.slice_ok(lx, ly, z)
+    });
+    if legal {
+        let dc = pl.delta(&nets, &conns, &units);
+        if dc <= 0.0 || (t > 0.0 && rng.unit() < (-dc / t).exp()) {
+            pl.commit(&nets, &conns);
+            return Some(dc);
+        }
+    }
+    apply(pl, (nx, ny), (x, y));
+    None
+}
+
+/// SSRAM を別の M タイルへ動かす。行き先の LC は元のタイルの同じ位置へ、行き先の SSRAM とは入れ替える。
+fn move_ssram(
+    pl: &mut Placer,
+    rng: &mut Rng,
+    i: usize,
+    target: Option<(usize, usize)>,
+    jitter: &dyn Fn(&mut Rng, usize, usize) -> usize,
+    t: f64,
+) -> Option<f64> {
+    let (x, y) = pl.ssram_loc[i];
+    let (cx, cy) = target.unwrap_or((x, y));
+    let (nx, ny) = (jitter(rng, cx, pl.cols), jitter(rng, cy, pl.rows));
+    if (nx, ny) == (x, y) || !pl.mtile[ny][nx] {
+        return None;
+    }
+    let dest = pl.occ[ny][nx];
+    let mut other_ram = None;
+    let mut moved = Vec::new(); // LC
+    for o in dest {
+        match o {
+            Occ::Free => {}
+            Occ::Lc(j) => moved.push(j),
+            Occ::Ssram(j) => other_ram = Some(j),
+            _ => return None,
+        }
+    }
+    let mut nets = pl.ssram_nets[i].clone();
+    let mut conns = pl.ssram_conns[i].clone();
+    if let Some(j) = other_ram {
+        nets.extend(&pl.ssram_nets[j]);
+        conns.extend(&pl.ssram_conns[j]);
+    }
+    for &j in &moved {
+        nets.extend(&pl.lc_nets[j]);
+        conns.extend(&pl.lc_conns[j]);
+    }
+    nets.sort();
+    nets.dedup();
+    conns.sort();
+    conns.dedup();
+    let swap = |pl: &mut Placer| {
+        let (a, b) = (pl.occ[y][x], pl.occ[ny][nx]);
+        pl.occ[y][x] = b;
+        pl.occ[ny][nx] = a;
+        for (tx, ty) in [(x, y), (nx, ny)] {
+            for z in 0..8 {
+                match pl.occ[ty][tx][z] {
+                    Occ::Lc(j) => pl.lc_loc[j] = (tx, ty, z),
+                    Occ::Ssram(j) => pl.ssram_loc[j] = (tx, ty),
+                    _ => {}
+                }
+            }
+        }
+    };
+    // 両方のタイルの中身（動く単位）
+    let mut units: Vec<Unit> = Vec::new();
+    for o in pl.occ[y][x].iter().chain(&pl.occ[ny][nx]) {
+        let u = match *o {
+            Occ::Lc(j) => Unit::Lc(j),
+            Occ::Ssram(j) => Unit::Ssram(j),
+            _ => continue,
+        };
+        if !units.contains(&u) {
+            units.push(u);
+        }
+    }
+    // タイルの中身を丸ごと入れ替えるので、スライスの FF の組は変わらない
+    swap(pl);
+    let dc = pl.delta(&nets, &conns, &units);
+    if dc <= 0.0 || (t > 0.0 && rng.unit() < (-dc / t).exp()) {
+        pl.commit(&nets, &conns);
+        return Some(dc);
+    }
+    swap(pl);
+    None
+}
+
+/// DSP のサイトの中身を別のサイト（空きでもよい）と入れ替える。サイトをまたぐ鎖を含む組は動かさない。
+/// 入れ替えたあと、鎖へ出すマクロのすぐ後ろに鎖から足すマクロが来るなら戻す（[`crate::dsp`] の配置と同じ制約）。
+fn move_dsp(pl: &mut Placer, rng: &mut Rng, i: usize, t: f64) -> Option<f64> {
+    let n = pl.p.dsp.sites.len();
+    let g = pl.dsp_movable[i];
+    let target = rng.below(n);
+    let a = pl.dsp_site[g];
+    if target == a {
+        return None;
+    }
+    let h = (0..n).find(|&h| pl.dsp_site[h] == target)?;
+    if pl.p.dsp.locked[h] {
+        return None;
+    }
+    let swap = |pl: &mut Placer| {
+        let (sa, sb) = (pl.dsp_site[g], pl.dsp_site[h]);
+        pl.dsp_site[g] = sb;
+        pl.dsp_site[h] = sa;
+    };
+    swap(pl);
+    // いまのサイトの並びでの鎖の向き
+    let mut at = vec![0; n];
+    for (gg, &s) in pl.dsp_site.iter().enumerate() {
+        at[s] = gg;
+    }
+    let cas = |li: usize| pl.p.dsp.cas[at[li / 2] * 2 + li % 2];
+    let ok = (0..2 * n).all(|li| !(cas(li).0 && pl.p.dsp.next_macro(li).is_some_and(|m| cas(m).1)));
+    if !ok {
+        swap(pl);
+        return None;
+    }
+    let mut nets = Vec::new();
+    let mut conns = Vec::new();
+    for gg in [g, h] {
+        for &k in &pl.dsp_group[gg] {
+            nets.extend(&pl.dsp_nets[k]);
+            conns.extend(&pl.dsp_conns[k]);
+        }
+    }
+    nets.sort();
+    nets.dedup();
+    conns.sort();
+    conns.dedup();
+    let dc = pl.delta(&nets, &conns, &[g, h].iter().flat_map(|&gg| pl.dsp_group[gg].iter().map(|&k| Unit::Dsp(k))).collect::<Vec<_>>());
+    if dc <= 0.0 || (t > 0.0 && rng.unit() < (-dc / t).exp()) {
+        pl.commit(&nets, &conns);
+        return Some(dc);
+    }
+    swap(pl);
+    None
+}

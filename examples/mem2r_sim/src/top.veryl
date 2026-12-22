@@ -1,0 +1,56 @@
+/// 読み出しポートが 2 個以上のメモリ（BSRAM の複製）を sim_compare.py で確かめる（実機では使わない）。
+module Top (
+    i_clk  : input  'a clock          ,
+    i_rst_n: input  'a reset_async_low,
+    i_we   : input  'a logic          ,
+    i_wa   : input  'a logic       <9>,
+    i_ra   : input  'a logic       <9>,
+    i_rb   : input  'a logic       <9>,
+    i_rc   : input  'a logic       <9>,
+    i_d    : input  'a logic       <16>,
+    i_en   : input  'a logic          ,
+    o_a    : output 'a logic       <16>,
+    o_b    : output 'a logic       <16>,
+    o_c    : output 'a logic       <16>,
+    o_x    : output 'a logic       <8> ,
+    o_y    : output 'a logic       <8> ,
+    o_p    : output 'a logic       <8> ,
+    o_q    : output 'a logic       <8> ,
+) {
+    // 同期読み出し 3 つ（1 つは許可付き）、書き込み 1 つ
+    var mem: 'a logic<16> [512];
+    always_ff (i_clk) {
+        if i_we {
+            mem[i_wa] = i_d;
+        }
+        o_a = mem[i_ra];
+        o_b = mem[i_rb];
+        if i_en {
+            o_c = mem[i_rc];
+        }
+    }
+
+    // 番地のレジスタ（透過の読み出し）2 つ
+    var m2 : 'a logic<8> [256];
+    var rx : 'a logic<8>;
+    var ry : 'a logic<8>;
+    always_ff (i_clk) {
+        if i_we {
+            m2[i_wa[7:0]] = i_d[7:0];
+        }
+        rx = i_ra[7:0];
+        ry = i_rb[7:0];
+    }
+    assign o_x = m2[rx];
+    assign o_y = m2[ry];
+
+    // 同期と非同期（BSRAM にできないので分けない）
+    var m3: 'a logic<8> [64];
+    always_ff (i_clk) {
+        if i_we {
+            m3[i_wa[5:0]] = i_d[15:8];
+        }
+        o_p = m3[i_ra[5:0]];
+    }
+    assign o_q = m3[i_rb[5:0]];
+}

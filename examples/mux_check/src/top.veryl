@@ -1,0 +1,132 @@
+/// T3（MUX2_LUT5〜8 と、添字・量が定数でないビット選択・シフト）の実機確認（自己検査）。
+///
+/// LFSR で作る 256 ビットのデータと選択の番号から、定数でない添字のビット選択などを毎クロック計算し、
+/// 別の書き方（`1 << 番号` で作った 1 ビットだけ 1 の値との AND を OR で縮約。マルチプレクサの構造にならない）で
+/// 計算した値と比べる。一度でも違えばその LED を消す。
+///
+/// LED（負論理）: LED0 = 32 入力の選択、LED1 = 64 入力、LED2 = 256 入力、LED3 = 部分選択 `d[s+:4]`、
+/// LED4 = シフト `(d >> s)[7:0]`、LED5 = 動作中の点滅。
+/// ボタン S2（ピン 3）を押している間は比べる側のデータを反転する（検査が働いていれば LED0〜4 が消える）。S1 でリセット。
+module Top (
+    i_clk  : input  clock          ,
+    i_rst_n: input  reset_async_low,
+    i_btn_n: input  logic          ,
+    o_led  : output logic       <6>,
+) {
+    const ONE256: logic<256> = 1;
+    const ONE32 : logic<32>  = 1;
+
+    // データ（LFSR から 1 ビットずつ送り込む 256 ビットのシフトレジスタ）と選択の番号（別の LFSR）
+    var lfsr_d: logic<32> ;
+    var lfsr_s: logic<32> ;
+    var d     : logic<256>;
+    always_ff {
+        if_reset {
+            lfsr_d = 32'h1;
+            lfsr_s = 32'hACE1_2468;
+            d      = 0;
+        } else {
+            lfsr_d = {lfsr_d[30:0], lfsr_d[31] ^ lfsr_d[21] ^ lfsr_d[1] ^ lfsr_d[0]};
+            lfsr_s = {lfsr_s[30:0], lfsr_s[31] ^ lfsr_s[21] ^ lfsr_s[1] ^ lfsr_s[0]};
+            d      = {d[254:0], lfsr_d[31]};
+        }
+    }
+    var s8: logic<8>;
+    var s6: logic<6>;
+    var s5: logic<5>;
+    assign s8 = lfsr_s[7:0];
+    assign s6 = lfsr_s[13:8];
+    assign s5 = lfsr_s[18:14];
+
+    var btn_s: logic<2>;
+    always_ff {
+        if_reset {
+            btn_s = 2'b11;
+        } else {
+            btn_s = {btn_s[0], i_btn_n};
+        }
+    }
+    // 比べる側のデータ
+    var dr: logic<256>;
+    assign dr = d ^ {~btn_s[1] repeat 256};
+
+    // ---- 調べる式 ----
+    var d32: logic<32>;
+    var d64: logic<64>;
+    assign d32 = d[31:0];
+    assign d64 = d[63:0];
+    var m32 : logic   ;
+    var m64 : logic   ;
+    var m256: logic   ;
+    var part: logic<4>;
+    var shr : logic<32>;
+    assign m32  = d32[s5];
+    assign m64  = d64[s6];
+    assign m256 = d[s8];
+    assign part = d32[s5+:4];
+    assign shr  = d32 >> s5;
+
+    // ---- 比べる側 ----
+    var r32: logic<32>;
+    var r64: logic<64>;
+    assign r32 = dr[31:0];
+    assign r64 = dr[63:0];
+    var e32 : logic   ;
+    var e64 : logic   ;
+    var e256: logic   ;
+    assign e32  = |(r32 & (ONE32 << s5));
+    assign e64  = |(r64 & (ONE256[63:0] << s6));
+    assign e256 = |(dr & (ONE256 << s8));
+    // ビット i: 番号 s5 + i のビット（範囲外は 0）
+    var t0: logic<6>;
+    var t1: logic<6>;
+    var t2: logic<6>;
+    var t3: logic<6>;
+    var t4: logic<6>;
+    var t5: logic<6>;
+    var t6: logic<6>;
+    var t7: logic<6>;
+    assign t0 = {1'b0, s5};
+    assign t1 = {1'b0, s5} + 6'd1;
+    assign t2 = {1'b0, s5} + 6'd2;
+    assign t3 = {1'b0, s5} + 6'd3;
+    assign t4 = {1'b0, s5} + 6'd4;
+    assign t5 = {1'b0, s5} + 6'd5;
+    assign t6 = {1'b0, s5} + 6'd6;
+    assign t7 = {1'b0, s5} + 6'd7;
+    var ew: logic<8>;
+    assign ew = {
+        |(r32 & (ONE32 << t7)),
+        |(r32 & (ONE32 << t6)),
+        |(r32 & (ONE32 << t5)),
+        |(r32 & (ONE32 << t4)),
+        |(r32 & (ONE32 << t3)),
+        |(r32 & (ONE32 << t2)),
+        |(r32 & (ONE32 << t1)),
+        |(r32 & (ONE32 << t0))
+    };
+
+    var bad: logic<5>;
+    // 部分選択は範囲内（s5 + 3 が 31 以下）のときだけ比べる（範囲外のビットは SV では x、veryl-gowin では 0）
+    assign bad = {shr[7:0] != ew, s5 <: 29 && part != ew[3:0], m256 != e256, m64 != e64, m32 != e32};
+
+    var ok: logic<5>;
+    always_ff {
+        if_reset {
+            ok = 5'b11111;
+        } else {
+            ok = ok & ~bad;
+        }
+    }
+
+    var blink: logic<24>;
+    always_ff {
+        if_reset {
+            blink = 0;
+        } else {
+            blink += 1;
+        }
+    }
+
+    assign o_led = ~{blink[23], ok};
+}

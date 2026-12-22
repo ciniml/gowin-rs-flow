@@ -1,0 +1,11 @@
+// Tang Primer 20K（GW2A-LV18PG256C8/I7、ドック）: 27 MHz（H11）、LED L16・L14・N14・N16（負論理）
+IO_LOC  "i_clk" H11;
+IO_PORT "i_clk" IO_TYPE=LVCMOS33;
+IO_LOC  "o_led[0]" L16;
+IO_LOC  "o_led[1]" L14;
+IO_LOC  "o_led[2]" N14;
+IO_LOC  "o_led[3]" N16;
+IO_PORT "o_led[0]" IO_TYPE=LVCMOS33;
+IO_PORT "o_led[1]" IO_TYPE=LVCMOS33;
+IO_PORT "o_led[2]" IO_TYPE=LVCMOS33;
+IO_PORT "o_led[3]" IO_TYPE=LVCMOS33;

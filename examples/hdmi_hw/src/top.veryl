@@ -1,0 +1,433 @@
+/// HDMI（DVI）に 1280x720・60 Hz のカラーバーと動く四角を出す。
+/// 27 MHz → rPLL で 371.25 MHz（FCLK、DDR で 742.5 Mbps）→ CLKDIV で 1/5 の 74.25 MHz（画素クロック PCLK）。
+/// 画素ごとに TMDS で 10 ビットに符号化し、OSER10 で直列にして ELVDS_OBUF（LVCMOS33D）で出す。
+/// LED0: PLL のロックで点灯、LED1: フレームの数で約 2 秒周期で点滅（LED は負論理）。
+module Top (
+    i_clk       : input  'a clock             ,
+    i_rst_n     : input  'a reset_async_low   ,
+    o_led       : output    logic          <6>,
+    o_tmds_clk_p: output    logic             ,
+    o_tmds_clk_n: output    logic             ,
+    o_tmds_d_p  : output    logic          <3>,
+    o_tmds_d_n  : output    logic          <3>,
+) {
+    var fclk   : 'f clock;
+    var lock   : 'a logic;
+    var pclk   : 'p clock;
+    var ser_rst: 'p logic;
+
+    // 371.25 MHz = 27 MHz × 55 / 4（VCO = 371.25 MHz × 2 = 742.5 MHz）
+    unsafe (cdc) {
+        inst u_pll: gowin::rPLL #(
+            FCLKIN   : "27",
+            IDIV_SEL : 3   ,
+            FBDIV_SEL: 54  ,
+            ODIV_SEL : 2   ,
+        ) (
+            CLKIN   : i_clk,
+            CLKFB   : 0    ,
+            RESET   : 0    ,
+            RESET_P : 0    ,
+            FBDSEL  : 0    ,
+            IDSEL   : 0    ,
+            ODSEL   : 0    ,
+            PSDA    : 0    ,
+            DUTYDA  : 0    ,
+            FDLY    : 0    ,
+            CLKOUT  : fclk ,
+            LOCK    : lock ,
+            CLKOUTP : _    ,
+            CLKOUTD : _    ,
+            CLKOUTD3: _    ,
+        );
+        inst u_div: gowin::CLKDIV #(
+            DIV_MODE: "5",
+        ) (
+            HCLKIN: fclk,
+            RESETN: lock,
+            CALIB : 0   ,
+            CLKOUT: pclk,
+        );
+        assign ser_rst = ~lock;
+    }
+
+    // 画面のタイミング（CEA-861 の 1280x720・60 Hz。水平 1650 = 1280 + 110 + 40 + 220、
+    // 垂直 750 = 720 + 5 + 5 + 20。同期は正極性）
+    const H_ACTIVE: u32 = 1280;
+    const H_SYNC_S: u32 = 1280 + 110;
+    const H_SYNC_E: u32 = 1280 + 110 + 40;
+    const H_TOTAL : u32 = 1650;
+    const V_ACTIVE: u32 = 720;
+    const V_SYNC_S: u32 = 720 + 5;
+    const V_SYNC_E: u32 = 720 + 5 + 5;
+    const V_TOTAL : u32 = 750;
+    const BOX     : u32 = 128;
+
+    var hcnt : 'p logic<11>;
+    var vcnt : 'p logic<10>;
+    var frame: 'p logic<8> ;
+    var bx   : 'p logic<11>;
+    var by   : 'p logic<10>;
+    var bdx  : 'p logic    ;
+    var bdy  : 'p logic    ;
+
+    unsafe (cdc) {
+        always_ff (pclk, i_rst_n) {
+            if_reset {
+                hcnt  = 0;
+                vcnt  = 0;
+                frame = 0;
+                bx    = 100;
+                by    = 50;
+                bdx   = 0;
+                bdy   = 0;
+            } else {
+                if hcnt == H_TOTAL - 1 {
+                    hcnt = 0;
+                    if vcnt == V_TOTAL - 1 {
+                        vcnt  =  0;
+                        frame += 1;
+                        // 四角を斜めに動かし、端で跳ね返す
+                        if bdx {
+                            if bx <= 4 {
+                                bdx = 0;
+                            } else {
+                                bx -= 4;
+                            }
+                        } else {
+                            if bx >= H_ACTIVE - BOX - 4 {
+                                bdx = 1;
+                            } else {
+                                bx += 4;
+                            }
+                        }
+                        if bdy {
+                            if by <= 4 {
+                                bdy = 0;
+                            } else {
+                                by -= 4;
+                            }
+                        } else {
+                            if by >= V_ACTIVE - BOX - 4 {
+                                bdy = 1;
+                            } else {
+                                by += 4;
+                            }
+                        }
+                    } else {
+                        vcnt += 1;
+                    }
+                } else {
+                    hcnt += 1;
+                }
+            }
+        }
+    }
+
+    // 画素の色（カラーバー、四角は色を反転）
+    var de   : 'p logic    ;
+    var hsync: 'p logic    ;
+    var vsync: 'p logic    ;
+    var rgb  : 'p logic<24>;
+
+    always_comb {
+        de    = hcnt <: H_ACTIVE && vcnt <: V_ACTIVE;
+        hsync = hcnt >= H_SYNC_S && hcnt <: H_SYNC_E;
+        vsync = vcnt >= V_SYNC_S && vcnt <: V_SYNC_E;
+        // 幅 256 の 5 本（白・黄・水色・緑・紫）
+        case hcnt[10:8] {
+            3'd0   : rgb = 24'hffffff;
+            3'd1   : rgb = 24'hffff00;
+            3'd2   : rgb = 24'h00ffff;
+            3'd3   : rgb = 24'h00ff00;
+            3'd4   : rgb = 24'hff00ff;
+            default: rgb = 24'hff0000;
+        }
+        // 下の 1/4 は横のグラデーション（赤・緑・青）
+        if vcnt >= 540 {
+            if vcnt <: 600 {
+                rgb = {hcnt[10:3], 16'h0000};
+            } else if vcnt <: 660 {
+                rgb = {8'h00, hcnt[10:3], 8'h00};
+            } else {
+                rgb = {16'h0000, hcnt[10:3]};
+            }
+        }
+        if hcnt >= bx && hcnt <: bx + BOX && vcnt >= by && vcnt <: by + BOX {
+            rgb = ~rgb;
+        }
+    }
+
+    // 色と同期を 1 段レジスタに入れる（比較と符号化を別のサイクルにする）
+    var de_r  : 'p logic    ;
+    var ctrl_r: 'p logic<2> ;
+    var rgb_r : 'p logic<24>;
+
+    unsafe (cdc) {
+        always_ff (pclk, i_rst_n) {
+            if_reset {
+                de_r   = 0;
+                ctrl_r = 0;
+                rgb_r  = 0;
+            } else {
+                de_r   = de;
+                ctrl_r = {vsync, hsync};
+                rgb_r  = rgb;
+            }
+        }
+    }
+
+    // TMDS（チャネル 0 = 青と同期、1 = 緑、2 = 赤）
+    var q0: 'p logic<10>;
+    var q1: 'p logic<10>;
+    var q2: 'p logic<10>;
+
+    unsafe (cdc) {
+        inst u_enc0: TmdsEncoder (
+            i_clk  : pclk      ,
+            i_rst_n            ,
+            i_de   : de_r      ,
+            i_data : rgb_r[7:0],
+            i_ctrl : ctrl_r    ,
+            o_q    : q0        ,
+        );
+        inst u_enc1: TmdsEncoder (
+            i_clk  : pclk       ,
+            i_rst_n             ,
+            i_de   : de_r       ,
+            i_data : rgb_r[15:8],
+            i_ctrl : 2'b00      ,
+            o_q    : q1         ,
+        );
+        inst u_enc2: TmdsEncoder (
+            i_clk  : pclk        ,
+            i_rst_n              ,
+            i_de   : de_r        ,
+            i_data : rgb_r[23:16],
+            i_ctrl : 2'b00       ,
+            o_q    : q2          ,
+        );
+    }
+
+    // 直列化（D0 が先に出る。TMDS は下位ビットから）と差動出力
+    var s0: 'f logic;
+    var s1: 'f logic;
+    var s2: 'f logic;
+    var sc: 'f logic;
+
+    unsafe (cdc) {
+        inst u_ser0: TmdsSerializer (
+            i_pclk : pclk   ,
+            i_fclk : fclk   ,
+            i_reset: ser_rst,
+            i_q    : q0     ,
+            o_s    : s0     ,
+        );
+        inst u_ser1: TmdsSerializer (
+            i_pclk : pclk   ,
+            i_fclk : fclk   ,
+            i_reset: ser_rst,
+            i_q    : q1     ,
+            o_s    : s1     ,
+        );
+        inst u_ser2: TmdsSerializer (
+            i_pclk : pclk   ,
+            i_fclk : fclk   ,
+            i_reset: ser_rst,
+            i_q    : q2     ,
+            o_s    : s2     ,
+        );
+        inst u_serc: TmdsSerializer (
+            i_pclk : pclk          ,
+            i_fclk : fclk          ,
+            i_reset: ser_rst       ,
+            i_q    : 10'b0000011111,
+            o_s    : sc            ,
+        );
+    }
+
+    unsafe (cdc) {
+        inst u_obc: gowin::ELVDS_OBUF (
+            I : sc          ,
+            O : o_tmds_clk_p,
+            OB: o_tmds_clk_n,
+        );
+        inst u_ob0: gowin::ELVDS_OBUF (
+            I : s0           ,
+            O : o_tmds_d_p[0],
+            OB: o_tmds_d_n[0],
+        );
+        inst u_ob1: gowin::ELVDS_OBUF (
+            I : s1           ,
+            O : o_tmds_d_p[1],
+            OB: o_tmds_d_n[1],
+        );
+        inst u_ob2: gowin::ELVDS_OBUF (
+            I : s2           ,
+            O : o_tmds_d_p[2],
+            OB: o_tmds_d_n[2],
+        );
+    }
+
+    unsafe (cdc) {
+        assign o_led = {4'b1111, ~frame[6], ~lock};
+    }
+}
+
+/// 10 ビットを OSER10 で直列にする。
+module TmdsSerializer (
+    i_pclk : input  'p clock    ,
+    i_fclk : input  'f clock    ,
+    i_reset: input  'p logic    ,
+    i_q    : input  'p logic<10>,
+    o_s    : output 'f logic    ,
+) {
+    unsafe (cdc) {
+        inst u_ser: gowin::OSER10 (
+            D0   : i_q[0] ,
+            D1   : i_q[1] ,
+            D2   : i_q[2] ,
+            D3   : i_q[3] ,
+            D4   : i_q[4] ,
+            D5   : i_q[5] ,
+            D6   : i_q[6] ,
+            D7   : i_q[7] ,
+            D8   : i_q[8] ,
+            D9   : i_q[9] ,
+            PCLK : i_pclk ,
+            FCLK : i_fclk ,
+            RESET: i_reset,
+            Q    : o_s    ,
+        );
+    }
+}
+
+/// DVI の TMDS 符号化（3 クロック遅れ）。DE が 0 のあいだは制御の符号（CTRL）を出す。
+/// 1 段目で XOR / XNOR の符号（qm）を作り、2 段目で qm の 1 と 0 の数の差を求め、3 段目で直流の偏り（cnt）を見て反転するかを決める。
+module TmdsEncoder (
+    i_clk  : input  clock              ,
+    i_rst_n: input  reset_async_low    ,
+    i_de   : input  logic              ,
+    i_data : input  logic          <8> ,
+    i_ctrl : input  logic          <2> ,
+    o_q    : output logic          <10>,
+) {
+    // 8 ビットの 1 の数（木の形に足す）
+    function popcnt8 (
+        x: input logic<8>,
+    ) -> logic<4> {
+        var a0: logic<2>;
+        var a1: logic<2>;
+        var a2: logic<2>;
+        var a3: logic<2>;
+        var b0: logic<3>;
+        var b1: logic<3>;
+        a0 = {1'b0, x[0]} + {1'b0, x[1]};
+        a1 = {1'b0, x[2]} + {1'b0, x[3]};
+        a2 = {1'b0, x[4]} + {1'b0, x[5]};
+        a3 = {1'b0, x[6]} + {1'b0, x[7]};
+        b0 = {1'b0, a0} + {1'b0, a1};
+        b1 = {1'b0, a2} + {1'b0, a3};
+        return {1'b0, b0} + {1'b0, b1};
+    }
+
+    var n1d: logic<4>;
+    var qm : logic<9>;
+
+    always_comb {
+        n1d   = popcnt8(i_data);
+        qm[0] = i_data[0];
+        if n1d >: 4 || (n1d == 4 && i_data[0] == 0) {
+            for i in 1..8 {
+                qm[i] = ~(qm[i - 1] ^ i_data[i]);
+            }
+            qm[8] = 0;
+        } else {
+            for i in 1..8 {
+                qm[i] = qm[i - 1] ^ i_data[i];
+            }
+            qm[8] = 1;
+        }
+    }
+
+    var qm_r  : logic<9>;
+    var de_r  : logic   ;
+    var ctrl_r: logic<2>;
+
+    always_ff {
+        if_reset {
+            qm_r   = 0;
+            de_r   = 0;
+            ctrl_r = 0;
+        } else {
+            qm_r   = qm;
+            de_r   = i_de;
+            ctrl_r = i_ctrl;
+        }
+    }
+
+    // 2 段目: qm の 1 の数から N1 - N0 = 2 × N1 - 8（符号つき 5 ビット）を求める
+    var n1q    : logic<4>;
+    var diff   : logic<5>;
+    var qm_r2  : logic<9>;
+    var de_r2  : logic   ;
+    var ctrl_r2: logic<2>;
+    var bal_r2 : logic   ;
+    var diff_r2: logic<5>;
+
+    always_comb {
+        n1q  = popcnt8(qm_r[7:0]);
+        diff = {n1q, 1'b0} - 5'd8;
+    }
+
+    always_ff {
+        if_reset {
+            qm_r2   = 0;
+            de_r2   = 0;
+            ctrl_r2 = 0;
+            bal_r2  = 0;
+            diff_r2 = 0;
+        } else {
+            qm_r2   = qm_r;
+            de_r2   = de_r;
+            ctrl_r2 = ctrl_r;
+            bal_r2  = n1q == 4;
+            diff_r2 = diff;
+        }
+    }
+
+    // 3 段目: これまでの 1 と 0 の数の差（cnt、符号つき 5 ビット）を見て反転するかを決める
+    var cnt: logic<5> ;
+    var q  : logic<10>;
+
+    always_ff {
+        if_reset {
+            cnt = 0;
+            q   = 0;
+        } else if !de_r2 {
+            cnt = 0;
+            case ctrl_r2 {
+                2'b00  : q = 10'b1101010100;
+                2'b01  : q = 10'b0010101011;
+                2'b10  : q = 10'b0101010100;
+                default: q = 10'b1010101011;
+            }
+        } else if cnt == 0 || bal_r2 {
+            if qm_r2[8] {
+                q   = {2'b01, qm_r2[7:0]};
+                cnt = cnt + diff_r2;
+            } else {
+                q   = {2'b10, ~qm_r2[7:0]};
+                cnt = cnt - diff_r2;
+            }
+        } else if cnt[4] == diff_r2[4] {
+            q   = {1'b1, qm_r2[8], ~qm_r2[7:0]};
+            cnt = cnt + {3'b000, qm_r2[8], 1'b0} - diff_r2;
+        } else {
+            q   = {1'b0, qm_r2[8], qm_r2[7:0]};
+            cnt = cnt - {3'b000, ~qm_r2[8], 1'b0} + diff_r2;
+        }
+    }
+
+    assign o_q = q;
+}

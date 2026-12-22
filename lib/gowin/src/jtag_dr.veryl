@@ -1,0 +1,95 @@
+/// GW_JTAG を使い、ホストから W ビットのデータレジスタ（DR）を読み書きする。
+/// IR が ER1（0x42）のとき、Capture-DR で i_capture を取り込み、Shift-DR で LSB から出し入れし、
+/// Update-DR で o_update に移して o_updated を i_clk の 1 周期だけ 1 にする。
+/// すべて i_clk のドメインで動く: GW_JTAG の出力（TCK を含む）を i_clk で取り込み、TCK の立ち上がりを見つけて処理する。
+/// TCK を FF のクロックにしない（一般の配線で多くの FF に配ると、クロックのずれでシフトレジスタが化ける）。
+/// そのため TCK の 0 と 1 の長さはそれぞれ i_clk の 3 周期以上（27 MHz なら TCK は 3 MHz 程度まで。scripts/jtag_dr.py の既定は 1 MHz）。
+/// TAP は読むだけでも Update-DR を通るので、書くかどうかは o_update のビット（書き込みの印）で決めること。
+/// Shift-DR の途中で Pause-DR に入ると取り込みをやり直すので、ホストは Pause-DR を使わないこと。
+pub module JtagDr #(
+    param W: u32 = 32,
+) (
+    i_clk    : input  clock   ,
+    i_capture: input  logic<W>,
+    o_update : output logic<W>,
+    o_updated: output logic   ,
+) {
+    var tck: logic;
+    var tdi: logic;
+    var sdc: logic;
+    var upd: logic;
+    var en : logic;
+    var sr : logic<W + 1>;
+
+    // GW_JTAG の出力は TCK のドメインなので、i_clk で取り込むところは cdc として扱う
+    unsafe (cdc) {
+        inst u_jtag: GW_JTAG (
+            tck_o                : tck,
+            tdi_o                : tdi,
+            test_logic_reset_o   : _  ,
+            run_test_idle_er1_o  : _  ,
+            run_test_idle_er2_o  : _  ,
+            shift_dr_capture_dr_o: sdc,
+            update_dr_o          : upd,
+            enable_er1_o         : en ,
+            enable_er2_o         : _  ,
+            tdo_er1_i            : sr[0],
+            tdo_er2_i            : 0  ,
+        );
+    }
+
+    // {tck, tdi, sdc, upd, en} を 5 段で取り込む。TCK が 2 回続けて 0（s4・s5）のあと 2 回続けて 1（s2・s3）なら立ち上がり
+    // （短いひげを数えない）。ほかの値は立ち上がりより前の s5 を使う: GW_JTAG の出力は TCK の立ち上がりの直後に変わり、
+    // 配線の遅れの差で「TCK はまだ 0 なのに値はもう新しい」サンプル（s4）がありうるので、その 1 つ前を使う
+    var s1: logic<5>;
+    var s2: logic<5>;
+    var s3: logic<5>;
+    var s4: logic<5>;
+    var s5: logic<5>;
+    unsafe (cdc) {
+        always_ff (i_clk) {
+            s1 = {tck, tdi, sdc, upd, en};
+            s2 = s1;
+            s3 = s2;
+            s4 = s3;
+            s5 = s4;
+        }
+    }
+    var rise : logic;
+    var tdi_e: logic;
+    var sdc_e: logic;
+    var upd_e: logic;
+    assign rise  = s2[4] && s3[4] && !s4[4] && !s5[4];
+    assign tdi_e = s5[3];
+    assign sdc_e = s5[2] && s5[0];
+    assign upd_e = s5[1] && s5[0];
+
+    var upd_d: logic;
+    var sdc_d: logic;
+
+    // GW_JTAG の出力は TAP より遅れる（実機で確かめた）。状態の出力（shift_dr_capture_dr、update_dr）は TCK 1 回分、
+    // tdi_o は 2 回分遅れる。TCK の立ち上がり k で見える shift_dr_capture_dr は、立ち上がり k - 1 の前の状態
+    // （Capture-DR か Shift-DR）を表し、tdi は立ち上がり k - 2 でホストが出したビットを表す。
+    // - shift_dr_capture_dr が 1 の間と、1 から 0 になった立ち上がりでずらす。Capture-DR の次の立ち上がりから
+    //   66 回ずらし、最初の 2 回は前のビット（意味のない値）、あとの 64 回でホストの bit 0〜63 が入る。
+    //   W + 1 ビットで受け、上位 W ビット（sr[W:1]）を使う
+    // - それ以外の立ち上がりでは i_capture を取り込む（Capture-DR の立ち上がりで取り込んだのと同じになる）。
+    //   TDO（sr[0]）は読み出しの最初のビットまでに i_capture[0] になっている
+    // - update_dr も 1 回遅れるので、ホストは Update-DR の後に Run-Test/Idle で TCK を 2 回以上送ること
+    always_ff (i_clk) {
+        o_updated = 0;
+        if rise {
+            if sdc_e || sdc_d {
+                sr = {tdi_e, sr[W:1]};
+            } else {
+                sr = {1'b0, i_capture};
+            }
+            sdc_d = sdc_e;
+            upd_d = upd_e;
+            if upd_e && !upd_d {
+                o_update  = sr[W:1];
+                o_updated = 1;
+            }
+        }
+    }
+}

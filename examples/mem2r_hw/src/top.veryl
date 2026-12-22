@@ -1,0 +1,93 @@
+/// 読み出しポートが 2 個以上のメモリ（BSRAM の複製）を実機で確かめる。ホストが JTAG（ER1）で書き、読む（scripts/mem2r_test.py）。
+/// DR は 72 ビット: 書くときは {1, 番地 7 ビット, データ 64 ビット}、読むと {8'h5d, 覚えた番地の値 64 ビット}。
+/// 番地 1 = 書く番地、2 = 書くデータ（書くとメモリに書き込む）、3・4・5 = 読み出しポート a・b・c の番地。
+/// 0x10・0x11・0x12 = ポート a（同期）・b（同期 + 出力のレジスタ）・c（番地のレジスタ、透過）の読んだ値。
+module Top (
+    i_clk  : input  'a clock          ,
+    i_rst_n: input  'a reset_async_low,
+    o_led  : output 'a logic       <6>,
+) {
+    var cnt: 'a logic<25>;
+    always_ff (i_clk, i_rst_n) {
+        if_reset {
+            cnt = 0;
+        } else {
+            cnt += 1;
+        }
+    }
+    assign o_led = ~{cnt[24], 5'd0};
+
+    var cap    : 'a logic<72>;
+    var upd    : 'a logic<72>;
+    var updated: 'a logic    ;
+
+    var wa : 'a logic<9> ;
+    var wd : 'a logic<16>;
+    var we : 'a logic    ;
+    var ra : 'a logic<9> ;
+    var rb : 'a logic<9> ;
+    var rc : 'a logic<9> ;
+    var sel: 'a logic<7> ;
+
+    always_ff (i_clk) {
+        we = 0;
+        if updated {
+            sel = upd[70:64];
+            if upd[71] {
+                case upd[70:64] {
+                    7'd1: wa = upd[8:0];
+                    7'd2: {
+                        wd = upd[15:0];
+                        we = 1;
+                    }
+                    7'd3   : ra = upd[8:0];
+                    7'd4   : rb = upd[8:0];
+                    7'd5   : rc = upd[8:0];
+                    default: {}
+                }
+            }
+        }
+    }
+
+    var mem: 'a logic<16> [512];
+    var qa : 'a logic<16>;
+    var qb0: 'a logic<16>;
+    var qb : 'a logic<16>;
+    var rcq: 'a logic<9> ;
+    always_ff (i_clk) {
+        if we {
+            mem[wa] = wd;
+        }
+        qa  = mem[ra];
+        qb0 = mem[rb];
+        qb  = qb0;
+        rcq = rc;
+    }
+    var qc: 'a logic<16>;
+    assign qc = mem[rcq];
+
+    var rd: 'a logic<64>;
+    always_comb {
+        case sel {
+            7'd1   : rd = {55'd0, wa};
+            7'd2   : rd = {48'd0, wd};
+            7'd3   : rd = {55'd0, ra};
+            7'd4   : rd = {55'd0, rb};
+            7'd5   : rd = {55'd0, rc};
+            7'h10  : rd = {48'd0, qa};
+            7'h11  : rd = {48'd0, qb};
+            7'h12  : rd = {48'd0, qc};
+            default: rd = 64'h0123_4567_89ab_cdef;
+        }
+    }
+    assign cap = {8'h5d, rd};
+
+    inst u_dr: gowin::JtagDr #(
+        W: 72,
+    ) (
+        i_clk             ,
+        i_capture: cap    ,
+        o_update : upd    ,
+        o_updated: updated,
+    );
+}

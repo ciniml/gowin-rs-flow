@@ -1,0 +1,325 @@
+//! IO ロジック（OSER4/8/10、ODDR、IDES4/8/10、IDDR など）と CLKDIV。
+//!
+//! gowin_pack の `common_iologic_handler`・`get_out_iologic_attrs`・`get_in_iologic_attrs`・`get_CLKDIV_fuses` の
+//! GW1N 系の部分を移植したもの。IO ロジックのヒューズは IO と同じタイルの `IOLOGIC{A,B}` の表にある。
+//! 2 サイトを使う OSER10 などは、B 側に `IOLOGIC_DUMMY`（`MAIN_CELL` が本体）を置く。
+
+use std::collections::HashSet;
+
+use anyhow::{Result, anyhow, bail};
+use crate::Series;
+use gowin_chipdb::ChipDb;
+
+use crate::netlist::PlacedCell;
+
+/// IO ロジックのセル種別か。
+pub fn is_iologic(t: &str) -> bool {
+    is_io_ff(t) || matches!(
+        t,
+        "IOLOGIC_DUMMY"
+            | "ODDR"
+            | "ODDRC"
+            | "OSER4"
+            | "OSER8"
+            | "OSER10"
+            | "OVIDEO"
+            | "IDDR"
+            | "IDDRC"
+            | "IDES4"
+            | "IDES8"
+            | "IDES10"
+            | "IVIDEO"
+    )
+}
+
+/// GSREN の既定が FALSE の種別（`Device._gsren_default_false`）。
+const GSREN_DEFAULT_FALSE: &[&str] = &["OSER4", "OSER8", "OSER10", "OSER16", "OVIDEO", "IDES4", "IDES8", "IDES10", "IDES16", "IVIDEO"];
+
+/// GSREN・LSREN: セル自身の値、なければ本体の値、なければ種別の既定値（`iologic_sr_param`）。
+fn sr_param(c: &PlacedCell, main: &PlacedCell, name: &str) -> String {
+    if let Some(v) = c.params.get(name) {
+        return v.clone();
+    }
+    let default = if name == "GSREN" && GSREN_DEFAULT_FALSE.contains(&main.typ.as_str()) { "FALSE" } else { "TRUE" };
+    main.params.get(name).cloned().unwrap_or_else(|| default.into())
+}
+
+/// 本体の `IOLOGIC_FCLK`（FCLK を駆動する HCLK の出力）→ クロックの背骨の名前（`set_iologic_bel_fclk`）。
+fn fclk(main: &PlacedCell) -> &'static str {
+    match main.attrs.get("IOLOGIC_FCLK").map(|s| s.as_str()) {
+        Some("HCLK_OUT0") => "SPINE10",
+        Some("HCLK_OUT1") => "SPINE11",
+        Some("HCLK_OUT2") => "SPINE12",
+        Some("HCLK_OUT3") => "SPINE13",
+        _ => "UNKNOWN",
+    }
+}
+
+/// IO の中の FF の種別の前に付く名前（出力 `OREG_DFFRE`、入力 `IREG_DFFE` など）。
+const OREG: &str = "OREG_";
+const IREG: &str = "IREG_";
+
+/// IO の中の FF か。
+pub fn is_io_ff(t: &str) -> bool {
+    t.starts_with(OREG) || t.starts_with(IREG)
+}
+
+/// IO の中の FF 1 個の属性。公式ツールが FF の 20 種類について立てるヒューズに合わせた（gowin_pack は対応していない）。
+/// 戻り値の 2 つめは、セット／リセットを使うか。
+fn io_ff_attrs(c: &PlacedCell) -> Result<(Vec<(&'static str, &'static str)>, bool)> {
+    let (out, ff) = match c.typ.strip_prefix(OREG) {
+        Some(ff) => (true, ff),
+        None => (false, c.typ.strip_prefix(IREG).ok_or_else(|| anyhow!("IO の中の FF でない: {}", c.typ))?),
+    };
+    let kind = ff.strip_prefix("DFF").ok_or_else(|| anyhow!("IO に入れられない FF: {ff}"))?;
+    let (neg, kind) = kind.strip_prefix('N').map_or((false, kind), |k| (true, k));
+    let sr = kind.strip_suffix('E').unwrap_or(kind);
+    if !matches!(sr, "" | "S" | "R" | "P" | "C") {
+        bail!("IO に入れられない FF: {ff}");
+    }
+    let used = |p: &str| c.ports.contains(p);
+    let lsr = ["SET", "RESET", "PRESET", "CLEAR"].into_iter().any(used);
+    let mut av = Vec::new();
+    if out {
+        av.extend([("OUTMODE", "OREG"), ("CLKOMUX", "ENABLE"), ("OREG_OUTREGMODE", "FF")]);
+        if neg {
+            av.push(("CLKOMUX_CLK", "INV"));
+        }
+        if !used("CE") {
+            av.push(("CEOMUX_1", "1"));
+        }
+        if !lsr {
+            av.push(("LSROMUX_0", "0"));
+        }
+        if matches!(sr, "S" | "P") {
+            av.push(("OREG_REGSET", "SET"));
+        }
+        // トライステートの制御（OEN）の反転（TSMUX_TS=INV）は IOB の TRIMUX_PADDT=INV と同じヒューズで、IOB の側で立てる
+    } else {
+        av.extend([("CLKIMUX", "ENABLE"), ("IREG_INREGMODE", "FF")]);
+        if neg {
+            av.push(("CLKIMUX_1", "0"));
+        }
+        if !used("CE") {
+            av.push(("CEIMUX_1", "1"));
+        }
+        if !lsr {
+            av.push(("LSRIMUX_0", "0"));
+        }
+        if matches!(sr, "S" | "P") {
+            av.push(("IREG_REGSET", "SET"));
+        }
+    }
+    if matches!(sr, "S" | "R") {
+        av.push(("SRMODE", "LSR_OVER_CE"));
+    }
+    // 反転の LUT を吸収した CE・セット／リセット（入力と出力の FF で共有の設定）
+    if c.params.contains_key("CE_INV") && used("CE") {
+        av.push(("CEIOMUX_CE", "INV"));
+    }
+    if ["SET", "RESET", "PRESET", "CLEAR"].into_iter().any(|p| used(p) && c.params.contains_key(&format!("{p}_INV"))) {
+        av.push(("LSRMUX_LSR", "INV"));
+    }
+    Ok((av, lsr))
+}
+
+/// IO の中の FF の属性値。同じサイトに入力と出力の FF があれば、まとめて 1 回で引く（使わない側のセット／リセットを
+/// 切る行が、もう片方の設定と打ち消し合うため）。入力の FF は、同じサイトに出力の FF があれば None（そちらで引く）。
+pub fn io_ff_attrvals(db: &ChipDb, c: &PlacedCell, cells: &[PlacedCell]) -> Result<Option<HashSet<i64>>> {
+    let s = site(&c.idx);
+    let partner = cells.iter().find(|x| x.x == c.x && x.y == c.y && site(&x.idx) == s && x.name != c.name && is_io_ff(&x.typ));
+    if c.typ.starts_with(IREG) && partner.is_some() {
+        return Ok(None);
+    }
+    let (mut av, lsr_o) = io_ff_attrs(c)?;
+    let mut lsr_i = false;
+    if let Some(p) = partner {
+        let (pv, l) = io_ff_attrs(p)?;
+        lsr_i = l;
+        av.extend(pv);
+    } else if c.typ.starts_with(IREG) {
+        lsr_i = lsr_o;
+    }
+    let lsr_o = lsr_o && c.typ.starts_with(OREG);
+    // 使わない側のセット／リセットは切る（切らないと、反対側を使う行が立つ）
+    if !lsr_i && !av.contains(&("LSRIMUX_0", "0")) {
+        av.push(("LSRIMUX_0", "0"));
+    }
+    if !lsr_o && !av.contains(&("LSROMUX_0", "0")) {
+        av.push(("LSROMUX_0", "0"));
+    }
+    // 出力の FF がなければ出力のクロックも切る（GW1N-9C の B で、切らないと立つ行がある。公式ツールは立てない）
+    if !av.contains(&("OUTMODE", "OREG")) {
+        av.push(("CLKOMUX_1", "1"));
+    }
+    av.retain(|a| !(lsr_i && *a == ("LSRIMUX_0", "0") || lsr_o && *a == ("LSROMUX_0", "0")));
+    let mut set = HashSet::new();
+    for (a, v) in av {
+        db.add_attr_val("IOLOGIC", "iologic", a, v, &mut set)?;
+    }
+    Ok(Some(set))
+}
+
+/// IO ロジックのセル 1 個の属性値（`IOLOGIC` の表の番号）。`main` は本体（IOLOGIC_DUMMY 以外は `c` 自身）。
+pub fn attrvals(db: &ChipDb, c: &PlacedCell, main: &PlacedCell) -> Result<HashSet<i64>> {
+    let iodelay = c.attrs.get("IODELAY").map(|s| s.trim().to_string());
+    if iodelay.as_deref().is_some_and(|v| v != "IN") {
+        bail!("出力の IODELAY は未対応");
+    }
+    let t = c.typ.as_str();
+    // ODDR・IDDR は FCLK を使わない（gowin_pack は `set_iologic_bel_fclk` を呼ばない）
+    let fclk = if matches!(t, "ODDR" | "ODDRC" | "IDDR" | "IDDRC") { "UNKNOWN" } else { fclk(main) };
+    let is_out = match t {
+        "IOLOGIC_DUMMY" => main.params.contains_key("OUTMODE"),
+        _ => c.params.contains_key("OUTMODE"),
+    };
+    let mut av: Vec<(&str, String)> = Vec::new();
+    let mut push = |a: &'static str, v: &str| av.push((a, v.to_string()));
+
+    // common_iologic_handler
+    // 数のパラメータは 2 進の文字列で来る
+    let txclk_zero = c.params.get("TXCLK_POL").is_none_or(|v| v.chars().all(|ch| ch == '0'));
+    push("TSHX", if txclk_zero { "SIG" } else { "INV" });
+    if c.params.get("HWL").is_some_and(|v| v == "TRUE") {
+        push("UPDATE", "SAME");
+    }
+    push("GSR", if sr_param(c, main, "GSREN") == "TRUE" { "ENGSR" } else { "DISGSR" });
+
+    let get = |k: &str| c.params.get(k).cloned().ok_or_else(|| anyhow!("{k} がない"));
+    if is_out {
+        // get_out_iologic_attrs
+        if let Some(v) = c.params.get("UPDATE") {
+            push("UPDATE", v);
+        }
+        let mode = get("OUTMODE")?;
+        let lsr_off = sr_param(c, main, "LSREN") == "FALSE";
+        if lsr_off && matches!(mode.as_str(), "ODDRX2" | "DDRENABLE" | "DDRENABLE16") {
+            push("LSROMUX_0", "0");
+        } else if mode != "ODDRX1" || t == "ODDRC" {
+            push("LSROMUX_0", "1");
+        } else {
+            push("LSROMUX_0", "0");
+        }
+        if mode == "DDRENABLE" || mode == "DDRENABLE16" {
+            push("OUTMODE", "DDRENABLE");
+            push("ISI", "ENABLE");
+        } else {
+            push("OUTMODE", &mode);
+        }
+        push("LSRIMUX_0", "0");
+        push("CLKOMUX", "ENABLE");
+        if mode != "ODDRX1" {
+            push("CLKODDRMUX_WRCLK", "ECLK0");
+        }
+        push(
+            "CLKODDRMUX_ECLK",
+            match fclk {
+                "SPINE12" | "SPINE13" => "ECLK1",
+                "SPINE10" | "SPINE11" => "ECLK0",
+                _ => "UNKNOWN",
+            },
+        );
+    } else {
+        // get_in_iologic_attrs
+        let mode = get("INMODE")?;
+        if t != "IDDR" && t != "IDDRC" {
+            push("CLKIMUX_1", "1");
+            push("LSRIMUX_0", if sr_param(c, main, "LSREN") == "TRUE" { "1" } else { "0" });
+            if mode == "DDRENABLE16" {
+                push("INMODE", "DDRENABLE");
+                push("ISI", "ENABLE");
+            } else if mode == "DDRENABLE" {
+                push("ISI", "ENABLE");
+            } else {
+                push("INMODE", &mode);
+            }
+        } else if t == "IDDR" {
+            push("LSRIMUX_0", "0");
+            push("INMODE", &mode);
+        } else {
+            push("LSRIMUX_0", "UNKNOWN");
+            push("LSRMUX_LSR", "SIG");
+            push("INMODE", &mode);
+        }
+        push("LSROMUX_0", "0");
+        push("CLKIMUX", "ENABLE");
+        push("CLKOMUX_1", "1");
+        match fclk {
+            "SPINE12" | "SPINE13" => push("CLKIDDRMUX_ECLK", "ECLK1"),
+            "SPINE10" | "SPINE11" => push("CLKIDDRMUX_ECLK", "ECLK0"),
+            _ => {}
+        }
+    }
+
+    // 入力の IODELAY（gowin_pack の handle_iodelay）。動的な制御（SDTAP・VALUE・SETN）はピンをつなぐだけ
+    if iodelay.is_some() {
+        for a in ["INDEL", "CLKOMUX", "IMARG", "INDEL_0", "INDEL_1"] {
+            av.push((a, "ENABLE".into()));
+        }
+        // C_STATIC_DLY（0〜127）。2 進の文字列か 10 進の数で来る
+        let dly = match c.params.get("C_STATIC_DLY").map(|s| s.trim()) {
+            None => 0,
+            Some(v) if v.len() > 3 && v.chars().all(|ch| ch == '0' || ch == '1') => u32::from_str_radix(v, 2)?,
+            Some(v) => v.parse::<u32>().map_err(|_| anyhow!("C_STATIC_DLY {v} が不正"))?,
+        };
+        if dly > 127 {
+            bail!("C_STATIC_DLY {dly} は 0〜127");
+        }
+        for i in 0..7 {
+            if dly >> i & 1 == 1 {
+                av.push((["DELAY_DEL0", "DELAY_DEL1", "DELAY_DEL2", "DELAY_DEL3", "DELAY_DEL4", "DELAY_DEL5", "DELAY_DEL6"][i], "1".into()));
+            }
+        }
+    }
+
+    let mut set = HashSet::new();
+    for (a, v) in av {
+        db.add_attr_val("IOLOGIC", "iologic", a, &v, &mut set)?;
+    }
+    Ok(set)
+}
+
+/// IO ロジックの BEL の添字（`AO`・`BI` など）から A/B を取り出す。
+pub fn site(idx: &str) -> &str {
+    idx.strip_suffix(['I', 'O']).unwrap_or(idx)
+}
+
+/// CLKDIV の分周比（GW1N-9C は 8 もある）。
+fn clkdiv_modes(series: Series) -> &'static [&'static str] {
+    match series {
+        Series::Gw1n => &["2", "3.5", "4", "5", "8"],
+        Series::Gw2a => &["2", "3.5", "4", "5"],
+    }
+}
+
+/// CLKDIV の属性値（`HCLK` の表の番号）。BEL の添字は `_HCLK{h}_SECT{s}`。
+pub fn clkdiv_attrvals(db: &ChipDb, series: Series, c: &PlacedCell) -> Result<HashSet<i64>> {
+    let (h, s) = hclk_section(&c.idx)?;
+    let modes = clkdiv_modes(series);
+    let mode = c.params.get("DIV_MODE").cloned().unwrap_or_else(|| "2".into());
+    let mode = if modes.contains(&mode.as_str()) {
+        mode
+    } else {
+        // 2 進の文字列で来たとき
+        let n = i64::from_str_radix(&mode, 2).map_err(|_| anyhow!("DIV_MODE {mode} が不正"))?.to_string();
+        if !modes.contains(&n.as_str()) {
+            bail!("DIV_MODE {n} はこのデバイスにない");
+        }
+        n
+    };
+    let mut av = HashSet::new();
+    db.add_attr_val("HCLK", "hclk", &format!("HCLKDIV{h}_DIV"), &mode, &mut av)?;
+    if s == 1 {
+        db.add_attr_val("HCLK", "hclk", &format!("HCLKDCS{h}_SEL"), &format!("HCLKBK{s}{h}"), &mut av)?;
+    }
+    Ok(av)
+}
+
+/// `_HCLK{h}_SECT{s}` → (h, s)。
+pub fn hclk_section(idx: &str) -> Result<(usize, usize)> {
+    let r = idx.strip_prefix("_HCLK").and_then(|r| r.split_once("_SECT")).ok_or_else(|| anyhow!("HCLK の BEL 名が不正: {idx}"))?;
+    match (r.0.parse::<usize>(), r.1.parse::<usize>()) {
+        (Ok(h), Ok(s)) if h < 2 && s < 2 => Ok((h, s)),
+        _ => bail!("HCLK の BEL 名が不正: {idx}"),
+    }
+}

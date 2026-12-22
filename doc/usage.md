@@ -1,0 +1,94 @@
+# Usage
+
+[日本語](usage.ja.md)
+
+## Project settings
+
+`veryl-gowin` reads an ordinary Veryl project. Its own settings go in the `[metadata.gowin]` table of
+`Veryl.toml`:
+
+```toml
+[metadata.gowin]
+top = "Top"                                   # top module
+device = "GW2A-LV18PG256C8/I7"                # part number (package and speed grade)
+family = "GW2A-18C"                           # Apicula's family name
+constraints = ["constraints/pins.cst", "constraints/timing.sdc"]
+sv_sources = ["ip/crc8.v"]                    # optional: SystemVerilog IP synthesized with Yosys
+gpio_pins = ["SSPI", "READY", "DONE"]         # optional: dual-purpose pins used as ordinary IO
+```
+
+To use the Gowin primitives, add the wrapper library as a dependency:
+
+```toml
+[dependencies]
+gowin = { path = "<path to this repository>/lib/gowin" }
+```
+
+## Constraints
+
+- **CST**: `IO_LOC` (pin) and `IO_PORT` (IO standard, pull mode, drive strength, and so on). A statement can end
+  with `;` or with the end of the line. Other statements are ignored.
+- **SDC**: only `create_clock` is read (`-period`, `-name`, `-waveform` with a 50% duty cycle, `[get_ports …]`
+  and `[get_nets …]`). `report_*` commands are skipped. Other commands, such as `set_false_path`, produce a
+  warning and are ignored.
+
+The clock constraints also steer synthesis. When every clock has enough slack, synthesis favors area;
+otherwise it favors speed (see `--area` and `--speed` below).
+
+## Primitives
+
+Instantiate the Veryl wrappers in `lib/gowin` (`gowin::rPLL`, `gowin::OSER10`, ...). The wrappers have empty
+bodies, and the tool turns them into Gowin cells.
+
+| Group | Primitives |
+|---|---|
+| Clock | `rPLL`, `CLKDIV` |
+| IO logic | `OSER4`, `OSER8`, `OSER10`, `ODDR`, `IDES4`, `IDES8`, `IDES10`, `IDDR`, `IODELAY` |
+| Differential IO | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF` |
+| Memory | `SDPB`, `pROM` (inferred memories need no wrapper; see below) |
+| DSP | `MULTALU18X18`, `MULTADDALU18X18` (multiplications are inferred) |
+| JTAG | `GW_JTAG`, `JtagDr` (a data register reachable through the user JTAG instructions) |
+
+## What is inferred
+
+- **Arithmetic**: adders, subtractors and comparators become ALU chains when that is smaller or faster than
+  LUTs.
+- **Multipliers**: `*` becomes MULT9X9, MULT18X18 or MULT36X36, including pre-adders and registers when the
+  design allows.
+- **Memories**: arrays written in `always_ff` become BSRAM (SP, SDPB; read-address and output registers are
+  absorbed), SSRAM (RAM16SDP4) or FFs, depending on size and read style. Memories up to 512 bits prefer SSRAM.
+  Devices without SSRAM tiles (GW1NS-4) use FFs instead.
+- **Constant tables**: initialized read-only arrays become pROM or logic.
+- Memories with more read ports than the block has are duplicated.
+
+## Command-line options of `build`
+
+| Option | Meaning |
+|---|---|
+| `--top <name>` | Override the top module |
+| `-o <file>` | Output file (default `<dir>/build/gowin/<top>.fs`) |
+| `--tries <n>` | Place and route with `n` seeds in parallel and keep the best timing (default 8) |
+| `--seed <n>` | First seed |
+| `--fast` | Search less during placement (about 10–20% faster on large designs, fmax 1–2% lower on average) |
+| `--area` | Favor fewer LUTs over speed |
+| `--speed` | Favor speed even when the clock constraints have slack |
+| `--no-io-ff` | Do not move FFs next to pads into the IO blocks |
+
+The other subcommands (`front`, `synth`, `pnr`, `sta`, `pack`, `check-route`) run single stages; see `--help`.
+
+## Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `APYCULA_DIR` | Directory of the installed `apycula` package |
+| `OSS_CAD_SUITE` | OSS CAD Suite directory (used to find Apicula and Yosys) |
+| `YOSYS` | Yosys executable (for `sv_sources`) |
+| `GOWIN_LOG` | Print informational messages (any value; `debug` also prints debug messages) |
+| `GOWIN_SYNTH_OPTS`, `GOWIN_PLACE_OPTS`, `GOWIN_ROUTE_OPTS` | Tuning knobs for experiments, e.g. `GOWIN_SYNTH_OPTS="ssram=0,dsp=0"` |
+
+## Known limitations
+
+- Families: GW1N-9C, GW2A-18/18C and GW1NS-4. No GW5A yet, and no PLLVR (GW1NS-4).
+- Veryl: an FF in `if_reset` must be given a reset value, and struct constructor expressions are not supported
+  yet. Both stop with an error.
+- SDC: only `create_clock`.

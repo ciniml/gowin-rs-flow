@@ -1,0 +1,181 @@
+/// IO の中に入れた FF（出力の OREG・入力の IREG）を実機で確かめる（Tang Primer 20K。scripts/oreg_test.py）。LED の 4 本を
+/// IOBUF にして、種類の違う FF で駆動し、パッドの値を種類の違う FF で読み戻す。出力の FF の Q はパッドにしかつながず、
+/// 入力の FF はパッドの値をそのまま取り込むので、8 個とも IO の中に入る（同じ IO に出力と入力の FF が並ぶ）。
+/// - io_led[0]: 立ち上がり、非同期リセット（0）、CE あり（DFFCE）
+/// - io_led[1]: 立ち下がり、同期セット（1）、CE あり（DFFNSE）
+/// - io_led[2]: 立ち上がり、非同期セット（1）、CE あり（DFFPE）
+/// - io_led[3]: 立ち下がり、同期リセット（0）、CE なし（DFFNR）
+///
+/// 読み戻す FF（rd）:
+/// - rd[0]: 立ち下がり（DFFN）
+/// - rd[1]: 立ち上がり（DFF）
+/// - rd[2]: 立ち上がり、CE は io_led[2] の FF と同じ（DFFE）
+/// - rd[3]: 立ち上がり、同期リセットは io_led[3] の FF と同じ（DFFR）
+///
+/// JTAG（ER1）の 48 ビットの DR。書く（bit 31 を 1）: bit 3:0 = D、7:4 = CE、11:8 = セット／リセット、12 = 出力の許可、
+/// 13 = 交互モード（D を毎クロック反転するカウンタのビットにする）、14 = 交互モードの不一致の記録を消す。書くときは bit 47 を 1。
+/// 読む: {16'h0e6e, 4'b0, rd の不一致の記録 4 ビット, パッドの不一致の記録 4 ビット, rd 4 ビット, 最後に書いた bit 15:0}。
+/// 交互モードでは、クロックごとにパッドの値と、そのクロックのカウンタのビットを比べる。立ち上がりの FF はひとつ前の値、
+/// 立ち下がりの FF は同じクロックの値を出しているはずで、違えば記録する（クロックの向きの確認）。rd も同じく、立ち下がりで
+/// 読む rd[0] はカウンタの反転、rd[2] はカウンタと同じ、rd[1]・rd[3] はカウンタの反転のはず（rd[0] が立ち上がりなら逆になる）。
+module Top (
+    i_clk : input 'a clock       ,
+    io_led: inout 'a tri logic<4>,
+) {
+    var por    : 'a logic<4>;
+    var rst_n  : 'a reset_async_low;
+    always_ff (i_clk) {
+        if por != 4'hf {
+            por += 1;
+        }
+    }
+    assign rst_n = por == 4'hf;
+
+    var upd    : 'a logic<48>;
+    var updated: 'a logic     ;
+    var ctrl   : 'a logic<16> ;
+    always_ff (i_clk, rst_n) {
+        if_reset {
+            ctrl = 16'h1000;
+        } else if updated && upd[47] {
+            ctrl = upd[15:0];
+        }
+    }
+
+    var tg: 'a logic;
+    always_ff (i_clk, rst_n) {
+        if_reset {
+            tg = 0;
+        } else {
+            tg = ~tg;
+        }
+    }
+
+    let mode: 'a logic    = ctrl[13];
+    let d   : 'a logic<4> = if mode ? {tg repeat 4} : ctrl[3:0];
+    let ce  : 'a logic<4> = if mode ? 4'hf : ctrl[7:4];
+    let sr  : 'a logic<4> = if mode ? 4'h0 : ctrl[11:8];
+
+    var q: 'a logic<4>;
+    inst f0: FfAsync #( INIT: 0 ) ( i_clk, i_rst: sr[0] as reset_async_high, i_ce: ce[0], i_d: d[0], o_q: q[0] );
+    inst f1: FfNegSync #( INIT: 1 ) ( i_clk, i_rst: sr[1] as reset_sync_high, i_ce: ce[1], i_d: d[1], o_q: q[1] );
+    inst f2: FfAsync #( INIT: 1 ) ( i_clk, i_rst: sr[2] as reset_async_high, i_ce: ce[2], i_d: d[2], o_q: q[2] );
+    inst f3: FfNegSync #( INIT: 0 ) ( i_clk, i_rst: sr[3] as reset_sync_high, i_ce: 1'b1, i_d: d[3], o_q: q[3] );
+
+    for i in 0..4 :g_io {
+        assign io_led[i] = if ctrl[12] ? q[i] : 'z;
+    }
+
+    // パッドの値を IO の中の FF で読む
+    var rd: 'a logic<4>;
+    inst r0: RdNeg ( i_clk, i_d: io_led[0], o_q: rd[0] );
+    inst r1: RdPos ( i_clk, i_ce: 1'b1, i_d: io_led[1], o_q: rd[1] );
+    inst r2: RdPos ( i_clk, i_ce: ce[2], i_d: io_led[2], o_q: rd[2] );
+    inst r3: RdSync ( i_clk, i_rst: sr[3] as reset_sync_high, i_d: io_led[3], o_q: rd[3] );
+
+    // 交互モードでは、パッドの値は立ち上がりの FF（0・2）ならカウンタの反転、立ち下がりの FF（1・3）ならカウンタと同じはず
+    var bad : 'a logic<4>;
+    var ibad: 'a logic<4>;
+    always_ff (i_clk, rst_n) {
+        if_reset {
+            bad  = 0;
+            ibad = 0;
+        } else {
+            if updated && upd[47] && upd[14] {
+                bad  = 0;
+                ibad = 0;
+            } else if mode {
+                bad  |= io_led ^ {tg, ~tg, tg, ~tg};
+                ibad |= rd ^ {~tg, tg, ~tg, ~tg};
+            }
+        }
+    }
+
+    inst u_dr: gowin::JtagDr #(
+        W: 48,
+    ) (
+        i_clk                                                 ,
+        i_capture: {16'h0e6e, 4'b0, ibad, bad, rd, ctrl[15:0]},
+        o_update : upd                           ,
+        o_updated: updated                       ,
+    );
+}
+
+/// 立ち上がりで取り込み、非同期に INIT にする FF。
+module FfAsync #(
+    param INIT: bit = 0,
+) (
+    i_clk: input 'a clock           ,
+    i_rst: input 'a reset_async_high,
+    i_ce : input 'a logic           ,
+    i_d  : input 'a logic           ,
+    o_q  : output 'a logic          ,
+) {
+    always_ff (i_clk, i_rst) {
+        if_reset {
+            o_q = INIT;
+        } else if i_ce {
+            o_q = i_d;
+        }
+    }
+}
+
+/// 立ち下がりで取り込み、同期に INIT にする FF。
+module FfNegSync #(
+    param INIT: bit = 0,
+) (
+    i_clk: input 'a clock_negedge  ,
+    i_rst: input 'a reset_sync_high,
+    i_ce : input 'a logic          ,
+    i_d  : input 'a logic          ,
+    o_q  : output 'a logic         ,
+) {
+    always_ff (i_clk, i_rst) {
+        if_reset {
+            o_q = INIT;
+        } else if i_ce {
+            o_q = i_d;
+        }
+    }
+}
+
+/// 立ち下がりで取り込む FF。
+module RdNeg (
+    i_clk: input 'a clock_negedge,
+    i_d  : input 'a logic        ,
+    o_q  : output 'a logic       ,
+) {
+    always_ff (i_clk) {
+        o_q = i_d;
+    }
+}
+
+/// 立ち上がりで取り込む FF（CE あり）。
+module RdPos (
+    i_clk: input 'a clock,
+    i_ce : input 'a logic,
+    i_d  : input 'a logic,
+    o_q  : output 'a logic,
+) {
+    always_ff (i_clk) {
+        if i_ce {
+            o_q = i_d;
+        }
+    }
+}
+
+/// 立ち上がりで取り込み、同期に 0 にする FF。
+module RdSync (
+    i_clk: input 'a clock          ,
+    i_rst: input 'a reset_sync_high,
+    i_d  : input 'a logic          ,
+    o_q  : output 'a logic         ,
+) {
+    always_ff (i_clk, i_rst) {
+        if_reset {
+            o_q = 0;
+        } else {
+            o_q = i_d;
+        }
+    }
+}

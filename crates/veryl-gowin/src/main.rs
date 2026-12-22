@@ -1,0 +1,865 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use gowin_route::router::{Outrun, Race, Runner};
+
+mod svip;
+
+#[derive(Parser)]
+#[command(name = "veryl-gowin", version, about = "Veryl から GOWIN FPGA のビットストリームを作る")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Veryl の解析 IR を表示する（デバッグ用）
+    DumpIr {
+        /// Veryl プロジェクトのディレクトリ
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Veryl を WIR に下ろして Yosys JSON で出力する（合成前のネットリスト）
+    Front {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// トップモジュール（省略時は [metadata.gowin] top）
+        #[arg(long)]
+        top: Option<String>,
+        /// 出力ファイル
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Veryl を合成して Gowin のセルからなる Yosys JSON を出力する（nextpnr に渡せる）
+    Synth {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        top: Option<String>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// 配置配線済みネットリストの配線を、Apicula から作った配線モデルで検査する（モデルの検証用）
+    CheckRoute {
+        netlist: PathBuf,
+        #[arg(short = 'd', long, default_value = "GW1N-9C")]
+        family: String,
+    },
+    /// Veryl のプロジェクトからビットストリームまで（合成 → 配置 → 配線 → ビットストリーム生成。すべて Rust）
+    Build {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        top: Option<String>,
+        /// 出力（省略時は <dir>/build/gowin/<top>.fs）
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// 最初のシード（--tries が 2 以上なら seed, seed+1, … を試す）
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// シードを変えて並行して配置配線する数。STA の結果がいちばん良いものを使う。
+        /// 省略時は 8。クロックの制約に余裕があって小ささを優先したときは、まず 2 通りを --fast の探索で試す
+        #[arg(long)]
+        tries: Option<usize>,
+        /// 配置の探索を減らして速くする（大きな設計でビルド全体が 1〜2 割短く、最大周波数は平均 1〜2% 低い）
+        #[arg(long)]
+        fast: bool,
+        /// 速さより論理の少なさを優先して合成する（遅い経路の作り直しをしない）
+        #[arg(long)]
+        area: bool,
+        /// クロックの制約に余裕があっても、論理を増やして速さを優先する（既定は、制約を満たす範囲で小さくする）
+        #[arg(long, conflicts_with = "area")]
+        speed: bool,
+        /// 出力のパッドだけを駆動する FF・入力のパッドの値をそのまま取り込む FF を IO の中に入れない（既定は公式ツールと同じく入れる）
+        #[arg(long)]
+        no_io_ff: bool,
+    },
+    /// 合成済みネットリスト（veryl-gowin synth の JSON）を配置配線する
+    Pnr {
+        netlist: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// 物理制約ファイル
+        #[arg(long)]
+        cst: PathBuf,
+        /// 型番（例: GW1NR-LV9QN88PC6/I5）
+        #[arg(long)]
+        device: String,
+        #[arg(short = 'd', long, default_value = "GW1N-9C")]
+        family: String,
+        #[arg(long)]
+        top: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+    },
+    /// 配置配線済みネットリストの静的タイミング解析
+    Sta {
+        netlist: PathBuf,
+        /// 型番（例: GW1NR-LV9QN88PC6/I5）。速度グレードを決める
+        #[arg(long)]
+        device: String,
+        #[arg(short = 'd', long, default_value = "GW1N-9C")]
+        family: String,
+        /// 速度グレードを直接指定する（例: C6/I5_LV）
+        #[arg(long)]
+        speed: Option<String>,
+        /// クロックの制約（create_clock）
+        #[arg(long)]
+        sdc: Option<PathBuf>,
+        /// 終点ごとの到着時刻を JSON で出す（検証用）
+        #[arg(long)]
+        endpoints: Option<PathBuf>,
+        /// BSRAM・DSP の遅延を nextpnr と同じ扱いにする（BSRAM は READ_MODE によらずバイパスの遅延、ROM と DSP は解析しない。nextpnr との比較用）
+        #[arg(long)]
+        nextpnr_bsram_timing: bool,
+    },
+    /// 配置済みネットリスト（nextpnr の JSON。既存の配線は捨てる）を配線し直す
+    Route {
+        netlist: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(short = 'd', long, default_value = "GW1N-9C")]
+        family: String,
+    },
+    /// 配置配線済みネットリスト（nextpnr の --write の JSON）からビットストリーム（.fs）を作る
+    Pack {
+        /// nextpnr が出した JSON
+        netlist: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// デバイス（Apicula の名前。省略時はネットリストの packer.chipdb）
+        #[arg(short = 'd', long)]
+        family: Option<String>,
+        /// Apicula のインストール先（省略時は APYCULA_DIR、OSS_CAD_SUITE などから探す）
+        #[arg(long)]
+        apycula: Option<PathBuf>,
+    },
+}
+
+/// Yosys の実行ファイル（YOSYS、OSS_CAD_SUITE/bin/yosys、~/opt/oss-cad-suite*/bin/yosys の新しいもの、PATH の順に探す。
+/// Apicula の探し方 `find_apycula_dir` に合わせた）。
+fn yosys_path() -> PathBuf {
+    if let Ok(y) = std::env::var("YOSYS") {
+        return PathBuf::from(y);
+    }
+    let mut cands = Vec::new();
+    if let Ok(o) = std::env::var("OSS_CAD_SUITE") {
+        cands.push(PathBuf::from(o));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && let Ok(rd) = std::fs::read_dir(std::path::Path::new(&home).join("opt"))
+    {
+        let mut v: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("oss-cad-suite")))
+            .collect();
+        v.sort();
+        v.reverse();
+        cands.extend(v);
+    }
+    cands.into_iter().map(|c| c.join("bin/yosys")).find(|p| p.exists()).unwrap_or_else(|| PathBuf::from("yosys"))
+}
+
+/// 合成で何を優先するか。
+#[derive(Clone, Copy, PartialEq)]
+enum Goal {
+    /// SDC の制約を満たす範囲で小さくする。制約がないか、間に合わなければ速さ。
+    Auto,
+    Speed,
+    Area,
+}
+
+/// `[metadata.gowin] constraints` の .cst をつないだものと、.sdc のクロックの周期（ps）。
+fn constraints(cfg: &gowin_front::GowinConfig, dir: &std::path::Path) -> Result<(String, std::collections::HashMap<String, i64>)> {
+    let mut cst = String::new();
+    let mut sdc = std::collections::HashMap::new();
+    for c in &cfg.constraints {
+        if c.ends_with(".sdc") {
+            sdc.extend(gowin_sta::sdc::parse(&std::fs::read_to_string(dir.join(c))?)?);
+            continue;
+        }
+        cst.push_str(&std::fs::read_to_string(dir.join(c))?);
+        cst.push('\n');
+    }
+    Ok((cst, sdc))
+}
+
+/// 戻り値: 制約に余裕があり、小ささを優先したか。
+/// 合成（SV の IP があれば Yosys で合成して取り込む）。
+fn synth_all(d: &mut wir::Design, cfg: &gowin_front::GowinConfig, dir: &std::path::Path, goal: Goal) -> Result<bool> {
+    // SV の IP は先に Yosys で合成して取り込む（IP の中のメモリも本ツールの合成で BSRAM にするため）
+    if !cfg.sv_sources.is_empty() {
+        let files: Vec<PathBuf> = cfg.sv_sources.iter().map(|f| dir.join(f)).collect();
+        let family = cfg.family.clone().unwrap_or_else(|| "GW1N-9C".into());
+        let n = svip::inline_sv_ip(d, &files, &family, &yosys_path(), &dir.join("build/gowin/svip"))?;
+        eprintln!("SV の IP: {n} 個を Yosys で合成して取り込んだ");
+    }
+    let family = cfg.family.as_deref().unwrap_or("GW1N-9C");
+    let mut opts = gowin_synth::SynthOptions { dsp_mult9_slots: mult9_slots(family), ..Default::default() };
+    // 見積もりの 1 単位の ps。配置配線の結果では GW2A-18 C8 で 41〜47、GW1N-9C C6 で 67〜108 だったので、余裕を見る
+    opts.unit_ps = if family.starts_with("GW2A") { 60.0 } else { 120.0 };
+    // M タイルのないデバイス（GW1NS-4 など）では SSRAM を推論しない（配置できない）。DB が読めなければ既定のまま
+    if let Ok(db) = gowin_chipdb::find_apycula_dir().and_then(|dir| gowin_chipdb::ChipDb::load(&dir, family))
+        && db.dev.ssram_tiles() == 0
+    {
+        opts.ssram = false;
+        log::info!("{family} には SSRAM を置ける M タイルがないので、SSRAM を推論しない");
+    }
+    match goal {
+        Goal::Auto => opts.clock_periods = constraints(cfg, dir)?.1,
+        Goal::Speed => {}
+        Goal::Area => (opts.sop, opts.delay_weight) = (false, 0.0),
+    }
+    // 調べもの用: GOWIN_SYNTH_OPTS="choices=0,lut_pack_rounds=0" のように合成の設定を変える
+    if let Ok(s) = std::env::var("GOWIN_SYNTH_OPTS") {
+        opts.set_from_str(&s).map_err(|e| anyhow::anyhow!(e))?;
+        eprintln!("合成の設定: {s}");
+    }
+    gowin_synth::synthesize(d, &opts).map_err(|e| anyhow::anyhow!(e))
+}
+
+/// 9x9 の乗算器の数（DB の MULT9X9 の BEL の数。GW1N-9C は 40、GW2A-18 は 96）。
+fn mult9_slots(family: &str) -> usize {
+    if family.starts_with("GW2A-18") { 96 } else { gowin_synth::SynthOptions::default().dsp_mult9_slots }
+}
+
+fn check(d: &wir::Design) -> Result<()> {
+    if let Err(errs) = wir::check::check(d) {
+        for e in &errs {
+            eprintln!("error: {e}");
+        }
+        anyhow::bail!("WIR の検査で {} 件のエラー", errs.len());
+    }
+    Ok(())
+}
+
+/// 配置配線済みネットリストのタイミング解析。
+fn sta(
+    db: &gowin_chipdb::ChipDb,
+    arch: &gowin_chipdb::arch::Arch,
+    json: &serde_json::Value,
+    speed: &str,
+    sdc: &std::collections::HashMap<String, i64>,
+    nextpnr_bsram_timing: bool,
+) -> Result<(gowin_sta::pnr::PnrTiming, gowin_sta::graph::Analysis)> {
+    let mut dm = gowin_sta::delay::DelayModel::new(&db.dev, arch, speed)?;
+    dm.bsram_exact = !nextpnr_bsram_timing;
+    if nextpnr_bsram_timing {
+        // nextpnr は DSP の遅延を持たない
+        dm.cells.retain(|k, _| !k.starts_with("MULT"));
+        dm.dsp_alu.clear();
+    }
+    sta_with(arch, &dm, json, sdc)
+}
+
+/// 作っておいた遅延モデルでのタイミング解析。
+fn sta_with(
+    arch: &gowin_chipdb::arch::Arch,
+    dm: &gowin_sta::delay::DelayModel,
+    json: &serde_json::Value,
+    sdc: &std::collections::HashMap<String, i64>,
+) -> Result<(gowin_sta::pnr::PnrTiming, gowin_sta::graph::Analysis)> {
+    let t = gowin_sta::pnr::load(arch, dm, json, &|c, p| gowin_route::bel_pin(c, p))?;
+    for c in t.unused_constraints(sdc) {
+        eprintln!("警告: SDC のクロック {c} に当てはまるネットがない");
+    }
+    let a = t.analyze(sdc);
+    Ok((t, a))
+}
+
+/// 配置配線に使う、デバイスだけで決まる表。作るのに秒単位かかるので、シードを変えた配置配線で共有する。
+struct PnrModel {
+    db: gowin_chipdb::ChipDb,
+    arch: gowin_chipdb::arch::Arch,
+    dm: gowin_sta::delay::DelayModel,
+    place_delay: gowin_place::timing::DelayTable,
+    route: gowin_route::router::RouteModel,
+    /// 出力の FF を IO の中に入れる（[`gowin_place::PlaceOptions::io_ff`]）。
+    io_ff: bool,
+    /// 普通の IO に使う兼用ピンの種類（[`gowin_place::PlaceOptions::gpio_pins`]）。
+    gpio_pins: Vec<String>,
+}
+
+impl PnrModel {
+    fn load(family: &str, device: &str) -> Result<PnrModel> {
+        let db = gowin_chipdb::ChipDb::load(&gowin_chipdb::find_apycula_dir()?, family)?;
+        let speed = gowin_sta::delay::speed_of(&db.dev, device)?;
+        let (arch, cells) = std::thread::scope(|s| {
+            let h = s.spawn(|| gowin_sta::delay::cell_tables(&db.dev, &speed));
+            (gowin_chipdb::arch::Arch::build(&db.dev), h.join().expect("遅延の表の計算が止まった"))
+        });
+        let dm = gowin_sta::delay::DelayModel::with_cells(&db.dev, &arch, &speed, cells?)?;
+        let pip = gowin_sta::route_delay::pip_delays(&arch, &dm);
+        let (place_delay, route) = std::thread::scope(|s| {
+            let h = s.spawn(|| gowin_route::router::RouteModel::new(&arch, Some(&pip)));
+            (gowin_place::timing::DelayTable::build(&arch, &pip), h.join().expect("配線の表の計算が止まった"))
+        });
+        Ok(PnrModel { db, arch, dm, place_delay, route, io_ff: true, gpio_pins: Vec::new() })
+    }
+}
+
+/// タイミング駆動の配線。
+fn route_timing(
+    model: &PnrModel,
+    placed: &serde_json::Value,
+    nets: &[gowin_route::router::RouteNet],
+    runner: Option<Arc<Runner>>,
+    fast: bool,
+) -> Result<Vec<gowin_route::router::NetRoute>> {
+    use std::collections::HashMap;
+    let (arch, dm) = (&model.arch, &model.dm);
+    let mut t = gowin_sta::pnr::load(arch, dm, placed, &|c, p| gowin_route::bel_pin(c, p))?;
+    let by_name: HashMap<String, usize> = t.net_names.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+    let none = HashMap::new();
+    let mut opts = gowin_route::router::RouterOptions { quiet: runner.is_some(), runner, ..Default::default() };
+    if fast {
+        opts.refine_iters = 1;
+    }
+    // 調べもの用: GOWIN_ROUTE_OPTS="astar_fac=1.0" のように配線の設定を変える
+    if let Ok(s) = std::env::var("GOWIN_ROUTE_OPTS") {
+        for kv in s.split(',').filter(|kv| !kv.is_empty()) {
+            let (k, v) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("GOWIN_ROUTE_OPTS: {kv}"))?;
+            let v: f32 = v.parse().map_err(|_| anyhow::anyhow!("GOWIN_ROUTE_OPTS: {kv}"))?;
+            match k {
+                "astar_fac" => opts.astar_fac = v,
+                "pres_fac" => opts.pres_fac = v,
+                "pres_mult" => opts.pres_mult = v,
+                "hist_fac" => opts.hist_fac = v,
+                "max_crit" => opts.max_crit = v,
+                "refine_iters" => opts.refine_iters = v as usize,
+                _ => anyhow::bail!("GOWIN_ROUTE_OPTS: 知らない設定 {k}"),
+            }
+        }
+    }
+    gowin_route::router::route_timing(arch, nets, &opts, &model.route, &mut |routes| {
+        for (net, r) in nets.iter().zip(routes) {
+            if let Some(&n) = by_name.get(&net.name) {
+                t.set_net_route(arch, dm, n, &r.pips);
+            }
+        }
+        let a = t.analyze(&none);
+        nets.iter()
+            .map(|net| {
+                let mut m: HashMap<_, f32> = HashMap::new();
+                if let Some(&n) = by_name.get(&net.name) {
+                    for &s in &t.graph.sinks[n] {
+                        if let Some(&node) = t.nodes.get(&s) {
+                            let e = m.entry(node).or_insert(0.0);
+                            *e = e.max(a.crit[s]);
+                        }
+                    }
+                }
+                m
+            })
+            .collect()
+    })
+}
+
+/// パッキング・配置・配線。配線済みネットリスト（nextpnr の出力と同じ形）と、表示する経過を返す。
+/// いくつかのシードを並行して試すときは `runner` を渡す（配線の反復ごとの経過は出さない）。
+#[allow(clippy::too_many_arguments)]
+fn pnr(
+    model: &PnrModel,
+    netlist: &serde_json::Value,
+    top: Option<&str>,
+    cst: &str,
+    device: &str,
+    seed: u64,
+    fast: bool,
+    effort: f64,
+    runner: Option<Arc<Runner>>,
+) -> Result<(serde_json::Value, Vec<String>)> {
+    let mut log = Vec::new();
+    let t = std::time::Instant::now();
+    let mut opts =
+        gowin_place::PlaceOptions { seed, effort, io_ff: model.io_ff, gpio_pins: model.gpio_pins.clone(), ..Default::default() };
+    if fast {
+        opts = opts.fast();
+    }
+    // 調べもの用: GOWIN_PLACE_OPTS="inner=2,timing=0.5" のように配置の設定を変える
+    if let Ok(s) = std::env::var("GOWIN_PLACE_OPTS") {
+        for kv in s.split(',').filter(|kv| !kv.is_empty()) {
+            let (k, v) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("GOWIN_PLACE_OPTS: {kv}"))?;
+            let v: f64 = v.parse().map_err(|_| anyhow::anyhow!("GOWIN_PLACE_OPTS: {kv}"))?;
+            match k {
+                "inner" => opts.inner = v,
+                "timing" => opts.timing = v,
+                "crit_exp" => opts.crit_exp = v,
+                "max_moves" => opts.max_moves = v as usize,
+                "cooling" => opts.cooling = v,
+                "crit_move" => opts.crit_move = v,
+                "wide" => opts.wide = Some(v > 0.0),
+                "effort" => opts.effort = v,
+                "t0_scale" => opts.t0_scale = v,
+                "io_ff" => opts.io_ff = v > 0.0,
+                _ => anyhow::bail!("GOWIN_PLACE_OPTS: 知らない設定 {k}"),
+            }
+        }
+    }
+    let arch = &model.arch;
+    let pr = gowin_place::place_netlist(&model.db.dev, arch, netlist, top, cst, device, &opts, &model.dm, &model.place_delay)?;
+    if pr.est_period > 0 {
+        log.push(format!("配置後の見積もり: {:.2} MHz", 1e6 / pr.est_period as f64));
+    }
+    let mut placed = pr.json;
+    // SSRAM は 1 個で LUT 4 つの位置を使う。公式ツールは SSRAM を LUT と別に数える
+    let ssram = placed["modules"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter_map(|m| m["cells"].as_object())
+        .flat_map(|c| c.values())
+        .filter(|c| c["type"] == "RAM16SDP4")
+        .count();
+    log.push(format!(
+        "配置: LUT {}、ALU {}、FF {}（ほかに IO の中に {}）、費用 {}（{:.2} 秒）。LUT のうち FF への素通し {}、SSRAM {ssram} 個の分 {}（論理の LUT {}）",
+        pr.luts,
+        pr.alus,
+        pr.ffs,
+        pr.io_ffs,
+        pr.cost,
+        t.elapsed().as_secs_f64(),
+        pr.pass_luts,
+        4 * ssram,
+        pr.luts - pr.pass_luts - 4 * ssram
+    ));
+    let nets = gowin_route::pnrjson::extract_nets(arch, &placed)?;
+    let t = std::time::Instant::now();
+    let routes = route_timing(model, &placed, &nets.nets, runner, fast)?;
+    let npips: usize = routes.iter().map(|r| r.pips.len()).sum();
+    log.push(format!("配線: ネット {}、PIP {}（{:.2} 秒）", nets.nets.len(), npips, t.elapsed().as_secs_f64()));
+    gowin_route::pnrjson::write_routing(arch, &mut placed, &nets.nets, &routes);
+    Ok((placed, log))
+}
+
+/// タイミングの良さ（小さいほど良い）: クロックごとの「最小周期 / 制約の周期」の最大。制約のないクロックは 1 µs で割る。
+/// ホールド違反があれば大きくする。
+fn timing_score(a: &gowin_sta::graph::Analysis) -> f64 {
+    a.clocks
+        .iter()
+        .map(|c| c.min_period as f64 / c.period.unwrap_or(1_000_000) as f64 + if c.hold_slack < 0 { 1e3 } else { 0.0 })
+        .fold(0.0, f64::max)
+}
+
+/// シードを変えて `tries` 回の配置配線を並行して行い、STA の結果がいちばん良いものを選ぶ。
+/// どのシードも混雑で配線できなければ、配置の試行を増やしてもう一度行う。経過は選んだものだけ表示する。返すのは配線済みネットリストと、その STA の結果。
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn pnr_best(
+    model: &PnrModel,
+    netlist: &serde_json::Value,
+    top: Option<&str>,
+    cst: &str,
+    device: &str,
+    seed: u64,
+    tries: usize,
+    fast: bool,
+    sdc: &std::collections::HashMap<String, i64>,
+) -> Result<(serde_json::Value, gowin_sta::pnr::PnrTiming, gowin_sta::graph::Analysis)> {
+    let mut effort = 1.0;
+    let mut r = pnr_seeds(model, netlist, top, cst, device, seed, tries, fast, effort, sdc);
+    if let Err(e) = &r
+        && e.is::<gowin_route::router::Congested>()
+    {
+        eprintln!("{e}。配置の試行を {RETRY_EFFORT} 倍にしてやり直す");
+        effort = RETRY_EFFORT;
+        r = pnr_seeds(model, netlist, top, cst, device, seed, tries, fast, effort, sdc);
+    }
+    // IO ロジックのリセットの到着が FCLK の周期の倍数に近いと、IO ごとに動き出す拍がずれることがある（実機の DDR3）。
+    // 近すぎればシードを変えてやり直す
+    let mut round = 1;
+    while let Ok((_, _, a)) = &r
+        && a.iologic.iter().any(|sp| sp.near_edge())
+    {
+        if round > RESET_EDGE_RETRIES {
+            eprintln!(
+                "警告: IO ロジックのリセットの到着が FCLK の周期の倍数から {:.3} ns 以内のまま（シードを {} 通り試した）",
+                gowin_sta::pnr::RESET_EDGE_GUARD as f64 / 1000.0,
+                tries.max(1) * (RESET_EDGE_RETRIES + 1)
+            );
+            break;
+        }
+        let next = seed + (round * tries.max(1)) as u64;
+        eprintln!(
+            "IO ロジックのリセットの到着が FCLK の周期の倍数に近い（{:.3} ns 未満）ので、シード {next} からやり直す",
+            gowin_sta::pnr::RESET_EDGE_GUARD as f64 / 1000.0
+        );
+        r = pnr_seeds(model, netlist, top, cst, device, next, tries, fast, effort, sdc);
+        round += 1;
+    }
+    r
+}
+
+/// IO ロジックのリセットの到着が FCLK の端に近いときに、シードを変えてやり直す回数。
+const RESET_EDGE_RETRIES: usize = 4;
+
+/// デバイスに入りきらないか混雑で配線できないかの失敗で、論理を減らせば通る見込みがあるか。
+fn does_not_fit(e: &anyhow::Error) -> bool {
+    e.is::<gowin_place::NoRoom>() || e.is::<gowin_route::router::Congested>()
+}
+
+/// どのシードでも同じ理由で失敗した（探索を増やしても通らない）。
+#[derive(Debug)]
+struct SameEverySeed;
+
+impl std::fmt::Display for SameEverySeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("どのシードでも同じ理由で失敗した")
+    }
+}
+
+/// 混雑で配線できなかったときの、やり直しの配置の試行の倍率。
+const RETRY_EFFORT: f64 = 3.0;
+
+/// [`pnr_best`] の 1 回分。
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn pnr_seeds(
+    model: &PnrModel,
+    netlist: &serde_json::Value,
+    top: Option<&str>,
+    cst: &str,
+    device: &str,
+    seed: u64,
+    tries: usize,
+    fast: bool,
+    effort: f64,
+    sdc: &std::collections::HashMap<String, i64>,
+) -> Result<(serde_json::Value, gowin_sta::pnr::PnrTiming, gowin_sta::graph::Analysis)> {
+    let tries = tries.max(1);
+    let t = std::time::Instant::now();
+    let race = Race::new();
+    let results: Vec<(u64, Option<Arc<Runner>>, Result<_>)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..tries as u64)
+            .map(|k| {
+                let runner = (tries > 1).then(|| race.enter());
+                let r = runner.clone();
+                let h = s.spawn(move || -> Result<_> {
+                    let (routed, log) = pnr(model, netlist, top, cst, device, seed + k, fast, effort, r)?;
+                    let (tm, a) = sta_with(&model.arch, &model.dm, &routed, sdc)?;
+                    Ok((routed, log, tm, a))
+                });
+                (seed + k, runner, h)
+            })
+            .collect();
+        hs.into_iter()
+            .map(|(sd, r, h)| (sd, r, h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("配置配線のスレッドが止まった")))))
+            .collect()
+    });
+    let mut best = None;
+    let mut best_score: Option<f64> = None;
+    let mut first_err = None;
+    let mut errs: Vec<String> = Vec::new();
+    for (sd, runner, r) in results {
+        // 打ち切りより先に配線し終えたものも、同じ条件で外す（実行の順番で結果が変わらないように）
+        if runner.is_some_and(|r| r.lost()) {
+            eprintln!("配置配線 シード {sd}: 打ち切り（{Outrun}）");
+            continue;
+        }
+        match r {
+            Ok((routed, log, tm, a)) => {
+                // IO ロジックのリセットの到着が FCLK の端に近いものは、ほかがあれば選ばない
+                let sc = timing_score(&a) + if a.iologic.iter().any(|sp| sp.near_edge()) { 1e12 } else { 0.0 };
+                if tries > 1 {
+                    let f: Vec<String> = a.clocks.iter().map(|c| format!("{:.2}", c.fmax_mhz)).collect();
+                    eprintln!("配置配線 シード {sd}: 最大 {} MHz", f.join("・"));
+                }
+                if best_score.is_none_or(|b| sc < b) {
+                    best_score = Some(sc);
+                    best = Some((sd, routed, log, tm, a));
+                }
+            }
+            Err(e) => {
+                if tries > 1 {
+                    eprintln!("配置配線 シード {sd}: 失敗（{e}）");
+                }
+                errs.push(e.to_string());
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    let Some((sd, routed, log, tm, a)) = best else {
+        let e = first_err.unwrap_or_else(|| anyhow::anyhow!("配置配線の結果がない"));
+        // どのシードも同じ理由で失敗したら、シードを変えても通らない（CST にないピンなど）
+        if errs.len() == tries && errs.iter().all(|x| *x == errs[0]) && !does_not_fit(&e) {
+            return Err(e.context(SameEverySeed));
+        }
+        return Err(e);
+    };
+    if tries > 1 {
+        eprintln!("シード {sd} を使う（{tries} 通りを並行、{:.2} 秒）", t.elapsed().as_secs_f64());
+    }
+    for l in log {
+        eprintln!("{l}");
+    }
+    Ok((routed, tm, a))
+}
+
+/// ライブラリの `log` の出力: 警告はいつも、情報は環境変数 `GOWIN_LOG` があるとき（`GOWIN_LOG=debug` ならデバッグも）標準エラーに出す。
+struct StderrLog;
+
+impl log::Log for StderrLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::max_level()
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            let tag = if r.level() <= log::Level::Warn { "警告: " } else { "" };
+            eprintln!("{tag}{}", r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+static LOGGER: StderrLog = StderrLog;
+
+fn main() -> Result<()> {
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(match std::env::var("GOWIN_LOG").as_deref() {
+        Ok("debug") => log::LevelFilter::Debug,
+        Ok(_) => log::LevelFilter::Info,
+        Err(_) => log::LevelFilter::Warn,
+    });
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::DumpIr { dir } => {
+            let a = gowin_front::analyze_project(&dir)?;
+            print!("{}", a.ir);
+        }
+        Cmd::Front { dir, top, output } => {
+            let (d, _, _) = gowin_front::lower_project(&dir, top.as_deref())?;
+            check(&d)?;
+            std::fs::write(&output, wir::yosys_json::to_string(&d))?;
+            for (k, v) in d.stats() {
+                eprintln!("{v:6} {k}");
+            }
+        }
+        Cmd::Synth { dir, top, output } => {
+            let (mut d, cfg, _) = gowin_front::lower_project(&dir, top.as_deref())?;
+            check(&d)?;
+            synth_all(&mut d, &cfg, &dir, Goal::Auto)?;
+            check(&d)?;
+            std::fs::write(&output, wir::yosys_json::to_string(&d))?;
+            for (k, v) in d.stats() {
+                eprintln!("{v:6} {k}");
+            }
+        }
+        Cmd::CheckRoute { netlist, family } => {
+            let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
+            let db = gowin_chipdb::ChipDb::load(&gowin_chipdb::find_apycula_dir()?, &family)?;
+            let t = std::time::Instant::now();
+            let arch = gowin_chipdb::arch::Arch::build(&db.dev);
+            eprintln!(
+                "モデル: ノード {}、PIP {}、BEL {}（{:.2} 秒）",
+                arch.num_nodes(),
+                arch.pips.len(),
+                arch.bels.len(),
+                t.elapsed().as_secs_f64()
+            );
+            let rep = gowin_route::check::check_routing(&arch, &json)?;
+            for e in rep.errors.iter().take(30) {
+                eprintln!("error: {e}");
+            }
+            eprintln!("ネット {}、PIP {}、エラー {}", rep.nets, rep.pips, rep.errors.len());
+            if !rep.errors.is_empty() {
+                anyhow::bail!("配線がモデルと合わない");
+            }
+        }
+        Cmd::Pnr { netlist, output, cst, device, family, top, seed } => {
+            let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
+            let model = PnrModel::load(&family, &device)?;
+            let (placed, log) = pnr(&model, &json, top.as_deref(), &std::fs::read_to_string(&cst)?, &device, seed, false, 1.0, None)?;
+            for l in log {
+                eprintln!("{l}");
+            }
+            std::fs::write(&output, serde_json::to_string(&placed)?)?;
+        }
+        Cmd::Build { dir, top, output, seed, tries, fast, area, speed, no_io_ff } => {
+            let clock = std::time::Instant::now();
+            let mut laps: Vec<(&str, f64)> = Vec::new();
+            let lap = |what: &'static str, laps: &mut Vec<(&str, f64)>| {
+                let t = clock.elapsed().as_secs_f64();
+                let prev: f64 = laps.iter().map(|x| x.1).sum();
+                laps.push((what, t - prev));
+            };
+            // 配置配線の表はデバイスだけで決まるので、フロントエンド・合成と並行して作る
+            let early = gowin_front::GowinConfig::read(&dir)?;
+            let model = match (&early.family, &early.device) {
+                (Some(f), Some(d)) => {
+                    let (f, d) = (f.clone(), d.clone());
+                    Some(std::thread::spawn(move || PnrModel::load(&f, &d)))
+                }
+                _ => None,
+            };
+            let (mut d, cfg, _) = gowin_front::lower_project(&dir, top.as_deref())?;
+            check(&d)?;
+            lap("フロント", &mut laps);
+            let goal = match (area, speed) {
+                (true, _) => Goal::Area,
+                (_, true) => Goal::Speed,
+                _ => Goal::Auto,
+            };
+            // 小ささを優先した結果が配置配線で制約に間に合わなければ速さ優先で、速さを優先した結果がデバイスに入らなければ
+            // 小ささ優先で合成し直す
+            let front = (goal != Goal::Area).then(|| d.clone());
+            let relaxed = synth_all(&mut d, &cfg, &dir, goal)?;
+            if relaxed {
+                eprintln!("合成: クロックの制約に余裕があるので、小ささを優先した（速さを優先するなら --speed）");
+            }
+            lap("合成", &mut laps);
+            let device = cfg.device.clone().ok_or_else(|| anyhow::anyhow!("[metadata.gowin] device がない"))?;
+            let model = model.ok_or_else(|| anyhow::anyhow!("[metadata.gowin] family がない"))?;
+            let mut model = model.join().map_err(|_| anyhow::anyhow!("デバイスの表の読み込みが止まった"))??;
+            model.io_ff = !no_io_ff;
+            model.gpio_pins = cfg.gpio_pins.clone();
+            let model = model;
+            lap("デバイスの表の残り", &mut laps);
+            let (cst, sdc) = constraints(&cfg, &dir)?;
+            let out_dir = dir.join("build/gowin");
+            std::fs::create_dir_all(&out_dir)?;
+            let place = |d: &wir::Design, tries: usize, fast: bool| -> Result<_> {
+                check(d)?;
+                eprintln!("合成: {}", d.stats().iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("、"));
+                let mapped_s = wir::yosys_json::to_string(d);
+                std::fs::write(out_dir.join("mapped.json"), &mapped_s)?;
+                let mapped: serde_json::Value = serde_json::from_str(&mapped_s)?;
+                pnr_best(&model, &mapped, Some(&d.top), &cst, &device, seed, tries, fast, &sdc)
+            };
+            let full = tries.unwrap_or(8);
+            // 制約に余裕があれば、最大周波数を伸ばすための探索は要らない
+            let quick = relaxed && tries.is_none() && !fast;
+            let mut res = if quick { place(&d, 2, true) } else { place(&d, full, fast) };
+            lap("配置配線", &mut laps);
+            if quick && res.as_ref().is_err_and(|e| !e.is::<SameEverySeed>()) {
+                eprintln!("軽い探索では配置配線できなかったので、探索を増やしてやり直す");
+                res = place(&d, full, fast);
+                lap("配置配線（やり直し）", &mut laps);
+            }
+            let violated = res.as_ref().is_ok_and(|(_, _, a)| a.clocks.iter().any(|c| c.period.is_some_and(|p| p < c.min_period)));
+            if relaxed && violated {
+                eprintln!("小ささを優先した結果は制約に間に合わないので、速さを優先して合成し直す");
+                d = front.clone().expect("小ささを優先したときは残してある");
+                synth_all(&mut d, &cfg, &dir, Goal::Speed)?;
+                lap("合成（やり直し）", &mut laps);
+                let small = res;
+                res = place(&d, full, fast);
+                lap("配置配線（速さ優先）", &mut laps);
+                if let Err(e) = &res
+                    && does_not_fit(e)
+                {
+                    eprintln!("速さを優先した結果は入りきらない（{e}）ので、制約に間に合わないが、小ささを優先した結果を使う");
+                    res = small;
+                }
+            } else if !relaxed
+                && let Some(f) = front
+                && let Err(e) = &res
+                && does_not_fit(e)
+            {
+                eprintln!("速さを優先した結果は入りきらない（{e}）ので、小ささを優先して合成し直す");
+                d = f;
+                synth_all(&mut d, &cfg, &dir, Goal::Area)?;
+                lap("合成（やり直し）", &mut laps);
+                res = place(&d, full, fast);
+                lap("配置配線（小ささ優先）", &mut laps);
+            }
+            let (routed, t, a) = res?;
+            std::fs::write(out_dir.join("pnr.json"), serde_json::to_string(&routed)?)?;
+            let rep = t.report(&a);
+            std::fs::write(out_dir.join("timing.rpt"), &rep)?;
+            let in_io = |cell: &str| {
+                let mods = routed["modules"].as_object().into_iter().flat_map(|m| m.values());
+                mods.filter_map(|m| m["cells"][cell]["type"].as_str()).any(|t| gowin_route::io_ff(t).is_some())
+            };
+            for line in rep.lines().filter(|l| l.starts_with("IO ロジックのリセットの到着")) {
+                eprintln!("タイミング: {line}");
+            }
+            for c in &a.clocks {
+                let cons = c.period.map_or("制約なし".to_string(), |p| {
+                    format!("制約 {:.2} MHz、{}", 1e6 / p as f64, if p >= c.min_period { "満たす" } else { "違反" })
+                });
+                eprintln!("タイミング: {} 最大 {:.2} MHz（{cons}）", t.net_names[c.net], c.fmax_mhz);
+                let ends = [c.path.pins.first(), c.path.pins.last()].map(|p| p.map(|&(p, _)| &t.graph.cell_names[t.graph.pins[p].cell]));
+                if let Some(e) = ends.into_iter().flatten().find(|e| in_io(e))
+                    && c.period.is_some_and(|p| p < c.min_period)
+                {
+                    eprintln!("ヒント: いちばん遅い経路は IO の中に入れた FF（{e}）を通る。--no-io-ff なら論理セルに置くので、間に合うことがある");
+                }
+                if c.hold_slack < 0 {
+                    eprintln!("警告: ホールド違反 {:.3} ns", c.hold_slack as f64 / 1000.0);
+                }
+            }
+            for w in rep.lines().filter(|l| l.starts_with("警告")) {
+                eprintln!("{w}");
+            }
+            let fs = gowin_bitgen::generate(&model.db, &routed)?;
+            let output = output.unwrap_or_else(|| out_dir.join(format!("{}.fs", d.top)));
+            std::fs::write(&output, fs)?;
+            lap("ビットストリーム", &mut laps);
+            eprintln!("ビットストリーム: {}", output.display());
+            eprintln!(
+                "時間: 計 {:.1} 秒（{}）",
+                clock.elapsed().as_secs_f64(),
+                laps.iter().map(|(k, v)| format!("{k} {v:.1}")).collect::<Vec<_>>().join("、")
+            );
+        }
+        Cmd::Sta { netlist, device, family, speed, sdc, endpoints, nextpnr_bsram_timing } => {
+            let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
+            let db = gowin_chipdb::ChipDb::load(&gowin_chipdb::find_apycula_dir()?, &family)?;
+            let arch = gowin_chipdb::arch::Arch::build(&db.dev);
+            let sdc = match sdc {
+                Some(f) => gowin_sta::sdc::parse(&std::fs::read_to_string(f)?)?,
+                None => Default::default(),
+            };
+            let speed = speed.map_or_else(|| gowin_sta::delay::speed_of(&db.dev, &device), Ok)?;
+            let (t, a) = sta(&db, &arch, &json, &speed, &sdc, nextpnr_bsram_timing)?;
+            print!("{}", t.report(&a));
+            if let Some(f) = endpoints {
+                let v: Vec<_> = a
+                    .endpoints
+                    .iter()
+                    .map(|e| {
+                        let p = &t.graph.pins[e.pin];
+                        let ev = |d: gowin_sta::graph::Domain| {
+                            format!("{} {}", if d.edge == gowin_sta::delay::Edge::Pos { "posedge" } else { "negedge" }, t.net_names[d.net])
+                        };
+                        serde_json::json!({"cell": t.graph.cell_names[p.cell], "port": p.port, "from": ev(e.from), "to": ev(e.to), "ps": e.arrival})
+                    })
+                    .collect();
+                std::fs::write(f, serde_json::to_string(&v)?)?;
+            }
+        }
+        Cmd::Route { netlist, output, family } => {
+            let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
+            let db = gowin_chipdb::ChipDb::load(&gowin_chipdb::find_apycula_dir()?, &family)?;
+            let arch = gowin_chipdb::arch::Arch::build(&db.dev);
+            let nets = gowin_route::pnrjson::extract_nets(&arch, &json)?;
+            let t = std::time::Instant::now();
+            let routes = gowin_route::router::route(&arch, &nets.nets, &Default::default())?;
+            let npips: usize = routes.iter().map(|r| r.pips.len()).sum();
+            eprintln!("ネット {}、PIP {}（{:.2} 秒）", nets.nets.len(), npips, t.elapsed().as_secs_f64());
+            gowin_route::pnrjson::write_routing(&arch, &mut json, &nets.nets, &routes);
+            std::fs::write(&output, serde_json::to_string(&json)?)?;
+        }
+        Cmd::Pack { netlist, output, family, apycula } => {
+            let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
+            let family = match family {
+                Some(f) => f,
+                None => json["modules"]
+                    .as_object()
+                    .and_then(|m| m.values().next())
+                    .and_then(|m| m["settings"]["packer.chipdb"].as_str())
+                    .map(String::from)
+                    .ok_or_else(|| anyhow::anyhow!("デバイスが分からない。-d で指定してください"))?,
+            };
+            let dir = match apycula {
+                Some(d) => d,
+                None => gowin_chipdb::find_apycula_dir()?,
+            };
+            let db = gowin_chipdb::ChipDb::load(&dir, &family)?;
+            std::fs::write(&output, gowin_bitgen::generate(&db, &json)?)?;
+        }
+    }
+    Ok(())
+}

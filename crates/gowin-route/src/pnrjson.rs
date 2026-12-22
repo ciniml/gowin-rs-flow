@@ -1,0 +1,154 @@
+//! 配置済みネットリスト（Yosys 形式の JSON。セルに NEXTPNR_BEL がある）とのやりとり。
+
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::{Result, anyhow, bail};
+use gowin_chipdb::arch::{Arch, NodeId};
+use serde_json::Value;
+
+use crate::router::{NetRoute, RouteNet};
+
+/// 配線するネットと、その名前（netnames のキー）。
+pub struct Nets {
+    pub nets: Vec<RouteNet>,
+}
+
+fn bel_of(c: &Value) -> Option<(usize, usize, String)> {
+    let bel = c["attributes"]["NEXTPNR_BEL"].as_str()?;
+    let (xy, name) = bel.split_once('/')?;
+    let (x, y) = xy.strip_prefix('X')?.split_once('Y')?;
+    Some((x.parse().ok()?, y.parse().ok()?, name.to_string()))
+}
+
+/// 配置済みのセルからネットを取り出す。
+pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
+    let m = json["modules"].as_object().and_then(|o| o.values().next()).ok_or_else(|| anyhow!("modules がない"))?;
+    // ビット → ネット名（`$` で始まらない名前を優先）
+    let mut bit_name: HashMap<i64, String> = HashMap::new();
+    let mut names: Vec<&String> = m["netnames"].as_object().unwrap().keys().collect();
+    names.sort_by_key(|n| (n.starts_with('$'), n.len(), n.to_string()));
+    for name in names {
+        for b in m["netnames"][name.as_str()]["bits"].as_array().unwrap() {
+            if let Some(b) = b.as_i64() {
+                bit_name.entry(b).or_insert_with(|| name.clone());
+            }
+        }
+    }
+    let vcc: Vec<NodeId> = arch.const_nodes.iter().filter(|c| c.1).map(|c| c.0).collect();
+    let gnd: Vec<NodeId> = arch.const_nodes.iter().filter(|c| !c.1).map(|c| c.0).collect();
+
+    let mut drv: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+    let mut snk: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+    let mut clock: std::collections::HashSet<String> = Default::default();
+    // ネット → 使わせない PIP（FCLK は IOLOGIC_FCLK の HCLK_OUT からだけ取る）
+    let mut forbid: HashMap<String, Vec<gowin_chipdb::arch::PipId>> = HashMap::new();
+    // IO ロジック（シリアライザなど）のリセットの終点（LW に載せるネットを選ぶのに使う）
+    let mut iol_reset: std::collections::HashSet<NodeId> = Default::default();
+    for (cname, c) in m["cells"].as_object().unwrap() {
+        let typ = c["type"].as_str().unwrap_or("");
+        let conns = c["connections"].as_object().unwrap();
+        let net_of = |port: &str| -> Vec<String> {
+            conns.get(port).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|b| b.as_i64()).filter_map(|b| bit_name.get(&b).cloned()).collect()
+        };
+        // ビットごとの (ピン名, ネット)
+        let bits_of = |port: &str| -> Vec<(String, Option<String>)> {
+            let bits = conns.get(port).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let w = bits.len();
+            bits.iter().enumerate().map(|(i, b)| (crate::port_bit_name(port, w, i), b.as_i64().and_then(|b| bit_name.get(&b).cloned()))).collect()
+        };
+        match typ {
+            "GOWIN_VCC" => {
+                for n in net_of("V") {
+                    drv.entry(n).or_default().extend(&vcc);
+                }
+                continue;
+            }
+            "GOWIN_GND" => {
+                for n in net_of("G") {
+                    drv.entry(n).or_default().extend(&gnd);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let Some((x, y, belname)) = bel_of(c) else { continue };
+        let Some(ab) = arch.bel(x, y, &belname) else {
+            if typ == "BUFG" {
+                continue;
+            }
+            bail!("セル {cname}（{typ}）の BEL X{x}Y{y}/{belname} がモデルにない");
+        };
+        for port in conns.keys() {
+            let out = c["port_directions"][port.as_str()].as_str() == Some("output");
+            for (pname, n) in bits_of(port) {
+                let Some(pin) = crate::bel_pin(typ, &pname) else { continue };
+                let node = ab.pin(pin).ok_or_else(|| anyhow!("{belname} にピン {pin} がない"))?;
+                let Some(n) = n else { continue };
+                let bsram_clk = matches!(typ, "SP" | "SDP" | "DP" | "ROM") && matches!(port.as_str(), "CLK" | "CLKA" | "CLKB");
+                let ssram_clk = typ.starts_with("RAM16SDP") && port == "CLK";
+                let iol_clk = crate::is_iologic(typ) && matches!(port.as_str(), "FCLK" | "PCLK" | "CLK");
+                let div_clk = typ == "CLKDIV" && port == "HCLKIN";
+                if crate::is_iologic(typ) && matches!(port.as_str(), "RESET" | "CLEAR") {
+                    iol_reset.insert(node);
+                }
+                if ((typ.starts_with("DFF") || crate::io_ff(typ).is_some()) && port == "CLK")
+                    || (typ == "rPLL" && (port == "CLKIN" || port == "CLKFB"))
+                    || bsram_clk
+                    || ssram_clk
+                    || iol_clk
+                    || div_clk
+                {
+                    clock.insert(n.clone());
+                }
+                if iol_clk
+                    && port == "FCLK"
+                    && let Some(want) = c["attributes"]["IOLOGIC_FCLK"].as_str()
+                {
+                    for &q in arch.uphill(node) {
+                        let src = arch.strs.name(arch.pips[q as usize].src);
+                        if src.starts_with("HCLK_OUT") && src != want {
+                            forbid.entry(n.clone()).or_default().push(q);
+                        }
+                    }
+                }
+                if out { drv.entry(n).or_default().push(node) } else { snk.entry(n).or_default().push(node) }
+            }
+        }
+    }
+    let mut nets = Vec::new();
+    for (name, sinks) in snk {
+        // 行き先があるのに出どころのピンがないネットは、セルの出力のポートを `bel_pin` が知らない（配線されずに残る）
+        let Some(sources) = drv.get(&name) else { bail!("ネット {name} の出どころのピンがない（bel_pin が知らないセルの出力か）") };
+        let is_clock = clock.contains(&name);
+        let forbid = forbid.remove(&name).unwrap_or_default();
+        nets.push(RouteNet { name, sources: sources.clone(), sinks, is_clock, forbid, lw: None });
+    }
+    if std::env::var_os("GOWIN_NO_LW").is_none() {
+        crate::lw::plan(arch, &mut nets, &iol_reset);
+    }
+    Ok(Nets { nets })
+}
+
+/// 配線結果を netnames の ROUTING 属性に書く（他の名前の ROUTING は空にする）。
+pub fn write_routing(arch: &Arch, json: &mut Value, nets: &[RouteNet], routes: &[NetRoute]) {
+    let m = json["modules"].as_object_mut().and_then(|o| o.values_mut().next()).unwrap();
+    let nn = m["netnames"].as_object_mut().unwrap();
+    for (_, v) in nn.iter_mut() {
+        if let Some(a) = v["attributes"].as_object_mut() {
+            a.insert("ROUTING".into(), Value::String(String::new()));
+            a.remove("SEG_WIRES_TO_ISOLATE");
+        }
+    }
+    for (net, r) in nets.iter().zip(routes) {
+        let mut s = String::new();
+        for &src in &r.used_sources {
+            s.push_str(&format!("{};;1;", arch.node_name(src)));
+        }
+        for &p in &r.pips {
+            s.push_str(&format!("{};{};1;", arch.node_name(arch.pips[p as usize].to), arch.pip_name(p)));
+        }
+        if let Some(a) = nn.get_mut(&net.name).and_then(|v| v["attributes"].as_object_mut()) {
+            a.insert("ROUTING".into(), Value::String(s));
+        }
+    }
+}

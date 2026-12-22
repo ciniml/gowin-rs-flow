@@ -1,0 +1,8 @@
+[project]
+name = "test_tristate"
+version = "0.1.0"
+[build]
+clock_type = "posedge"
+reset_type = "async_low"
+sources = ["src"]
+target = { type = "directory", path = "build/sv" }
