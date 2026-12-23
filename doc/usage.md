@@ -60,6 +60,8 @@ bodies, and the tool turns them into Gowin cells.
   Devices without SSRAM tiles (GW1NS-4) use FFs instead.
 - **Constant tables**: initialized read-only arrays become pROM or logic.
 - Memories with more read ports than the block has are duplicated.
+- **Reset**: inside `always_ff`, a variable (or bits of it) that `if_reset` does not assign keeps its value
+  during reset, as in SystemVerilog. It becomes an FF without a reset that is held while the reset is active.
 
 ## Command-line options of `build`
 
@@ -89,6 +91,4 @@ The other subcommands (`front`, `synth`, `pnr`, `sta`, `pack`, `check-route`) ru
 ## Known limitations
 
 - Families: GW1N-9C, GW2A-18/18C and GW1NS-4. No GW5A yet, and no PLLVR (GW1NS-4).
-- Veryl: struct constructor expressions are not supported yet (they stop with an error). Inside `always_ff`, a
-  variable (or bits of it) that `if_reset` does not assign keeps its value during reset, as in SystemVerilog.
 - SDC: only `create_clock`.

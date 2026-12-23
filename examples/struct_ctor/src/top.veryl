@@ -1,0 +1,46 @@
+/// Struct constructor expressions: nested structs, `..default`, signed members, a constant struct used as the
+/// reset value, and constructors in always_comb and always_ff.
+module Top (
+    i_clk  : input  clock   ,
+    i_rst_n: input  reset   ,
+    i_d    : input  logic   ,
+    o_led  : output logic<6>,
+) {
+    struct Inner {
+        x: logic<2>,
+        y: logic   ,
+    }
+    struct State {
+        tag  : logic<3>,
+        inner: Inner   ,
+        cnt  : logic<5>,
+        s    : i8      ,
+    }
+    const INIT: State = State'{tag: 3'b101, inner: Inner'{x: 2, y: 1}, cnt: 0, s: -3};
+
+    var st : State;
+    var cmb: State;
+
+    always_comb {
+        cmb = State'{
+            tag  : st.tag + {2'b0, i_d},
+            inner: Inner'{x: st.cnt[1:0], y: ~st.inner.y},
+            ..default(0)
+        };
+    }
+
+    always_ff {
+        if_reset {
+            st = INIT;
+        } else {
+            if i_d {
+                st = State'{tag: cmb.tag, inner: cmb.inner, cnt: st.cnt + 1, s: st.s - 1};
+            } else {
+                st.cnt = st.cnt + 2;
+                st.s   = st.s >>> 1;
+            }
+        }
+    }
+
+    assign o_led = {st.tag ^ cmb.tag, st.inner.y ^ st.s[7], st.inner.x ^ st.cnt[4:3]};
+}

@@ -68,8 +68,8 @@ def main():
     sv += [os.path.join(proj, f) for f in meta.get('sv_sources', [])]
     sv.append(RPLL_MODEL)  # gold では rPLL を普通のソースとして読んで展開する（下の lib の説明）
     alltxt = ''.join(open(p).read() for p in sv)
-    # 配列の localparam・break（for の）・function は Yosys の read_verilog が読めないので slang で読む
-    use_slang = re.search(r'localparam[^=]*\[[^]=]*\] *=', alltxt) is not None or re.search(r'\bbreak\s*;|\bfunction\b', alltxt) is not None
+    # 配列の localparam・break（for の）・function・構造体の代入パターン '{…} は Yosys の read_verilog が読めないので slang で読む
+    use_slang = re.search(r'localparam[^=]*\[[^]=]*\] *=', alltxt) is not None or re.search(r"\bbreak\s*;|\bfunction\b|'\{", alltxt) is not None
     # slang はトップを指定しないと、つながっていないインターフェースのポートを持つモジュールをトップにしようとして止まる
     read_sv = (f'read_slang --top {prefix}_{a.top} ' if use_slang else 'read_verilog -sv ') + ' '.join(sv)
     # Yosys の cells_sim.v から、モデルと同じ名前のモジュールを除く

@@ -27,9 +27,9 @@ for f in $(grep -v '^\s*$' "$PROJ/$PREFIX.f"); do
   i=$((i+1)); o="$T/${i}_$(basename "$f")"
   sed 's/parameter string /parameter /' "$f" > "$o"; SV="$SV $o"
 done
-# Yosys の read_verilog が読めない構文（unpacked 配列の localparam など）があれば、slang（yosys-slang）で読む
+# Yosys の read_verilog が読めない構文（unpacked 配列の localparam、構造体の代入パターン '{…} など）があれば、slang（yosys-slang）で読む
 READ_SV="read_verilog -sv $SV"; PLUGIN=""
-if grep -qE "localparam[^=]*\[[^]=]*\] *=" $SV; then
+if grep -qE "localparam[^=]*\[[^]=]*\] *=|'\{" $SV; then
   READ_SV="read_slang $SV"; PLUGIN="-m slang"
 fi
 # SV の IP（[metadata.gowin] sv_sources）は中身を調べず、プリミティブと同じく切り出す（中身は Yosys が合成する）

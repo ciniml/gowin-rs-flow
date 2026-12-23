@@ -1433,7 +1433,20 @@ impl<'a> Lowerer<'a> {
                 Ok(out)
             }
             Expression::ArrayLiteral(..) => unsupported("配列リテラル"),
-            Expression::StructConstructor(..) => unsupported("構造体の構築式"),
+            // メンバーは宣言の順（解析器が並べ、省略したメンバーは default の式）で、先頭が上位。
+            // 各メンバーの式はメンバーの幅を文脈にして評価する（SystemVerilog の代入パターンと同じ）
+            Expression::StructConstructor(ty, members, _) => {
+                let mut out = Value::default();
+                for (name, x) in members.iter().rev() {
+                    let mw = ty
+                        .get_member_type(*name)
+                        .and_then(|t| t.total_width())
+                        .ok_or_else(|| anyhow!("構造体の構築式: メンバー {name} の幅が不明"))?;
+                    let v = self.eval(sc, env, x, mw)?;
+                    out = out.concat(&v.resize(mw, false));
+                }
+                Ok(out)
+            }
         }
     }
 
