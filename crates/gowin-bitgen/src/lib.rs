@@ -26,6 +26,8 @@ pub struct Fuses {
     pub bits: Vec<Vec<u8>>,
     /// BSRAM の初期値の領域（初期値を持つ BSRAM がなければ空）。構成データの後ろに続けて書く。
     pub bsram_init: Vec<Vec<u8>>,
+    /// GW5A 系: 初期値を持つ BSRAM の列（`bsram_init` のブロックの順）。
+    pub bsram_cols: Vec<usize>,
 }
 
 impl Fuses {
@@ -446,7 +448,7 @@ pub fn pack(db: &ChipDb, pnr: &PnrNetlist) -> Result<Fuses> {
         db,
         locked: locked_3v3_banks(&pnr.partno),
         series,
-        fuses: Fuses { bits: vec![vec![0; db.dev.width()]; db.dev.height()], bsram_init: Vec::new() },
+        fuses: Fuses { bits: vec![vec![0; db.dev.width()]; db.dev.height()], bsram_init: Vec::new(), bsram_cols: Vec::new() },
         slices: BTreeMap::new(),
         banks: BTreeMap::new(),
     };
@@ -467,7 +469,12 @@ pub fn pack(db: &ChipDb, pnr: &PnrNetlist) -> Result<Fuses> {
     let mut init: Vec<&PlacedCell> = pnr.cells.iter().filter(|c| bsram::is_bsram(&c.typ) && bsram::has_init(c)).collect();
     if !init.is_empty() {
         init.sort_by_key(|c| (c.x, c.y));
-        p.fuses.bsram_init = bsram::init_map(db, &init)?;
+        if series == Series::Gw5a {
+            p.fuses.bsram_init = bsram::init_map_gw5a(db, &init)?;
+            p.fuses.bsram_cols = init.iter().map(|c| c.x).collect();
+        } else {
+            p.fuses.bsram_init = bsram::init_map(db, &init)?;
+        }
     }
     Ok(p.fuses)
 }
@@ -1350,7 +1357,7 @@ pub fn generate(db: &ChipDb, pnr_json: &serde_json::Value) -> Result<String> {
     if Series::of(&db.dev.family)? == Series::Gw5a {
         // GW5A 系は転置したビットマップを書く（`Bitstream_GW5A.write`）
         let t: Vec<Vec<u8>> = (0..f.bits[0].len()).map(|c| f.bits.iter().map(|r| r[c]).collect()).collect();
-        return Ok(bitstream::write_fs_gw5a(&t, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0, &[]));
+        return Ok(bitstream::write_fs_gw5a(&t, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0, &[], &f.bsram_init, &f.bsram_cols));
     }
     Ok(write_fs(&f.bits, &f.bsram_init, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0))
 }

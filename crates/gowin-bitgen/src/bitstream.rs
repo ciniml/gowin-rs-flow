@@ -29,8 +29,71 @@ pub fn write_fs(bitmap: &[Vec<u8>], bsram_init: &[Vec<u8>], hdr: &[Vec<u8>], ftr
 
 /// GW5A 系（`Bitstream_GW5A`）: `bitmap` は転置済み。フッターのチェックサムの前に 0x68 の行が入り、
 /// 構成データの後ろに追加のスロット（PLL・ADC。番号とビットマップ）を書く。
-pub fn write_fs_gw5a(bitmap: &[Vec<u8>], hdr: &[Vec<u8>], ftr: &[Vec<u8>], multiboot_addr: u32, slots: &[(u8, Vec<Vec<u8>>)]) -> String {
-    write_fs_impl(bitmap, &[], hdr, ftr, multiboot_addr, Some(slots))
+/// `bsram_init` は BSRAM の初期値（`bsram::init_map_gw5a` の行）、`bsram_cols` は初期値を持つ BSRAM の列（同じ順）。
+pub fn write_fs_gw5a(
+    bitmap: &[Vec<u8>],
+    hdr: &[Vec<u8>],
+    ftr: &[Vec<u8>],
+    multiboot_addr: u32,
+    slots: &[(u8, Vec<Vec<u8>>)],
+    bsram_init: &[Vec<u8>],
+    bsram_cols: &[usize],
+) -> String {
+    write_fs_impl(bitmap, &[], hdr, ftr, multiboot_addr, Some((slots, bsram_init, bsram_cols)))
+}
+
+/// `bslib.write_gw5_bsram_init_map`: 隣り合う BSRAM（3 列おき）の並びごとに、空の列の数とデータの行を書く。
+fn write_gw5a_bsram_init(out: &mut String, mut crcdat: Vec<u8>, init: &[Vec<u8>], cols: &[usize]) {
+    // 並びの最初の列 / 3 → ブロック数（Python の dict と同じく、最初に出た順）
+    let mut seqs: Vec<(usize, usize)> = Vec::new();
+    let mut last: i64 = -1;
+    let mut cur = 0;
+    for &c in cols {
+        if c as i64 == last {
+            continue;
+        }
+        if c as i64 - last != 3 {
+            let k = c / 3;
+            cur = seqs.iter().position(|(s, _)| *s == k).unwrap_or_else(|| {
+                seqs.push((k, 0));
+                seqs.len() - 1
+            });
+        }
+        seqs[cur].1 += 1;
+        last = c as i64;
+    }
+    let rows: Vec<Vec<u8>> = init.iter().map(|r| pack_bits(r.iter().copied())).collect();
+    let mut first = 0;
+    for (start, cnt) in seqs {
+        let put = |out: &mut String, crcdat: &mut Vec<u8>, ba: &[u8]| {
+            crcdat.extend_from_slice(ba);
+            bits(out, ba);
+        };
+        put(out, &mut crcdat, &[0x12, 0, 0, 0]);
+        out.push('\n');
+        put(out, &mut crcdat, &[0x70, 0, 0, (start + 1) as u8]);
+        put(out, &mut crcdat, &vec![0u8; start + 1]);
+        out.push('\n');
+        put(out, &mut crcdat, &[0x4e, 0x80, (cnt % 256) as u8, (cnt >> 8) as u8]);
+        out.push('\n');
+        for r in &rows[first..first + 256 * cnt] {
+            bits(out, r);
+            crcdat.extend_from_slice(r);
+            let crc = crc16_arc(&crcdat);
+            crcdat = vec![0xff; 6];
+            bits(out, &[(crc & 0xff) as u8, (crc >> 8) as u8]);
+            out.push_str(&"1".repeat(48));
+            out.push('\n');
+        }
+        first += 256 * cnt;
+        let end = [0xffu8; 18];
+        crcdat.extend_from_slice(&end);
+        bits(out, &end);
+        let crc = crc16_arc(&crcdat);
+        crcdat = Vec::new();
+        bits(out, &[(crc & 0xff) as u8, (crc >> 8) as u8]);
+        out.push('\n');
+    }
 }
 
 fn pack_bits(bits: impl IntoIterator<Item = u8>) -> Vec<u8> {
@@ -54,8 +117,9 @@ fn write_fs_impl(
     hdr: &[Vec<u8>],
     ftr: &[Vec<u8>],
     multiboot_addr: u32,
-    gw5a_slots: Option<&[(u8, Vec<Vec<u8>>)]>,
+    gw5a: Option<(&[(u8, Vec<Vec<u8>>)], &[Vec<u8>], &[usize])>,
 ) -> String {
+    let gw5a_slots = gw5a.map(|g| g.0);
     let h = bitmap.len() + bsram_init.len();
     let w = bitmap[0].len();
     // 左右反転した各行
@@ -141,6 +205,8 @@ fn write_fs_impl(
     }
     bits(&mut out, &ftr[0]);
     out.push('\n');
+    // スロットのあとの CRC の続き（BSRAM の初期値に引き継ぐ）
+    let mut crc_carry: Vec<u8> = Vec::new();
     if let Some(slots) = gw5a_slots.filter(|s| !s.is_empty()) {
         // `bslib.write_bitstream` の extra_slots
         let mut crcdat: Vec<u8> = Vec::new();
@@ -175,6 +241,12 @@ fn write_fs_impl(
             out.push_str(&"1".repeat(128));
             out.push('\n');
         }
+        crc_carry = crcdat;
+    }
+    if let Some((_, init, cols)) = gw5a
+        && !cols.is_empty()
+    {
+        write_gw5a_bsram_init(&mut out, crc_carry, init, cols);
     }
     for ba in &ftr[1..] {
         bits(&mut out, ba);
