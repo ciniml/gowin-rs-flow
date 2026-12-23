@@ -579,6 +579,37 @@ def fix_default_pips(path):
     i = src.rindex('endmodule')
     open(path, 'w').write(src[:i] + '\n'.join(out) + '\n' + src[i:])
 
+def fix_alonenode_pips(path):
+    """PIP のヒューズに alonenode のヒューズ（行き先がほかの入力につながっていないときに立てるもの）が重なると、立っている
+    ビットがどの入力の表とも一致しなくなり、gowin_unpack はその行き先を駆動元なしのままにする（GW2A の SEL7 と W242 など）。
+    駆動されていない行き先について、入力ごとに「PIP のヒューズ + その入力で立つ alonenode のヒューズ」を作り、ビットストリームと
+    ちょうど 1 つが一致すれば、その入力から駆動する。"""
+    src = open(path).read()
+    driven = set(re.findall(r'^assign\s+`?(\S+)\s*=', src, re.M))
+    used = set(re.findall(r'\bR\d+C\d+_\w+', src))
+    db = load_db()
+    from apycula import chipdb
+    from apycula.bslib import read_bitstream
+    tiles = chipdb.tile_bitmap(db, read_bitstream(a.fs)[0], empty=True)
+    out = []
+    for (r, c), tile in tiles.items():
+        td = db[r, c]
+        for dest, alone in td.alonenode.items():
+            srcs = td.pips.get(dest)
+            if not srcs:
+                continue
+            w = chipdb.wire2global(r + 1, c + 1, db, dest)
+            if w not in used or w in driven:
+                continue
+            allbits = set().union(*srcs.values(), *(b for _, b in alone))
+            on = {(y, x) for y, x in allbits if tile[y][x]}
+            hits = [k for k, bits in srcs.items()
+                    if bits | set().union(*(b for ks, b in alone if k not in ks)) == on]
+            if len(hits) == 1 and hits[0] not in ('VCC', 'VSS'):
+                out.append(f'assign {w} = {chipdb.wire2global(r + 1, c + 1, db, hits[0])};')
+    i = src.rindex('endmodule')
+    open(path, 'w').write(src[:i] + '\n'.join(out) + '\n' + src[i:])
+
 @functools.cache
 def node_aliases():
     """Apicula の nodes（タイルをまたいでつながっているワイヤ）: gowin_unpack のワイヤ名 → 同じノードのワイヤ名。
@@ -1027,6 +1058,7 @@ with tempfile.TemporaryDirectory() as td:
     fix_diff_ios(uv)
     add_io_ffs(uv)
     fix_default_pips(uv)
+    fix_alonenode_pips(uv)
     fix_lw(uv)
     fix_undriven(uv)
     cut_ffs(uv)
