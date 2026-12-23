@@ -18,7 +18,7 @@ fn permitted(s: Series) -> (f64, f64, f64, f64, f64) {
     match s {
         Series::Gw1n => (400., 600., 3.125, 1200., 400.),
         Series::Gw2a => (500., 625., 3.90625, 1250., 500.),
-        Series::Gw5a => unreachable!("GW5A の PLL は PLLA（rPLL ではない）"),
+        Series::Gw5a => (800., 1600., 6.25, 1600., 800.),
     }
 }
 
@@ -27,9 +27,20 @@ fn freq_r(s: Series) -> &'static [(f64, f64); 8] {
     match s {
         Series::Gw1n => &GW1N_FREQ_R,
         Series::Gw2a => &GW2A_FREQ_R,
-        Series::Gw5a => unreachable!("GW5A の PLL は PLLA（rPLL ではない）"),
+        Series::Gw5a => &GW5A_FREQ_R,
     }
 }
+
+const GW5A_FREQ_R: [(f64, f64); 8] = [
+    (3.24, 72300.0),
+    (4.79, 48900.0),
+    (9.22, 25400.0),
+    (17.09, 13700.0),
+    (34.08, 6870.0),
+    (68.05, 3440.0),
+    (136.1, 1720.0),
+    (270.95, 864.0),
+];
 
 const GW2A_FREQ_R: [(f64, f64); 8] = [
     (2.4, 69410.0),
@@ -63,7 +74,7 @@ fn coeffs(s: Series, fvco: f64) -> (f64, f64) {
             let k0 = (-28.938 + (837.407844 - (385.07 - fvco) * 0.9892).sqrt()) / 0.4846;
             0.1942 * k0 * k0 - 13.173 * k0 + 518.86
         }
-        Series::Gw5a => unreachable!("GW5A の PLL は PLLA（rPLL ではない）"),
+        Series::Gw5a => return (if fvco >= 1400.0 { 240.0 } else { 120.0 }, 4.725e-11),
     };
     (k1, 6.69244e-11)
 }
@@ -203,6 +214,121 @@ pub fn attrvals(db: &ChipDb, series: Series, parms: &BTreeMap<String, String>) -
         ("RSTEN", V::S("ENABLE")),
         ("VCOBIAS_EN_D", V::S("ENABLE")),
         ("VCOBIAS_EN_U", V::S("ENABLE")),
+    ] {
+        set(a, v)?;
+    }
+    Ok(av)
+}
+
+/// GW5A 系の PLLA の機能番号の集合（`GW5A.get_pll_attrvals`。パラメータは `A_` を付けずに引く）。
+pub fn attrvals_plla(db: &ChipDb, parms: &BTreeMap<String, String>) -> Result<HashSet<i64>> {
+    let permitted = permitted(Series::Gw5a);
+    let mut av = HashSet::new();
+    let mut set = |a: &str, v: V| -> Result<()> {
+        match v {
+            V::S(s) => db.add_attr_val("PLL", "pll", a, s, &mut av),
+            V::N(n) => db.add_attr_num("PLL", "pll", a, n, &mut av),
+        }
+    };
+    let get = |k: &str, d: &'static str| parms.get(k).map(String::as_str).unwrap_or(d);
+    let num = |k: &str, d: i64| -> Result<i64> { parms.get(k).map(|v| bin(v)).unwrap_or(Ok(d)) };
+
+    let fclkin: f64 = get("FCLKIN", "100.00").trim().parse().map_err(|_| anyhow!("FCLKIN が数でない"))?;
+    if !(3.0..=permitted.0).contains(&fclkin) {
+        bail!("FCLKIN {fclkin} MHz が 3〜{} MHz の外", permitted.0);
+    }
+    set("A_CLKOUT0_EN", V::S(get("CLKOUT0_EN", "TRUE")))?;
+    for i in 1..7 {
+        set(&format!("A_CLKOUT{i}_EN"), V::S(get(&format!("CLKOUT{i}_EN"), "FALSE")))?;
+    }
+    for i in 0..7 {
+        set(&format!("A_DYN_PE{i}_SEL"), V::S(get(&format!("DYN_PE{i}_SEL"), "FALSE")))?;
+    }
+    for i in 0..7 {
+        set(&format!("A_DE{i}_EN"), V::S(get(&format!("DE{i}_EN"), "FALSE")))?;
+    }
+    if get("CLKFB_SEL", "INTERNAL") == "INTERNAL" {
+        set("A_CLKFB_SEL", V::S("CLKFB2"))?;
+    }
+    let fbdiv = num("FBDIV_SEL", 1)?;
+    set("A_FBDIV_SEL", V::N(fbdiv))?;
+    let idiv = num("IDIV_SEL", 1)?;
+    set("A_IDIV_SEL", V::N(idiv))?;
+    set("A_ODIV0_SEL", V::N(num("ODIV0_SEL", 8)?))?;
+    set("A_ODIV0_FRAC_SEL", V::N(num("ODIV0_FRAC_SEL", 0)?))?;
+    for i in 1..7 {
+        set(&format!("A_ODIV{i}_SEL"), V::N(num(&format!("ODIV{i}_SEL"), 8)?))?;
+    }
+    let mdiv = num("MDIV_SEL", 8)?;
+    set("A_MDIV_SEL", V::N(mdiv))?;
+    set("A_MDIV_FRAC_SEL", V::N(num("MDIV_FRAC_SEL", 0)?))?;
+    for i in 0..4 {
+        set(&format!("A_CLKOUT{i}_DT_DIR"), V::N(num(&format!("CLKOUT{i}_DT_DIR"), 1)?))?;
+    }
+    for i in 0..4 {
+        set(&format!("A_CLKOUT{i}_DT_STEP"), V::N(num(&format!("CLKOUT{i}_DT_STEP"), 0)?))?;
+    }
+    // A_BYPASS は CLKIN を選ぶ。なければ VCO か分周器（表の行はない）
+    for i in 0..7 {
+        let v = num(&format!("CLK{i}_IN_SEL"), 0)?;
+        let src = if i == 4 {
+            match v {
+                0b10 => Some("A_BYPASS"),
+                0b01 => Some("CASCADE"),
+                _ => None,
+            }
+        } else if v == 1 {
+            Some("A_BYPASS")
+        } else {
+            None
+        };
+        if let Some(s) = src {
+            set(&format!("A_CLK{i}_IN_SEL"), V::S(s))?;
+        }
+    }
+    for i in 0..7 {
+        if num(&format!("CLK{i}_OUT_SEL"), 0)? == 1 {
+            set(&format!("A_CLK{i}_OUT_SEL"), V::S("A_BYPASS"))?;
+        }
+    }
+    for i in 0..7 {
+        set(&format!("A_CLKOUT{i}_PE_COARSE"), V::N(num(&format!("CLKOUT{i}_PE_COARSE"), 0)?))?;
+    }
+    for i in 0..7 {
+        set(&format!("A_CLKOUT{i}_PE_FINE"), V::N(num(&format!("CLKOUT{i}_PE_FINE"), 0)?))?;
+    }
+    // 静的な設定だけ
+    for (a, v) in [("A_DYN_DPA_EN", "FALSE"), ("A_DYN_ICP_SEL", "FALSE"), ("A_DYN_LPF_SEL", "FALSE"), ("A_LPF_CAP_SEL", "0"), ("A_SSC_EN", "0")] {
+        set(a, V::S(v))?;
+    }
+    // 内部の帰還だけ
+    let fref = fclkin / idiv as f64;
+    let fvco = fref * fbdiv as f64 * mdiv as f64;
+    let (mut fclkin_idx, icp, r_idx) = pump(Series::Gw5a, fref, fvco);
+    set("KVCO", V::N(fclkin_idx / 16))?;
+    if fvco > 1400.0 {
+        fclkin_idx += 1;
+    }
+    set("A_ICP_SEL", V::N(icp))?;
+    if let Some(r) = r_idx {
+        set("A_LPF_RES_SEL", V::S(&format!("R{r}")))?;
+    }
+    set("FLDCOUNT", V::N(fclkin_idx))?;
+    set("A_RESET_I_EN", V::S(get("RESET_I_EN", "FALSE")))?;
+    set("A_RESET_O_EN", V::S(get("RESET_O_EN", "FALSE")))?;
+    for (a, v) in [
+        ("A_RESET_EN", V::S("TRUE")),
+        ("PWDEN", V::S("ENABLE")),
+        ("PDN", V::S("ENABLE")),
+        ("PLOCK", V::S("ENABLE")),
+        ("FLOCK", V::S("ENABLE")),
+        ("FLTOP", V::S("ENABLE")),
+        ("A_GMC_SEL", V::N(15)),
+        ("A_CLKIN_SEL", V::S("CLKIN0")),
+        ("A_VR_EN", V::S("DISABLE")),
+        ("A_SSC_EN", V::S("FALSE")),
+        ("A_CLKFBOUT_PE_COARSE", V::N(0)),
+        ("A_CLKFBOUT_PE_FINE", V::N(0)),
     ] {
         set(a, v)?;
     }

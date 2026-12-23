@@ -101,6 +101,8 @@ pub struct Device {
     pub io_cfg: Vec<String>,
     /// 兼用ピンの機能（`io_cfg` の値）。
     pub io_cfg_fns: HashMap<String, Vec<String>>,
+    /// GW5A 系の PLLA の追加スロットの番号（`extra_func[(row, col)]['pll']['slot_idx']`）。
+    pub pll_slots: HashMap<(u32, u32), u8>,
     /// 角のタイルをどの辺の IO として扱うか。
     pub corner_tiles_io: HashMap<(u32, u32), String>,
     /// 常につながっているワイヤの組（グローバルクロックなど）。(名前, [(row, col, wire)])

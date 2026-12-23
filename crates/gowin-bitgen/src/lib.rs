@@ -29,6 +29,8 @@ pub struct Fuses {
     pub bsram_init: Vec<Vec<u8>>,
     /// GW5A 系: 初期値を持つ BSRAM の列（`bsram_init` のブロックの順）。
     pub bsram_cols: Vec<usize>,
+    /// GW5A 系の追加スロット（番号, 8 × 35 のビットマップ）。PLLA が使う。
+    pub slots: Vec<(u8, Vec<Vec<u8>>)>,
 }
 
 impl Fuses {
@@ -449,7 +451,7 @@ pub fn pack(db: &ChipDb, pnr: &PnrNetlist) -> Result<Fuses> {
         db,
         locked: locked_3v3_banks(&pnr.partno),
         series,
-        fuses: Fuses { bits: vec![vec![0; db.dev.width()]; db.dev.height()], bsram_init: Vec::new(), bsram_cols: Vec::new() },
+        fuses: Fuses { bits: vec![vec![0; db.dev.width()]; db.dev.height()], bsram_init: Vec::new(), bsram_cols: Vec::new(), slots: Vec::new() },
         slices: BTreeMap::new(),
         banks: BTreeMap::new(),
     };
@@ -745,6 +747,25 @@ impl Packer<'_> {
                 db.add_attr_val("OSC", "osc", "MCLKCIB_EN", "ENABLE", &mut av)?;
                 let b = db.shortval_fuses(db.dev.ttyp(c.x, c.y), &av, "OSC")?;
                 self.fuses.set(db, c.x, c.y, b);
+            }
+            // GW5A 系の PLL。ヒューズはタイルではなく追加スロットにある（`GW5A.common_pll_handler`）
+            "PLLA" if self.series == Series::Gw5a => {
+                let av = pll::attrvals_plla(self.db, &c.params)?;
+                let idx = *self
+                    .db
+                    .dev
+                    .pll_slots
+                    .get(&(c.y as u32, c.x as u32))
+                    .ok_or_else(|| anyhow!("X{}Y{} に PLLA のスロットがない", c.x, c.y))?;
+                let bits = self.db.shortval_fuses(1024, &av, "PLL")?;
+                if !bits.is_empty() {
+                    let mut bm = vec![vec![0u8; 35]; 8];
+                    for &(r, col) in &bits {
+                        bm[r as usize][col as usize] = 1;
+                    }
+                    self.fuses.slots.retain(|(i, _)| *i != idx);
+                    self.fuses.slots.push((idx, bm));
+                }
             }
             "rPLL" => {
                 if self.series == Series::Gw5a {
@@ -1392,7 +1413,7 @@ pub fn generate(db: &ChipDb, pnr_json: &serde_json::Value) -> Result<String> {
     if Series::of(&db.dev.family)? == Series::Gw5a {
         // GW5A 系は転置したビットマップを書く（`Bitstream_GW5A.write`）
         let t: Vec<Vec<u8>> = (0..f.bits[0].len()).map(|c| f.bits.iter().map(|r| r[c]).collect()).collect();
-        return Ok(bitstream::write_fs_gw5a(&t, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0, &[], &f.bsram_init, &f.bsram_cols));
+        return Ok(bitstream::write_fs_gw5a(&t, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0, &f.slots, &f.bsram_init, &f.bsram_cols));
     }
     Ok(write_fs(&f.bits, &f.bsram_init, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0))
 }

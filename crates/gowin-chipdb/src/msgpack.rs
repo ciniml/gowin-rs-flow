@@ -193,6 +193,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     let mut gsr_wire = None;
     let mut jtag = None;
     let mut disabled_pll = Vec::new();
+    let mut pll_slots = HashMap::new();
     for (k, f) in map(get(top, "extra_func")?)? {
         let k = arr(k)?;
         let Value::Map(fm) = f else { continue };
@@ -200,6 +201,11 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
             && d.iter().any(|(n, _)| str(n).is_ok_and(|n| n == "PLL"))
         {
             disabled_pll.push((int(&k[0])? as u32, int(&k[1])? as u32));
+        }
+        if let Ok(Value::Map(pm)) = get(fm, "pll")
+            && let Ok(i) = get(pm, "slot_idx")
+        {
+            pll_slots.insert((int(&k[0])? as u32, int(&k[1])? as u32), int(i)? as u8);
         }
         if let Ok(g) = get(fm, "gsr") {
             gsr_wire = Some(((int(&k[0])? as u32, int(&k[1])? as u32), str(get(map(g)?, "wire")?)?.to_string()));
@@ -248,6 +254,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
         hclk_pips,
         io_cfg,
         io_cfg_fns,
+        pll_slots,
         corner_tiles_io,
         nodes,
         tile_types,
