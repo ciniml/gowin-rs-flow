@@ -8,6 +8,7 @@
 mod bitstream;
 mod bsram;
 mod dsp;
+mod dsp5;
 mod iologic;
 mod netlist;
 mod pll;
@@ -716,6 +717,22 @@ impl Packer<'_> {
             "BUFG" => {}
             // nextpnr の GW5A の出力にある設定ピンの指定（gowin_pack も、オプションとの食い違いを調べるだけ）
             "PINCFG" => {}
+            // GW5A 系の内蔵発振器（`GW5A.get_OSCA_fuses`）
+            "OSCA" if self.series == Series::Gw5a => {
+                let div = match c.params.get("FREQ_DIV") {
+                    Some(v) => i64::from_str_radix(v, 2).map_err(|_| anyhow!("FREQ_DIV が 2 進数でない: {v}"))?,
+                    None => 100,
+                };
+                if div % 2 == 1 {
+                    bail!("OSCA の分周比 FREQ_DIV は偶数でないといけない（{div}）");
+                }
+                let db = self.db;
+                let mut av = HashSet::new();
+                db.add_attr_num("OSC", "osc", "MCLKCIB", div, &mut av)?;
+                db.add_attr_val("OSC", "osc", "MCLKCIB_EN", "ENABLE", &mut av)?;
+                let b = db.shortval_fuses(db.dev.ttyp(c.x, c.y), &av, "OSC")?;
+                self.fuses.set(db, c.x, c.y, b);
+            }
             "rPLL" => {
                 if self.series == Series::Gw5a {
                     bail!("GW5A に rPLL はない（PLLA を使う）");
@@ -738,6 +755,11 @@ impl Packer<'_> {
                         let b = self.db.shortval_fuses(ttyp, &av, &table)?;
                         self.fuses.set(self.db, x, y, b);
                     }
+                }
+            }
+            _ if self.series == Series::Gw5a && dsp5::is_dsp5(t) => {
+                for (x, y, b) in dsp5::fuses(self.db, c)? {
+                    self.fuses.set(self.db, x, y, b);
                 }
             }
             _ if dsp::is_dsp(t) => {
