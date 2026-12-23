@@ -94,6 +94,17 @@ LUT は論理の LUT だけの数で、FF の前の素通しの LUT と、SSRAM 
 | `mul36_hw`: DSP の 36 ビットの乗算器 | GW1NR-9（Tang Nano 9K） | 462 | 26 | 322 | MULT36X36 2、MULTALU36X18 4 | 95.5 MHz |
 | `sha256_tp20k`: 1 サイクルに SHA-256 の 1 ラウンド | GW2A-18（Tang Primer 20K） | 2323 | 646 | 1845 | | 101.2 MHz |
 
+ほかのリポジトリの大きめの設計 2 つを、手元のコピーで作った結果です（2026-12-22）。どちらも、できたビットストリームが
+合成後のネットリストと等価なことを `scripts/equiv_unpack.py` で確かめています。
+
+| 設計 | デバイス（ボード） | LUT | ALU | FF | BSRAM・DSP・SSRAM | 最大周波数 |
+|---|---|---|---|---|---|---|
+| [cpu_riscv_veryl](https://github.com/ciniml/cpu_riscv_veryl): DDR3・microSD・Ethernet を使う RV32IMAC の CPU と SoC | GW2A-18（Tang Primer 20K） | 15525 | 1220 | 8566 | SDPB 27、SDPX9B 3、MULT36X36 1、SSRAM 48 | CPU のクロック 35.4 MHz |
+| [ethernet_hub75](https://github.com/ciniml/fpga_samples/tree/main/eda/ethernet_hub75): RMII のイーサネットで UDP のフレームを受けて HUB75 の LED パネルに出す | GW2A-18（Tang Primer 20K） | 3118 | 314 | 1556 | SDPB 44、SSRAM 34 | sys_clk 87.5 MHz、rx_clk 122.0 MHz |
+
+CPU は、実機で OpenSBI と Linux 5.15 がログインのプロンプトまで起動します。本ツールで通すために、上位を Veryl で
+書き直しています（元は SystemVerilog）。ethernet_hub75 は、まだ実機では動かしていません。
+
 ## 検証
 
 各段の結果を、それとは独立した基準と比べています:

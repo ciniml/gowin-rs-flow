@@ -95,6 +95,17 @@ excluded. The fmax figures are this tool's own timing analysis, and they change 
 | `mul36_hw`: 36-bit DSP multipliers | GW1NR-9 (Tang Nano 9K) | 462 | 26 | 322 | MULT36X36 2, MULTALU36X18 4 | 95.5 MHz |
 | `sha256_tp20k`: one SHA-256 round per cycle | GW2A-18 (Tang Primer 20K) | 2323 | 646 | 1845 | | 101.2 MHz |
 
+Two larger designs from other repositories, built from local copies (2026-12-22). Both builds were proven
+equivalent to their synthesized netlists with `scripts/equiv_unpack.py`:
+
+| Design | Device (board) | LUT | ALU | FF | BSRAM / DSP / SSRAM | fmax |
+|---|---|---|---|---|---|---|
+| [cpu_riscv_veryl](https://github.com/ciniml/cpu_riscv_veryl): RV32IMAC CPU and SoC with DDR3, microSD and Ethernet | GW2A-18 (Tang Primer 20K) | 15525 | 1220 | 8566 | SDPB 27, SDPX9B 3, MULT36X36 1, SSRAM 48 | CPU clock 35.4 MHz |
+| [ethernet_hub75](https://github.com/ciniml/fpga_samples/tree/main/eda/ethernet_hub75): UDP frames over RMII Ethernet to HUB75 LED panels | GW2A-18 (Tang Primer 20K) | 3118 | 314 | 1556 | SDPB 44, SSRAM 34 | sys_clk 87.5 MHz, rx_clk 122.0 MHz |
+
+The CPU boots OpenSBI and Linux 5.15 to the login prompt on the board. For this tool, its top level was
+rewritten in Veryl (the original is SystemVerilog). ethernet_hub75 has not been run on hardware yet.
+
 ## Verification
 
 Each stage is checked against an independent reference:
