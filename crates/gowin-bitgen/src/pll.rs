@@ -18,6 +18,7 @@ fn permitted(s: Series) -> (f64, f64, f64, f64, f64) {
     match s {
         Series::Gw1n => (400., 600., 3.125, 1200., 400.),
         Series::Gw2a => (500., 625., 3.90625, 1250., 500.),
+        Series::Gw5a => unreachable!("GW5A の PLL は PLLA（rPLL ではない）"),
     }
 }
 
@@ -26,6 +27,7 @@ fn freq_r(s: Series) -> &'static [(f64, f64); 8] {
     match s {
         Series::Gw1n => &GW1N_FREQ_R,
         Series::Gw2a => &GW2A_FREQ_R,
+        Series::Gw5a => unreachable!("GW5A の PLL は PLLA（rPLL ではない）"),
     }
 }
 
@@ -61,6 +63,7 @@ fn coeffs(s: Series, fvco: f64) -> (f64, f64) {
             let k0 = (-28.938 + (837.407844 - (385.07 - fvco) * 0.9892).sqrt()) / 0.4846;
             0.1942 * k0 * k0 - 13.173 * k0 + 518.86
         }
+        Series::Gw5a => unreachable!("GW5A の PLL は PLLA（rPLL ではない）"),
     };
     (k1, 6.69244e-11)
 }

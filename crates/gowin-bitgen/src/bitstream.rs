@@ -24,6 +24,38 @@ fn bits(out: &mut String, bytes: &[u8]) {
 /// `bitmap[row][col]`（0/1、行数 = デバイスの高さ、列数 = 幅）を `.fs` の文字列にする。
 /// `bsram_init`（BSRAM の初期値、同じ列数）はその後ろのフレームとして書く。チェックサムは `bitmap` だけで計算する。
 pub fn write_fs(bitmap: &[Vec<u8>], bsram_init: &[Vec<u8>], hdr: &[Vec<u8>], ftr: &[Vec<u8>], multiboot_addr: u32) -> String {
+    write_fs_impl(bitmap, bsram_init, hdr, ftr, multiboot_addr, None)
+}
+
+/// GW5A 系（`Bitstream_GW5A`）: `bitmap` は転置済み。フッターのチェックサムの前に 0x68 の行が入り、
+/// 構成データの後ろに追加のスロット（PLL・ADC。番号とビットマップ）を書く。
+pub fn write_fs_gw5a(bitmap: &[Vec<u8>], hdr: &[Vec<u8>], ftr: &[Vec<u8>], multiboot_addr: u32, slots: &[(u8, Vec<Vec<u8>>)]) -> String {
+    write_fs_impl(bitmap, &[], hdr, ftr, multiboot_addr, Some(slots))
+}
+
+fn pack_bits(bits: impl IntoIterator<Item = u8>) -> Vec<u8> {
+    let mut v = Vec::new();
+    let (mut byte, mut cnt) = (0u8, 0);
+    for b in bits {
+        byte = (byte << 1) | b;
+        cnt += 1;
+        if cnt == 8 {
+            v.push(byte);
+            byte = 0;
+            cnt = 0;
+        }
+    }
+    v
+}
+
+fn write_fs_impl(
+    bitmap: &[Vec<u8>],
+    bsram_init: &[Vec<u8>],
+    hdr: &[Vec<u8>],
+    ftr: &[Vec<u8>],
+    multiboot_addr: u32,
+    gw5a_slots: Option<&[(u8, Vec<Vec<u8>>)]>,
+) -> String {
     let h = bitmap.len() + bsram_init.len();
     let w = bitmap[0].len();
     // 左右反転した各行
@@ -52,6 +84,9 @@ pub fn write_fs(bitmap: &[Vec<u8>], bsram_init: &[Vec<u8>], hdr: &[Vec<u8>], ftr
     let mut hdr: Vec<Vec<u8>> = hdr.to_vec();
     let mut ftr: Vec<Vec<u8>> = ftr.to_vec();
     ftr[1] = ((0x0Au64 << 56) | checksum as u64).to_be_bytes().to_vec();
+    if gw5a_slots.is_some() {
+        ftr.insert(1, vec![0x68, 0, 0, 0, 0, 0, 0, 0]);
+    }
     // SPI フラッシュ上の次のビットストリームの番地（マルチブート）
     if let Some(cmd) = hdr.iter_mut().find(|c| c.first() == Some(&0xd2)) {
         cmd[4..8].copy_from_slice(&multiboot_addr.to_be_bytes());
@@ -106,6 +141,41 @@ pub fn write_fs(bitmap: &[Vec<u8>], bsram_init: &[Vec<u8>], hdr: &[Vec<u8>], ftr
     }
     bits(&mut out, &ftr[0]);
     out.push('\n');
+    if let Some(slots) = gw5a_slots.filter(|s| !s.is_empty()) {
+        // `bslib.write_bitstream` の extra_slots
+        let mut crcdat: Vec<u8> = Vec::new();
+        let pre = [0x6a, 0, 0, 0, 0, 0, 0, 0xff];
+        crcdat.extend_from_slice(&pre);
+        bits(&mut out, &pre);
+        out.push('\n');
+        let pre2 = [0x6d, 0, 0, 0];
+        crcdat.extend_from_slice(&pre2);
+        bits(&mut out, &pre2);
+        bits(&mut out, &[0xff; 16]);
+        out.push('\n');
+        for (idx, bm) in slots {
+            let h = [0x6a, 0, 0, 0, 0, 0, 0, *idx];
+            crcdat.extend_from_slice(&h);
+            bits(&mut out, &h);
+            out.push('\n');
+            let (rows, cols) = (bm.len(), bm[0].len());
+            let h2 = [0x6b, 0x80, 0, ((rows * cols) / 8) as u8];
+            crcdat.extend_from_slice(&h2);
+            bits(&mut out, &h2);
+            // 転置して左右反転し、行ごとにバイトにする
+            for c in (0..cols).map(|c| c) {
+                let row: Vec<u8> = (0..rows).rev().map(|r| bm[r][c]).collect();
+                let ba = pack_bits(row);
+                crcdat.extend_from_slice(&ba);
+                bits(&mut out, &ba);
+            }
+            let crc = crc16_arc(&crcdat);
+            crcdat = vec![0xff; 2];
+            bits(&mut out, &[(crc & 0xff) as u8, (crc >> 8) as u8]);
+            out.push_str(&"1".repeat(128));
+            out.push('\n');
+        }
+    }
     for ba in &ftr[1..] {
         bits(&mut out, ba);
         out.push('\n');

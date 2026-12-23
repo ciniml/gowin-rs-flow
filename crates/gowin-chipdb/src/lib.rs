@@ -46,6 +46,8 @@ pub struct Bel {
     pub is_diff: bool,
     pub is_true_lvds: bool,
     pub is_diff_p: bool,
+    /// ヒューズを置くタイルのずれ（行, 列）。GW5A 系の IOB。
+    pub fuse_cell_offset: Option<(i64, i64)>,
 }
 
 #[derive(Debug, Default)]
@@ -97,6 +99,8 @@ pub struct Device {
     pub hclk_pips: HashMap<(u32, u32), PipTable>,
     /// 全 IO の位置名（`IOT2A` など）。未使用 IO の設定に使う。
     pub io_cfg: Vec<String>,
+    /// 兼用ピンの機能（`io_cfg` の値）。
+    pub io_cfg_fns: HashMap<String, Vec<String>>,
     /// 角のタイルをどの辺の IO として扱うか。
     pub corner_tiles_io: HashMap<(u32, u32), String>,
     /// 常につながっているワイヤの組（グローバルクロックなど）。(名前, [(row, col, wire)])

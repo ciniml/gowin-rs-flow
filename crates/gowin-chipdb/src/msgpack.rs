@@ -90,6 +90,16 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     }
 
     let io_cfg = map(get(top, "io_cfg")?)?.iter().map(|(k, _)| Ok(str(k)?.to_string())).collect::<Result<_>>()?;
+    // 兼用ピンの機能（GCLKT_15・TDO・RDWR など）
+    let mut io_cfg_fns = HashMap::new();
+    for (k, v) in map(get(top, "io_cfg")?)? {
+        let fns = match v {
+            Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+            Value::Map(m) => m.iter().filter_map(|(x, _)| x.as_str().map(|s| s.to_string())).collect(),
+            _ => Vec::new(),
+        };
+        io_cfg_fns.insert(str(k)?.to_string(), fns);
+    }
 
     let mut corner_tiles_io = HashMap::new();
     for (k, e) in map(get(top, "corner_tiles_io")?)? {
@@ -237,6 +247,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
         const_fuses,
         hclk_pips,
         io_cfg,
+        io_cfg_fns,
         corner_tiles_io,
         nodes,
         tile_types,
@@ -312,7 +323,20 @@ fn bel(v: &Value) -> Result<Bel> {
         portmap.insert(str(k)?.to_string(), w);
     }
     let flag = |k: &str| m.iter().find(|(n, _)| n.as_str() == Some(k)).and_then(|(_, v)| v.as_bool()).unwrap_or(false);
-    Ok(Bel { flags, modes, portmap, is_diff: flag("is_diff"), is_true_lvds: flag("is_true_lvds"), is_diff_p: flag("is_diff_p") })
+    // ヒューズを置くタイルのずれ（行, 列）。GW5A 系の IOB は A・B でヒューズのタイルが違う
+    let fuse_cell_offset = match m.iter().find(|(n, _)| n.as_str() == Some("fuse_cell_offset")).map(|(_, v)| v) {
+        Some(Value::Array(a)) if a.len() == 2 => Some((int(&a[0])?, int(&a[1])?)),
+        _ => None,
+    };
+    Ok(Bel {
+        flags,
+        modes,
+        portmap,
+        is_diff: flag("is_diff"),
+        is_true_lvds: flag("is_true_lvds"),
+        is_diff_p: flag("is_diff_p"),
+        fuse_cell_offset,
+    })
 }
 
 fn pips(v: &Value) -> Result<PipTable> {

@@ -22,6 +22,8 @@ pub struct PlacedCell {
     pub x: usize,
     pub y: usize,
     pub idx: String,
+    /// 出力 O のネットが HCLK_GCLK を通る（GW5A-25A の、クロックのピンと対になる IO の扱いに使う）。
+    pub o_via_hclk_gclk: bool,
 }
 
 impl PlacedCell {
@@ -82,6 +84,13 @@ impl PnrNetlist {
                 const_bits.extend(b.iter().filter_map(|v| v.as_i64()));
             }
         }
+        // 配線に HCLK_GCLK を含むネットのビット
+        let mut hclk_gclk_bits: HashSet<i64> = HashSet::new();
+        for net in m["netnames"].as_object().into_iter().flat_map(|o| o.values()) {
+            if net["attributes"]["ROUTING"].as_str().is_some_and(|r| r.contains("HCLK_GCLK")) {
+                hclk_gclk_bits.extend(net["bits"].as_array().into_iter().flatten().filter_map(|v| v.as_i64()));
+            }
+        }
         let mut cells = Vec::new();
         let mut later = Vec::new();
         for (name, c) in m["cells"].as_object().ok_or_else(|| anyhow!("cells がない"))? {
@@ -113,6 +122,7 @@ impl PnrNetlist {
                 x: g[1].parse()?,
                 y: g[2].parse()?,
                 idx: g[3].to_string(),
+                o_via_hclk_gclk: c["connections"]["O"].as_array().is_some_and(|b| b.iter().filter_map(|v| v.as_i64()).any(|b| hclk_gclk_bits.contains(&b))),
                 attrs,
                 const_ports,
                 ports: c["connections"].as_object().map(|o| o.iter().filter(|(_, v)| !v[0].is_null()).map(|(k, _)| k.clone()).collect()).unwrap_or_default(),

@@ -289,6 +289,7 @@ fn clkdiv_modes(series: Series) -> &'static [&'static str] {
     match series {
         Series::Gw1n => &["2", "3.5", "4", "5", "8"],
         Series::Gw2a => &["2", "3.5", "4", "5"],
+        Series::Gw5a => &["1", "2", "3", "3.5", "4", "5", "6", "7", "8"],
     }
 }
 

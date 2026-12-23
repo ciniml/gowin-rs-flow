@@ -152,12 +152,43 @@ const GW1N_CFG_TTYPES: &[u32] = &[50, 51];
 /// GW2A 系の値（`GW2A` クラス）。
 const GW2A_GSR_TTYPES: &[u32] = &[1, 83];
 const GW2A_CFG_TTYPES: &[u32] = &[1, 51];
+/// GW5A-25A の値（`GW5A_25A` クラス）。
+const GW5A_GSR_TTYPES: &[u32] = &[49, 83];
+const GW5A_CFG_TTYPES: &[u32] = &[49, 51];
+
+/// GW5A 系の IO の既定値（`GW5A.__init__`）。
+const GW5A_DEFAULT_IBUF_ATTRS: &[(&str, &str)] = &[
+    ("PADDI", "PADDI"), ("HYSTERESIS", "NONE"), ("PULLMODE", "UP"), ("SLEWRATE", "SLOW"),
+    ("DRIVE", "0"), ("CLAMP", "OFF"), ("OPENDRAIN", "OFF"), ("DIFFRESISTOR", "OFF"),
+    ("VREF", "OFF"), ("LVDS_OUT", "OFF"), ("PULL_STRENGTH", "MEDIUM"),
+];
+const GW5A_DEFAULT_OBUF_ATTRS: &[(&str, &str)] = &[
+    ("ODMUX_1", "1"), ("PULLMODE", "UP"), ("SLEWRATE", "FAST"),
+    ("DRIVE", "8"), ("HYSTERESIS", "NONE"), ("CLAMP", "OFF"),
+    ("SINGLERESISTOR", "OFF"), ("LVDS_OUT", "OFF"), ("DDR_DYNTERM", "NA"),
+    ("TO", "INV"), ("OPENDRAIN", "OFF"), ("PULL_STRENGTH", "MEDIUM"), ("IOB_UNKNOWN51", "TRIMUX"),
+];
+const GW5A_DEFAULT_TBUF_ATTRS: &[(&str, &str)] = &[
+    ("ODMUX_1", "UNKNOWN"), ("PULLMODE", "UP"), ("SLEWRATE", "FAST"),
+    ("DRIVE", "8"), ("HYSTERESIS", "NONE"), ("CLAMP", "OFF"),
+    ("SINGLERESISTOR", "OFF"), ("LVDS_OUT", "OFF"), ("DDR_DYNTERM", "NA"),
+    ("TO", "INV"), ("PERSISTENT", "OFF"), ("ODMUX", "TRIMUX"), ("OPENDRAIN", "OFF"),
+    ("PULL_STRENGTH", "MEDIUM"), ("IOB_UNKNOWN51", "TRIMUX"),
+];
+const GW5A_DEFAULT_IOBUF_ATTRS: &[(&str, &str)] = &[
+    ("PULLMODE", "UP"), ("SLEWRATE", "FAST"),
+    ("DRIVE", "8"), ("HYSTERESIS", "NONE"), ("CLAMP", "OFF"), ("DIFFRESISTOR", "OFF"),
+    ("SINGLERESISTOR", "OFF"), ("LVDS_OUT", "OFF"), ("DDR_DYNTERM", "NA"),
+    ("PERSISTENT", "OFF"), ("ODMUX", "TRIMUX"), ("PADDI", "PADDI"), ("OPENDRAIN", "OFF"),
+    ("PULL_STRENGTH", "MEDIUM"), ("IOB_UNKNOWN51", "TRIMUX"),
+];
 
 /// ファミリ（GW1N 系・GW2A 系）で違うところ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Series {
     Gw1n,
     Gw2a,
+    Gw5a,
 }
 
 impl Series {
@@ -166,8 +197,10 @@ impl Series {
             Ok(Series::Gw1n)
         } else if family.starts_with("GW2A") {
             Ok(Series::Gw2a)
+        } else if family == "GW5A-25A" {
+            Ok(Series::Gw5a)
         } else {
-            bail!("今は GW1N 系と GW2A 系だけに対応（{family}）")
+            bail!("今は GW1N 系、GW2A 系、GW5A-25A だけに対応（{family}）")
         }
     }
 
@@ -175,6 +208,7 @@ impl Series {
         match self {
             Series::Gw1n => GW1N_GSR_TTYPES,
             Series::Gw2a => GW2A_GSR_TTYPES,
+            Series::Gw5a => GW5A_GSR_TTYPES,
         }
     }
 
@@ -182,16 +216,26 @@ impl Series {
         match self {
             Series::Gw1n => GW1N_CFG_TTYPES,
             Series::Gw2a => GW2A_CFG_TTYPES,
+            Series::Gw5a => GW5A_CFG_TTYPES,
         }
     }
 
     /// 出力の IO の既定値。GW2A 系は `Device` の既定値で、GW1N 系から DRIVE_LEVEL を除いたもの。
     fn io_defaults(self, typ: &str) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-        let d = match typ {
+        let d = if self == Series::Gw5a {
+            match typ {
+                "IBUF" => GW5A_DEFAULT_IBUF_ATTRS,
+                "TBUF" => GW5A_DEFAULT_TBUF_ATTRS,
+                "IOBUF" => GW5A_DEFAULT_IOBUF_ATTRS,
+                _ => GW5A_DEFAULT_OBUF_ATTRS,
+            }
+        } else {
+            match typ {
             "IBUF" => DEFAULT_IBUF_ATTRS,
             "TBUF" => GW1N_DEFAULT_TBUF_ATTRS,
             "IOBUF" => GW1N_DEFAULT_IOBUF_ATTRS,
             _ => GW1N_DEFAULT_OBUF_ATTRS,
+            }
         };
         d.iter().filter(move |(a, _)| self == Series::Gw1n || *a != "DRIVE_LEVEL")
     }
@@ -226,7 +270,13 @@ struct IoBel {
     oen: Option<String>,
     /// 擬似差動（SSTL15D などを普通のバッファに付けたもの。N 側も同じ規格）。
     pseudo_diff: bool,
+    /// GW5A-25A: HCLK を通るクロックの入力（対になる IO にもヒューズが要る）。
+    hclk: bool,
 }
+
+/// GW5A-25A の、HCLK を通るクロックの入力に使うと、別の IO にもヒューズが要るピン（`GW5A_25A.hclk_io_pairs`）。
+const GW5A_25A_HCLK_IO_PAIRS: &[((usize, usize), (usize, usize))] =
+    &[((11, 36), (30, 36)), ((25, 36), (32, 36)), ((53, 36), (28, 36)), ((74, 36), (90, 36))];
 
 /// バンクの差動 IO をまとめたもの。
 #[derive(Debug, Clone)]
@@ -375,6 +425,8 @@ struct Slice {
 }
 
 struct Packer<'a> {
+    /// GW5A-25A: HCLK のクロックの入力と対になる IO。
+    hclk_pair_ios: HashSet<(usize, usize)>,
     db: &'a ChipDb,
     locked: &'static [i64],
     series: Series,
@@ -390,6 +442,7 @@ pub fn pack(db: &ChipDb, pnr: &PnrNetlist) -> Result<Fuses> {
         bail!("ネットリストのデバイス {} と指定 {} が違う", pnr.chipdb, db.dev.family);
     }
     let mut p = Packer {
+        hclk_pair_ios: HashSet::new(),
         db,
         locked: locked_3v3_banks(&pnr.partno),
         series,
@@ -435,6 +488,7 @@ impl Packer<'_> {
                 spine_bits.insert((sp.x, sp.y, sp.dest, sp.src), bits.clone());
             }
         }
+        let mut used_spines = HashSet::new();
         for pip in pips {
             // FF の D を SEL から取る: PIP のヒューズではなく、スライスの属性 REG(n%2)_SD = 0
             if let (Some(d), Some(s)) = (pip.dest.strip_prefix("XD"), pip.src.strip_prefix("SEL"))
@@ -450,6 +504,14 @@ impl Packer<'_> {
                 continue;
             }
             let tile = db.dev.tile(pip.x, pip.y);
+            // GW5A 系のクロックの MUX は、ヒューズが全タイルに散らばる（`GW5A.get_clock_pip_fuses`）
+            if self.series == Series::Gw5a
+                && tile.clock_pips.get(&pip.dest).is_some_and(|m| m.contains_key(&pip.src))
+                && !db.dev.hclk_pips.get(&(pip.y as u32, pip.x as u32)).is_some_and(|h| h.get(&pip.dest).is_some_and(|m| m.contains_key(&pip.src)))
+            {
+                self.gw5a_clock_pip(pip, &mut used_spines);
+                continue;
+            }
             let hclk = db.dev.hclk_pips.get(&(pip.y as u32, pip.x as u32));
             if let Some(h) = hclk
                 && let Some(srcs) = h.get(&pip.dest)
@@ -487,6 +549,37 @@ impl Packer<'_> {
             self.fuses.set(db, *x, *y, e[0].1.iter().copied());
         }
         Ok(())
+    }
+
+    fn gw5a_clock_pip(&mut self, pip: &Pip, used_spines: &mut HashSet<String>) {
+        let db = self.db;
+        // スパインから GT00・GT10 へは、そのタイルだけ
+        if pip.dest == "GT00" || pip.dest == "GT10" {
+            if let Some(bits) = db.dev.tile(pip.x, pip.y).clock_pips.get(&pip.dest).and_then(|m| m.get(&pip.src)) {
+                self.fuses.set(db, pip.x, pip.y, bits.iter().copied());
+            }
+            return;
+        }
+        // スパインを初めて使うときは、有効にするヒューズも立てる（スパインの番号はワイヤの番号と同じ）
+        let enable = pip
+            .dest
+            .strip_prefix("SPINE")
+            .and_then(|n| n.parse::<u32>().ok())
+            .filter(|_| used_spines.insert(pip.dest.clone()))
+            .map(|n| format!("5A_PCLK_ENABLE_{n:02}"));
+        for x in 0..db.dev.cols() {
+            for y in 0..db.dev.rows() {
+                if let Some(bits) = db.dev.tile(x, y).clock_pips.get(&pip.dest).and_then(|m| m.get(&pip.src)) {
+                    self.fuses.set(db, x, y, bits.iter().copied());
+                }
+                if let Some(t) = &enable
+                    && let Some(tab) = db.dev.shortval.get(&db.dev.ttyp(x, y)).and_then(|m| m.get(t))
+                    && let Some((_, bits)) = tab.iter().find(|(k, _)| k.as_slice() == [1, 0])
+                {
+                    self.fuses.set(db, x, y, bits.iter().copied());
+                }
+            }
+        }
     }
 
     fn const_fuses(&mut self) {
@@ -529,7 +622,8 @@ impl Packer<'_> {
                 let idx = c.idx_int()?;
                 let init = c.params.get("INIT").ok_or_else(|| anyhow!("INIT がない"))?.clone();
                 self.lut_init(c, &init, idx)?;
-                if idx < 6 {
+                // FF のあるスライスの LUT（GW5A 系は 4 スライス）
+                if idx < if self.series == Series::Gw5a { 8 } else { 6 } {
                     self.slice(c.x, c.y, idx / 2, [false, false], vec![]);
                 }
             }
@@ -568,7 +662,20 @@ impl Packer<'_> {
                     };
                     self.fuses.set(self.db, c.x, c.y, bits.iter().copied());
                 }
-                self.slice(c.x, c.y, idx / 2, [false, false], vec![("MODE".into(), "ALU".into())]);
+                let mut attrs = vec![("MODE".to_string(), "ALU".to_string())];
+                if self.series == Series::Gw5a {
+                    // `GW5A.get_ALU_fuses`
+                    attrs.push((format!("MODE_5A_{}", idx % 2), "ALU".into()));
+                    if idx == 0 {
+                        let cin = match c.params.get("CIN_NETTYPE").map(|s| s.as_str()) {
+                            Some("VCC") => "ALU_5A_CIN_VCC",
+                            Some("GND") => "ALU_5A_CIN_GND",
+                            _ => "ALU_5A_CIN_COUT",
+                        };
+                        attrs.push(("ALU_CIN_MUX".into(), cin.into()));
+                    }
+                }
+                self.slice(c.x, c.y, idx / 2, [false, false], attrs);
             }
             _ if t.starts_with("DFF") => self.dff(c)?,
             "IBUF" | "OBUF" | "TBUF" | "IOBUF" => self.io(c, cells)?,
@@ -600,7 +707,12 @@ impl Packer<'_> {
             "GSR" => self.gsr()?,
             "GW_JTAG" => self.jtag(c)?,
             "BUFG" => {}
+            // nextpnr の GW5A の出力にある設定ピンの指定（gowin_pack も、オプションとの食い違いを調べるだけ）
+            "PINCFG" => {}
             "rPLL" => {
+                if self.series == Series::Gw5a {
+                    bail!("GW5A に rPLL はない（PLLA を使う）");
+                }
                 let av = pll::attrvals(self.db, self.series, &c.params)?;
                 for (x, y) in pll::tiles(c.x, c.y) {
                     let ttyp = self.db.dev.ttyp(x, y);
@@ -732,7 +844,15 @@ impl Packer<'_> {
             // 擬似差動の N 側（ポートなし）は P 側の OEN のつながり
             oen: c.params.get("NET_OEN").or_else(|| p_side.and_then(|p| p.params.get("NET_OEN"))).cloned(),
             pseudo_diff: c.params.contains_key("PSEUDO_DIFF"),
+            hclk: false,
         };
+        let mut bel = bel;
+        if self.db.dev.family == "GW5A-25A" && c.typ == "IBUF" && c.o_via_hclk_gclk
+            && let Some(&(_, pair)) = GW5A_25A_HCLK_IO_PAIRS.iter().find(|(io, _)| *io == (c.x, c.y))
+        {
+            bel.hclk = true;
+            self.hclk_pair_ios.insert(pair);
+        }
         let bank = self.db.dev.loc_bank(c.x, c.y).ok_or_else(|| anyhow!("X{}Y{} は IO でない", c.x, c.y))?;
         self.banks.get_mut(&bank).ok_or_else(|| anyhow!("バンク {bank} がない"))?.add(bel)
     }
@@ -780,6 +900,7 @@ impl Packer<'_> {
                 diff_type: None,
                 oen: None,
                 pseudo_diff: false,
+                hclk: false,
             };
             let bank = db.dev.loc_bank(x, y).ok_or_else(|| anyhow!("{loc} は IO でない"))?;
             self.banks.get_mut(&bank).ok_or_else(|| anyhow!("バンク {bank} がない"))?.add(bel)?;
@@ -792,7 +913,9 @@ impl Packer<'_> {
         let mut gsr_av = HashSet::new();
         db.add_attr_val("GSR", "gsr", "GSRMODE", "ACTIVE_LOW", &mut gsr_av)?;
         let mut cfg_av = HashSet::new();
-        for (a, v) in [("GSR", "USED"), ("GOE", "F0"), ("GSR", "F0"), ("DONE", "F0"), ("GWD", "F0")] {
+        // GW5A 系は F1・F3（`GW5A.get_GSR_fuses`）
+        let f = |gw5a: &'static str| if self.series == Series::Gw5a { gw5a } else { "F0" };
+        for (a, v) in [("GSR", "USED"), ("GOE", f("F1")), ("GSR", f("F1")), ("DONE", f("F3")), ("GWD", f("F1"))] {
             db.add_attr_val("CFG", "cfg", a, v, &mut cfg_av)?;
         }
         for x in 0..db.dev.cols() {
@@ -836,6 +959,10 @@ impl Packer<'_> {
             for (a, v) in &s.attrs {
                 db.add_attr_val("SLICE", "cls", a, v, &mut av)?;
             }
+            // GW5A 系: スライス 0 のキャリー入力の選択（`GW5A.get_slice_fuses`）
+            if self.series == Series::Gw5a && idx == 0 && !s.attrs.iter().any(|(a, _)| a == "ALU_CIN_MUX") {
+                db.add_attr_val("SLICE", "cls", "ALU_CIN_MUX", "ALU_5A_CIN_COUT", &mut av)?;
+            }
             // gowin_pack は MODE=SSRAM の属性値（1 個目）があるかで見る
             if ssram.iter().next().is_some_and(|c| av.contains(c)) {
                 av.extend(&ssram_defaults);
@@ -873,9 +1000,12 @@ impl Packer<'_> {
             bank.check_vccio_conflict()?;
             if bank.has_true_lvds_outputs {
                 bank.attrs.insert("LVDS_OUT".into(), "ON".into());
+            } else if self.series == Series::Gw5a {
+                bank.attrs.insert("LVDS_OUT".into(), "OFF".into());
             }
             if !bank.attrs.contains_key("PULL_STRENGTH") {
-                bank.attrs.insert("PULL_STRENGTH".into(), GW1N_DEFAULT_PULL_STRENGTH.into());
+                let ps = if self.series == Series::Gw5a { "MEDIUM" } else { GW1N_DEFAULT_PULL_STRENGTH };
+                bank.attrs.insert("PULL_STRENGTH".into(), ps.into());
             }
             // 電圧は、普通の IO の規格（なければ差動の規格）で決まる。gowin_pack は、差動出力があると 1.2 V に固定し、入力だけの
             // バンクも既定の LVCMOS12 の 1.2 V にする
@@ -912,10 +1042,11 @@ impl Packer<'_> {
                 bank.set_vccio_by_io_type(DEFAULT_IO_TYPE)?;
             }
         }
+        let unused_io_type = if self.series == Series::Gw5a { "LVCMOS33" } else { DEFAULT_UNUSED_IO_TYPE };
         for (n, bank) in self.banks.iter_mut() {
             if bank.bels.is_empty() {
-                bank.attrs.insert("IO_TYPE".into(), DEFAULT_UNUSED_IO_TYPE.into());
-                bank.set_vccio_by_io_type(DEFAULT_UNUSED_IO_TYPE)?;
+                bank.attrs.insert("IO_TYPE".into(), unused_io_type.into());
+                bank.set_vccio_by_io_type(unused_io_type)?;
             }
             if self.locked.contains(n) {
                 match bank.bank_vccio() {
@@ -938,10 +1069,33 @@ impl Packer<'_> {
                 continue;
             }
             let mut av = HashSet::new();
+            if self.series == Series::Gw5a {
+                // `GW5A.get_unused_io_attrvals`
+                let io_type = bank.io_type().unwrap();
+                let drive = if io_type == "LVCMOS10" { "4" } else { "8" };
+                let mut attrs = vec![("OPENDRAIN", "OFF"), ("IO_TYPE", io_type), ("DRIVE", drive), ("DRIVE_LEVEL", drive)];
+                let fns = db.dev.io_cfg_fns.get(loc).map(|v| v.as_slice()).unwrap_or(&[]);
+                let has = |n: &str| fns.iter().any(|f| f == n);
+                if has("TDO") || has("DOUT") {
+                    attrs.extend([("TO", "INV"), ("ODMUX_1", "1"), ("PULLMODE", "UP")]);
+                } else if has("RDWR") || has("RDWR_B") || has("PUDC_B") {
+                    attrs.extend([("PADDI", "PADDI"), ("PULLMODE", "DOWN")]);
+                } else if fns.iter().any(|f| f == "INITDLY0" || f == "INITDLY1" || f.strip_prefix('D').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| (8..32).contains(&n) && f.len() == 3)) {
+                    attrs.extend([("PADDI", "PADDI"), ("PULLMODE", "NONE")]);
+                } else {
+                    attrs.extend([("PADDI", "PADDI"), ("PULLMODE", "UP")]);
+                }
+                if idx == "A" && self.hclk_pair_ios.contains(&(x, y)) {
+                    attrs.push(("IOB_UNKNOWN67", "INCK_II"));
+                }
+                for (a, v) in attrs {
+                    db.add_attr_val("IOB", "iob", a, v, &mut av)?;
+                }
+            }
             db.add_attr_val("IOB", "iob", "IO_TYPE", bank.io_type().unwrap(), &mut av)?;
             db.add_attr_val("IOB", "iob", "BANK_VCCIO", bank.bank_vccio().unwrap(), &mut av)?;
-            let b = db.longval_fuses(db.dev.ttyp(x, y), &av, &format!("IOB{idx}"))?;
-            self.fuses.set(db, x, y, b);
+            let (fx, fy, b) = iob_fuses(db, x, y, &idx, &av)?;
+            self.fuses.set(db, fx, fy, b);
         }
 
         // バンク
@@ -972,8 +1126,8 @@ impl Packer<'_> {
             for bel in &bank.bels {
                 if let Some(dt) = &bel.diff_type {
                     let av = diff_io_attrvals(db, bel, dt, bank.bank_vccio().unwrap())?;
-                    let b = db.longval_fuses(db.dev.ttyp(bel.x, bel.y), &av, &format!("IOB{}", bel.idx))?;
-                    self.fuses.set(db, bel.x, bel.y, b);
+                    let (fx, fy, b) = iob_fuses(db, bel.x, bel.y, &bel.idx, &av)?;
+                    self.fuses.set(db, fx, fy, b);
                     continue;
                 }
                 // 擬似差動の出力（SSTL15D の OBUF）は、公式ツールでは TBUF と同じ既定値（ODMUX=TRIMUX、ODMUX_1 なし）に
@@ -999,13 +1153,16 @@ impl Packer<'_> {
                 }
                 let io_type = if bel.pseudo_diff {
                     bel.attrs.get("IO_TYPE").cloned().unwrap_or_else(|| DEFAULT_IO_TYPE.into())
-                } else if bel.is_output || bank.has_outputs {
+                } else if bel.is_output || bank.has_outputs || (self.series == Series::Gw5a && bel.typ == "IBUF") {
                     bank.io_type().unwrap().to_string()
                 } else {
                     bel.attrs.get("IO_TYPE").cloned().unwrap_or_else(|| DEFAULT_IO_TYPE.into())
                 };
                 db.add_attr_val("IOB", "iob", "IO_TYPE", &io_type, &mut av)?;
                 db.add_attr_val("IOB", "iob", "BANK_VCCIO", bank.bank_vccio().unwrap(), &mut av)?;
+                if bel.hclk {
+                    db.add_attr_val("IOB", "iob", "IOB_UNKNOWN67", "DISELMUX", &mut av)?;
+                }
                 if bel.typ == "TBUF" && bel.oen.as_deref() == Some("INV") {
                     db.add_attr_val("IOB", "iob", "TRIMUX_PADDT", "INV", &mut av)?;
                 }
@@ -1029,13 +1186,17 @@ impl Packer<'_> {
                         db.add_attr_val("IOB", "iob", a, v, &mut av)?;
                     }
                 }
-                let b = db.longval_fuses(db.dev.ttyp(bel.x, bel.y), &av, &format!("IOB{}", bel.idx))?;
-                self.fuses.set(db, bel.x, bel.y, b);
+                let (fx, fy, b) = iob_fuses(db, bel.x, bel.y, &bel.idx, &av)?;
+                self.fuses.set(db, fx, fy, b);
             }
         }
 
         // 兼用ピン: 普通の IO に使う種類だけ <種類>_AS_GPIO = YES（gowin_pack の --sspi_as_gpio などと同じ）
         let mut av = HashSet::new();
+        // GW5A-25A は SSPI を常に GPIO にする（`GW5A_25A.get_pins_attr_vals`）
+        if self.series == Series::Gw5a && !gpio_pins.iter().any(|g| g == "SSPI") {
+            db.add_attr_val("CFG", "cfg", "SSPI_AS_GPIO", "YES", &mut av)?;
+        }
         for g in gpio_pins {
             db.add_attr_val("CFG", "cfg", &format!("{g}_AS_GPIO"), "YES", &mut av)?;
         }
@@ -1111,6 +1272,21 @@ const TLVDS_IBUF_ATTRS: &[(&str, &str)] = &[
 ];
 
 /// 差動 IO の 1 ピンの属性値（`process_ELVDS_OBUF` など）。入力の設定は Gowin の公式ツールに合わせてあり、gowin_pack とは違う。
+/// IOB のヒューズ（`get_iob_fuses`）。GW5A 系は A・B のヒューズが別のタイルにある（bel の `fuse_cell_offset`）。
+fn iob_fuses(db: &ChipDb, x: usize, y: usize, idx: &str, av: &HashSet<i64>) -> Result<(usize, usize, HashSet<Coord>)> {
+    let (mut x, mut y, mut idx) = (x, y, idx.to_string());
+    if let Some((dr, dc)) = db.dev.tile(x, y).bels.get(&format!("IOB{idx}")).and_then(|b| b.fuse_cell_offset) {
+        x = (x as i64 + dc) as usize;
+        y = (y as i64 + dr) as usize;
+    }
+    // GW5A-25A の X91Y2 の B は A の表を使う（gowin_pack と同じ）
+    if db.dev.family == "GW5A-25A" && (x, y, idx.as_str()) == (91, 2, "B") {
+        idx = "A".into();
+    }
+    let b = db.longval_fuses(db.dev.ttyp(x, y), av, &format!("IOB{idx}"))?;
+    Ok((x, y, b))
+}
+
 fn diff_io_attrvals(db: &ChipDb, bel: &IoBel, dt: &str, bank_vccio: &str) -> Result<HashSet<i64>> {
     let (defaults, force, default_io_type): (&[(&str, &str)], &[(&str, &str)], &str) = match dt {
         "ELVDS_OBUF" => (ELVDS_OBUF_ATTRS, &[], "LVDS25E"),
@@ -1171,5 +1347,10 @@ fn diff_io_attrvals(db: &ChipDb, bel: &IoBel, dt: &str, bank_vccio: &str) -> Res
 pub fn generate(db: &ChipDb, pnr_json: &serde_json::Value) -> Result<String> {
     let pnr = PnrNetlist::parse(pnr_json)?;
     let f = pack(db, &pnr)?;
+    if Series::of(&db.dev.family)? == Series::Gw5a {
+        // GW5A 系は転置したビットマップを書く（`Bitstream_GW5A.write`）
+        let t: Vec<Vec<u8>> = (0..f.bits[0].len()).map(|c| f.bits.iter().map(|r| r[c]).collect()).collect();
+        return Ok(bitstream::write_fs_gw5a(&t, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0, &[]));
+    }
     Ok(write_fs(&f.bits, &f.bsram_init, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0))
 }
