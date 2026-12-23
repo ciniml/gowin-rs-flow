@@ -702,10 +702,23 @@ impl Packer<'_> {
                     }
                     _ => c,
                 };
-                let av = iologic::attrvals(self.db, c, main)?;
-                let table = format!("IOLOGIC{}", iologic::site(&c.idx));
-                let b = self.db.shortval_fuses(self.db.dev.ttyp(c.x, c.y), &av, &table)?;
-                self.fuses.set(self.db, c.x, c.y, b);
+                let site = iologic::site(&c.idx);
+                let table = format!("IOLOGIC{site}");
+                if self.series == Series::Gw5a {
+                    let Some(av) = iologic::attrvals_gw5a(self.db, c, main)? else { return Ok(()) };
+                    // GW5A 系の B 側のヒューズは IOB の fuse_cell_offset のタイルにある（`get_iologic_fuses`）
+                    let (mut x, mut y) = (c.x, c.y);
+                    if let Some((dr, dc)) = self.db.dev.tile(x, y).bels.get(&format!("IOB{site}")).and_then(|b| b.fuse_cell_offset) {
+                        x = (x as i64 + dc) as usize;
+                        y = (y as i64 + dr) as usize;
+                    }
+                    let b = self.db.shortval_fuses(self.db.dev.ttyp(x, y), &av, &table)?;
+                    self.fuses.set(self.db, x, y, b);
+                } else {
+                    let av = iologic::attrvals(self.db, c, main)?;
+                    let b = self.db.shortval_fuses(self.db.dev.ttyp(c.x, c.y), &av, &table)?;
+                    self.fuses.set(self.db, c.x, c.y, b);
+                }
             }
             "CLKDIV" => {
                 let av = iologic::clkdiv_attrvals(self.db, self.series, c)?;

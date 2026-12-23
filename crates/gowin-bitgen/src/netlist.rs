@@ -24,6 +24,8 @@ pub struct PlacedCell {
     pub idx: String,
     /// 出力 O のネットが HCLK_GCLK を通る（GW5A-25A の、クロックのピンと対になる IO の扱いに使う）。
     pub o_via_hclk_gclk: bool,
+    /// RESET・CLEAR の全ビットが GND（ポートがなければ真）。GW5A の IO ロジックの `iologic_lsr`。
+    pub reset_gnd: bool,
 }
 
 impl PlacedCell {
@@ -79,9 +81,13 @@ impl PnrNetlist {
         )
         .unwrap();
         let mut const_bits: HashSet<i64> = HashSet::new();
+        let mut gnd_bits: HashSet<i64> = HashSet::new();
         for n in ["$PACKER_GND", "$PACKER_VCC"] {
             if let Some(b) = m["netnames"][n]["bits"].as_array() {
                 const_bits.extend(b.iter().filter_map(|v| v.as_i64()));
+                if n == "$PACKER_GND" {
+                    gnd_bits.extend(b.iter().filter_map(|v| v.as_i64()));
+                }
             }
         }
         // 配線に HCLK_GCLK を含むネットのビット
@@ -122,6 +128,9 @@ impl PnrNetlist {
                 x: g[1].parse()?,
                 y: g[2].parse()?,
                 idx: g[3].to_string(),
+                reset_gnd: ["RESET", "CLEAR"].iter().all(|p| {
+                    c["connections"][*p].as_array().is_none_or(|b| b.iter().all(|v| v.as_i64().is_some_and(|b| gnd_bits.contains(&b))))
+                }),
                 o_via_hclk_gclk: c["connections"]["O"].as_array().is_some_and(|b| b.iter().filter_map(|v| v.as_i64()).any(|b| hclk_gclk_bits.contains(&b))),
                 attrs,
                 const_ports,

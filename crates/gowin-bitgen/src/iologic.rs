@@ -279,6 +279,132 @@ pub fn attrvals(db: &ChipDb, c: &PlacedCell, main: &PlacedCell) -> Result<HashSe
     Ok(set)
 }
 
+/// GW5A-25A の IO ロジック（`GW5A_25A.common_iologic_handler`・`get_out_iologic_attrs`・`get_in_iologic_attrs`）。
+/// `None` はヒューズなし（OSER8 の B 側の `IOLOGIC_DUMMY`）。
+pub fn attrvals_gw5a(db: &ChipDb, c: &PlacedCell, main: &PlacedCell) -> Result<Option<HashSet<i64>>> {
+    if c.attrs.contains_key("IODELAY") {
+        bail!("GW5A の IODELAY は未対応");
+    }
+    let t = c.typ.as_str();
+    // OSER8 の B 側は公式ツールでも使わない（`GW5A_25A.get_IOLOGIC_DUMMY_fuses`）
+    if t == "IOLOGIC_DUMMY" && main.params.get("OUTMODE").is_some_and(|m| m == "ODDRX4") {
+        return Ok(None);
+    }
+    // ODDR・IDDR は本体の FCLK・モードを見ない（`set_iologic_bel_fclk` を呼ばない）
+    let plain = matches!(t, "ODDR" | "ODDRC" | "IDDR" | "IDDRC");
+    let fclk = if plain { "UNKNOWN" } else { fclk(main) };
+    let main_out = if plain { None } else { main.params.get("OUTMODE").map(String::as_str) };
+    let main_in = if plain { None } else { main.params.get("INMODE").map(String::as_str) };
+    let is_out = match t {
+        "IOLOGIC_DUMMY" => main_out.is_some(),
+        _ => c.params.contains_key("OUTMODE"),
+    };
+    let lsr = if main.reset_gnd { "0" } else { "1" };
+    let mut av: Vec<(&str, String)> = Vec::new();
+    let mut push = |a: &'static str, v: &str| av.push((a, v.to_string()));
+
+    // common_iologic_handler
+    let txclk = match c.params.get("TXCLK_POL") {
+        Some(v) => i64::from_str_radix(v.trim(), 2).map_err(|_| anyhow!("TXCLK_POL が 2 進数でない: {v}"))?,
+        None => 0,
+    };
+    push("TXCLK_POL", &txclk.to_string());
+    if let Some(v) = c.params.get("HWL").filter(|v| *v != "FALSE") {
+        push("HWL", v);
+    }
+    push("GSR", "ENGSR");
+
+    let get = |k: &str| c.params.get(k).cloned().ok_or_else(|| anyhow!("{k} がない"));
+    // FCLKSEL の組（HCLK の番号、3 か 4 のどちらを使うか）
+    let fclksel = |spine: &str| -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+        match spine {
+            "SPINE10" => Some(("HCLK0", "HCLK0_", "FCLKSEL3", "HCLK0")),
+            "SPINE11" => Some(("HCLK1", "HCLK1_", "FCLKSEL4", "HCLK1")),
+            "SPINE12" => Some(("HCLK2", "HCLK2_", "FCLKSEL3", "HCLK2")),
+            "SPINE13" => Some(("HCLK3", "HCLK3_", "FCLKSEL4", "HCLK3")),
+            _ => None,
+        }
+    };
+    if is_out {
+        if fclk != "UNKNOWN" {
+            push("WRFCLKSEL", "UNK102");
+        }
+        if let Some((h, h_, sel, hv)) = fclksel(fclk) {
+            push("FCLKSEL0", h);
+            push("FCLKSEL1", h);
+            push("FCLKSEL2", h_);
+            push(sel, hv);
+        }
+        let mode = get("OUTMODE")?;
+        push("LSRIMUX_0", "0");
+        match mode.as_str() {
+            "ODDRX1" | "ODDRX2" | "ODDRX4" => {
+                push("CLKOMUX", "ENABLE");
+                push("OCLKCE", "CE");
+                push("LSROMUX_0", lsr);
+                push("OUTMODE", &mode);
+            }
+            "ODDRX5" => {
+                push("HWL", "TRUE");
+                push("CLKOMUX", "ENABLE");
+                push("CLKOMUX_CLK", "SIG");
+                push("LSROMUX_0", lsr);
+                push("OCLKCE", "CE");
+                push("OUTMODE", &mode);
+            }
+            "DDRENABLE" if main_out == Some("VIDEOTX") => {
+                push("OUTMODE", "LVDSOUT");
+                push("CLKOMUX", "ENABLE");
+                push("OCLKCE", "CE");
+                push("LSROMUX_0", "0");
+            }
+            "DDRENABLE" => {
+                push("OUTMODE", "UNKNOWN");
+                push("CLKOMUX", "ENABLE");
+                push("CLKOMUX_CLK", "SIG");
+                push("LSROMUX_0", lsr);
+                push("OUTCLK", "ENABLE");
+                push("OCLKCE", "CE");
+            }
+            "VIDEOTX" => {
+                push("OUTMODE", "LVDSOUT");
+                push("CLKOMUX", "ENABLE");
+                push("LSROMUX_0", "0");
+                push("OCLKCE", "CE");
+            }
+            _ => {}
+        }
+    } else if main_in != Some("DDRENABLE") {
+        if let Some((h, h_, sel, hv)) = fclksel(fclk) {
+            push("FCLKSEL5", h);
+            push("FCLKSEL6", h);
+            push("FCLKSEL7", h_);
+            push(sel, hv);
+        }
+        push("LSRMUX_LSR", "SIG");
+        let mode = get("INMODE")?;
+        // DDRENABLE の側（B）は LSR を使わない
+        push("LSRIMUX_0", if mode == "DDRENABLE" { "0" } else { lsr });
+        push("LSROMUX_0", "0");
+        match mode.as_str() {
+            "IDDRX1" | "IDDRX2" | "IDDRX4" | "IDDRX5" => {
+                push("INMODE", &mode);
+                push("CLKIMUX", "ENABLE");
+            }
+            "VIDEORX" => {
+                push("INMODE", "LVDSIN");
+                push("CLKIMUX", "ENABLE");
+            }
+            _ => push("INMODE", &mode),
+        }
+    }
+    let mut set = HashSet::new();
+    for (a, v) in av {
+        db.add_attr_val("IOLOGIC", "iologic", a, &v, &mut set)?;
+    }
+    Ok(Some(set))
+}
+
 /// IO ロジックの BEL の添字（`AO`・`BI` など）から A/B を取り出す。
 pub fn site(idx: &str) -> &str {
     idx.strip_suffix(['I', 'O']).unwrap_or(idx)
@@ -294,15 +420,22 @@ fn clkdiv_modes(series: Series) -> &'static [&'static str] {
 }
 
 /// CLKDIV の属性値（`HCLK` の表の番号）。BEL の添字は `_HCLK{h}_SECT{s}`。
+/// GW5A-25A は BEL が `CLKDIV_{h}` で、区画の選択はない（`GW5A_25A.get_CLKDIV_fuses`）。
 pub fn clkdiv_attrvals(db: &ChipDb, series: Series, c: &PlacedCell) -> Result<HashSet<i64>> {
-    let (h, s) = hclk_section(&c.idx)?;
+    let (h, s) = if series == Series::Gw5a {
+        let h = c.idx.chars().last().and_then(|ch| ch.to_digit(10)).ok_or_else(|| anyhow!("CLKDIV の BEL 名が不正: {}", c.idx))?;
+        (h as usize, 0)
+    } else {
+        hclk_section(&c.idx)?
+    };
     let modes = clkdiv_modes(series);
     let mode = c.params.get("DIV_MODE").cloned().unwrap_or_else(|| "2".into());
     let mode = if modes.contains(&mode.as_str()) {
         mode
     } else {
-        // 2 進の文字列で来たとき
-        let n = i64::from_str_radix(&mode, 2).map_err(|_| anyhow!("DIV_MODE {mode} が不正"))?.to_string();
+        // 2 進の文字列で来たとき（Yosys は 0/1 だけの文字列の末尾に空白を付ける。gowin_pack は先頭の 2 進の部分を読む）
+        let digits: String = mode.chars().take_while(|ch| *ch == '0' || *ch == '1').collect();
+        let n = i64::from_str_radix(&digits, 2).map_err(|_| anyhow!("DIV_MODE {mode} が不正"))?.to_string();
         if !modes.contains(&n.as_str()) {
             bail!("DIV_MODE {n} はこのデバイスにない");
         }
