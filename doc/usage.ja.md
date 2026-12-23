@@ -87,6 +87,6 @@ gowin = { path = "<このリポジトリの場所>/lib/gowin" }
 ## 制限
 
 - ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW5A と、GW1NS-4 の PLLVR には、まだ対応していません。
-- Veryl: `if_reset` の中の FF にはリセット値が要ります。構造体の構築式にはまだ対応していません。どちらもエラーで
-  止まります。
+- Veryl: 構造体の構築式にはまだ対応していません（エラーで止まります）。`always_ff` の中で `if_reset` が書かない変数
+  （またはそのビット）は、SystemVerilog と同じく、リセットの間は値を保ちます。
 - SDC: `create_clock` だけです。

@@ -89,6 +89,6 @@ The other subcommands (`front`, `synth`, `pnr`, `sta`, `pack`, `check-route`) ru
 ## Known limitations
 
 - Families: GW1N-9C, GW2A-18/18C and GW1NS-4. No GW5A yet, and no PLLVR (GW1NS-4).
-- Veryl: an FF in `if_reset` must be given a reset value, and struct constructor expressions are not supported
-  yet. Both stop with an error.
+- Veryl: struct constructor expressions are not supported yet (they stop with an error). Inside `always_ff`, a
+  variable (or bits of it) that `if_reset` does not assign keeps its value during reset, as in SystemVerilog.
 - SDC: only `create_clock`.

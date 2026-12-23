@@ -1,0 +1,25 @@
+/// Variables that `if_reset` does not assign keep their value during reset.
+/// `sh` is not reset at all; only the low two bits of `part` are reset.
+module Top (
+    i_clk  : input  clock   ,
+    i_rst_n: input  reset   ,
+    i_d    : input  logic   ,
+    o_led  : output logic<6>,
+) {
+    var cnt : logic<8>;
+    var sh  : logic<4>;
+    var part: logic<4>;
+
+    always_ff {
+        if_reset {
+            cnt       = 0;
+            part[1:0] = 2'b01;
+        } else {
+            cnt  += 1;
+            sh   = {sh[2:0], i_d};
+            part = part + {3'b0, cnt[7]};
+        }
+    }
+
+    assign o_led = {part[3:2] ^ sh[1:0], part[1:0] ^ sh[3:2], cnt[7:6]};
+}

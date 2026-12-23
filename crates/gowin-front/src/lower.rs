@@ -589,32 +589,49 @@ impl<'a> Lowerer<'a> {
             let q_placeholder = slot.signal.clone();
             let d = norm.vals.get(&id).cloned().unwrap_or_else(|| q_placeholder.clone());
             let mut mask = norm.assigned.get(&id).cloned().unwrap_or_else(|| vec![false; slot.width]);
-            let reset = match reset_info {
-                None => None,
+            let q = match reset_info {
+                None => self.d.add_value(CellKind::Dff(FlipFlop { clk, posedge, d, ce: None, reset: None, init: None })),
                 Some((net, active_high, asynchronous)) => {
-                    let rv = rst.vals.get(&id).ok_or_else(|| {
-                        Unsupported(format!("{}: if_reset でリセット値が与えられていない", slot.name))
-                    })?;
-                    if let Some(m) = rst.assigned.get(&id) {
-                        for (a, b) in mask.iter_mut().zip(m) {
-                            *a |= *b;
-                        }
+                    // if_reset の中で書かないビットは、リセットの間は値を保つ（SystemVerilog の if (rst) … else … と同じ）。
+                    // リセットのない FF にし、リセットの間は Q を D に戻す
+                    let rmask = rst.assigned.get(&id).cloned().unwrap_or_else(|| vec![false; slot.width]);
+                    for (a, b) in mask.iter_mut().zip(&rmask) {
+                        *a |= *b;
                     }
-                    let mut value = Vec::with_capacity(slot.width);
-                    for (i, n) in rv.iter().enumerate() {
-                        match n {
-                            Net::Zero | Net::Undef => value.push(false),
-                            Net::One => value.push(true),
-                            Net::Cell(..) if *n == q_placeholder.bit(i) => value.push(false),
-                            Net::Cell(..) => {
-                                return unsupported(format!("{}: リセット値が定数でない", slot.name));
+                    let rv = rst.vals.get(&id).cloned().unwrap_or_else(|| q_placeholder.clone());
+                    let (with_rst, held): (Vec<usize>, Vec<usize>) = (0..slot.width).partition(|&i| rmask[i]);
+                    let mut q = vec![Net::Zero; slot.width];
+                    if !with_rst.is_empty() {
+                        let mut value = Vec::with_capacity(with_rst.len());
+                        for &i in &with_rst {
+                            match rv.bit(i) {
+                                Net::Zero | Net::Undef => value.push(false),
+                                Net::One => value.push(true),
+                                Net::Cell(..) => {
+                                    return unsupported(format!("{}: リセット値が定数でない", slot.name));
+                                }
                             }
                         }
+                        let dd = Value(with_rst.iter().map(|&i| d.bit(i)).collect());
+                        let reset = Some(FfReset { net, active_high, asynchronous, value });
+                        let qq = self.d.add_value(CellKind::Dff(FlipFlop { clk, posedge, d: dd, ce: None, reset, init: None }));
+                        for (k, &i) in with_rst.iter().enumerate() {
+                            q[i] = qq.bit(k);
+                        }
                     }
-                    Some(FfReset { net, active_high, asynchronous, value })
+                    if !held.is_empty() {
+                        let rst_active = if active_high { net } else { self.not1(net) };
+                        let dn = Value(held.iter().map(|&i| d.bit(i)).collect());
+                        let qp = Value(held.iter().map(|&i| q_placeholder.bit(i)).collect());
+                        let dd = self.mux(rst_active, dn, qp);
+                        let qq = self.d.add_value(CellKind::Dff(FlipFlop { clk, posedge, d: dd, ce: None, reset: None, init: None }));
+                        for (k, &i) in held.iter().enumerate() {
+                            q[i] = qq.bit(k);
+                        }
+                    }
+                    Value(q)
                 }
             };
-            let q = self.d.add_value(CellKind::Dff(FlipFlop { clk, posedge, d, ce: None, reset, init: None }));
             merged.vals.insert(id, q);
             merged.assigned.insert(id, mask);
         }
