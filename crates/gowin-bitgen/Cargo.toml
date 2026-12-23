@@ -4,6 +4,7 @@ description = "配置配線済みネットリスト（nextpnr の JSON）から 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

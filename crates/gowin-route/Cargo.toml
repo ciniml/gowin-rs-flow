@@ -4,6 +4,7 @@ description = "GOWIN FPGA の配線（PathFinder）と、配線結果の検査"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

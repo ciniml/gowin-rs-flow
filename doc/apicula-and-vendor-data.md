@@ -8,7 +8,8 @@
   `apycula` package installed on your machine. The package is found through `APYCULA_DIR`, then
   `OSS_CAD_SUITE`, then `~/opt/oss-cad-suite*`, then the `python3` on `PATH`. Nothing derived from these
   databases is stored in this repository.
-  The tool is tested with Apicula 0.36 (the development build in OSS CAD Suite 2026-11-21). The database format
+  The tool is tested with Apicula 0.36 (the development build in OSS CAD Suite 2026-11-21, and the PyPI release, which gives the same bitstreams
+  for the examples). The database format
   is not a stable interface, so other versions may fail to load.
 - **Code ported to Rust.** The bitstream generator is a port of the GW1N/GW2A parts of `gowin_pack.py` and
   `bslib.py`. The routing-graph rules, the delay rules and some packing rules follow nextpnr's Gowin

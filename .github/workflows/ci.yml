@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The chip databases come from Project Apicula and are read at run time.
+      # Apicula 0.36 gives the same bitstreams as the version in OSS CAD Suite 2026-11-21.
+      - name: Install Apicula
+        run: pip install apycula==0.36
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build the hardware examples
+        run: |
+          # Skipped: sv_ip needs Yosys; the others are synthesis-only examples without pins,
+          # checked with the simulation scripts, which need Yosys.
+          skip=" sv_ip synth_misc div_sim dynw_sim for_sim func_sim mem2r_sim muladd_chain muladd_sim muladd_sim2 mul_reg_small padd_sim "
+          failed=0
+          for d in examples/*/; do
+            e=$(basename "$d")
+            case "$skip" in *" $e "*) continue ;; esac
+            echo "::group::$e"
+            if ! target/release/veryl-gowin build "examples/$e"; then
+              echo "::error::$e failed"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $failed

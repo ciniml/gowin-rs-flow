@@ -4,6 +4,7 @@ description = "WIR の論理合成（GOWIN LUT4 系向け）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

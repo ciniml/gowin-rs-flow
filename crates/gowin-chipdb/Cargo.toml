@@ -4,6 +4,7 @@ description = "Apicula のチップ DB（msgpack.xz）と属性 ID 表をイン�
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

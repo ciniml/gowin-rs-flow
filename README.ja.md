@@ -1,5 +1,7 @@
 # gowin-rs-flow
 
+[![CI](https://github.com/ciniml/gowin-rs-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/ciniml/gowin-rs-flow/actions/workflows/ci.yml)
+
 [English](README.md)
 
 [Veryl](https://veryl-lang.org/) の設計から GOWIN の FPGA のビットストリームを作る、Rust 製のツールチェーンです。
@@ -38,8 +40,8 @@ GW5A などのファミリには、まだ対応していません。
 - Rust（stable、edition 2024）
 - **Project Apicula**（Python のパッケージ `apycula`）: チップのデータベースに使います。データベースは、
   インストールされた Apicula から実行時に読むので、このリポジトリには入っていません。探す場所は、`APYCULA_DIR`、
-  `OSS_CAD_SUITE`、`~/opt/oss-cad-suite*`、`PATH` の `python3` の順です。OSS CAD Suite 2026-11-21 に入っている
-  Apicula 0.36 で確かめています。
+  `OSS_CAD_SUITE`、`~/opt/oss-cad-suite*`、`PATH` の `python3` の順です。Apicula 0.36（OSS CAD Suite 2026-11-21 に
+  入っているもの、または `pip install apycula==0.36`）で確かめています。
 - 任意:
   - **Yosys**（OSS CAD Suite のもの）: SystemVerilog の IP（`sv_sources`）と検証用のスクリプトに使います。
   - `openFPGALoader`: ビットストリームの書き込みに使います。

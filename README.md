@@ -1,5 +1,7 @@
 # gowin-rs-flow
 
+[![CI](https://github.com/ciniml/gowin-rs-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/ciniml/gowin-rs-flow/actions/workflows/ci.yml)
+
 [日本語](README.ja.md)
 
 An FPGA toolchain written in Rust that turns [Veryl](https://veryl-lang.org/) designs into bitstreams for
@@ -39,8 +41,8 @@ GW5A and other families are not supported yet.
 - Rust (stable, edition 2024)
 - **Project Apicula** (the `apycula` Python package), for the chip databases. The databases are read at run time
   from your installation; this repository does not contain them. The tool looks in `APYCULA_DIR`, then
-  `OSS_CAD_SUITE`, then `~/opt/oss-cad-suite*`, then the `python3` on `PATH`. It is tested with Apicula 0.36,
-  the version shipped in OSS CAD Suite 2026-11-21.
+  `OSS_CAD_SUITE`, then `~/opt/oss-cad-suite*`, then the `python3` on `PATH`. It is tested with Apicula 0.36:
+  the version shipped in OSS CAD Suite 2026-11-21, or `pip install apycula==0.36`.
 - Optional:
   - **Yosys** (from OSS CAD Suite) for SystemVerilog IP (`sv_sources`) and for the verification scripts.
   - `openFPGALoader` to load bitstreams.
