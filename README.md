@@ -34,7 +34,7 @@ in Rust, with no vendor tools and no Yosys or nextpnr on the main path.
 | GW2A-18C (GW2A-18, GW2AR-18) | Tang Nano 20K, Tang Primer 20K |
 | GW1NS-4 | builds and passes equivalence checking, not yet tried on hardware (PLLVR is not supported yet) |
 
-GW5A and other families are not supported yet.
+GW5A-25A (Tang Primer 25K) is in progress: only the bitstream generator (`pack`) handles it so far. It takes a netlist placed and routed by nextpnr-himbaechel and writes the same bitstream as gowin_pack for LUTs, FFs, ALUs, IO, BSRAM (with initial values), DSP (MULT12X12, MULTADDALU12X12, MULTALU27X18), IO logic, CLKDIV, OSCA and PLLA. Synthesis and place-and-route for GW5A are not done yet, and nothing has been tried on hardware. Other families are not supported.
 
 ## Requirements
 
