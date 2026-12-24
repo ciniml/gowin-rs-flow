@@ -1,7 +1,8 @@
 //! 積と和の組み合わせ（`a * b + c`、`a * b - c * d`、`acc += a * b`）を DSP の積和（MULTALU18X18・MULTADDALU18X18）にする。
 //! [`crate::mul`] の前に動かす（ここで使わなかった乗算はそのあと MULT9X9・MULT18X18 などになる）。
-//! GW5A（[`SynthOptions::dsp5a_tiles`]）では、積 1 つの和を MULTALU27X18 に、符号付き 12x12 に収まる積ちょうど 2 つの和を
-//! MULTADDALU12X12 にする（[`build5a`]。ほかの項があれば片方の積を C に回す。鎖はまだ）。
+//! GW5A（[`SynthOptions::dsp5a_tiles`]）では、積 1 つの和を MULTALU27X18 に、符号付き 12x12 に収まる積ちょうど 2 つでほかの項の
+//! ない和を MULTADDALU12X12 にする（[`build5a`]）。積 3 つ以上か、12x12 に収まらない積 2 つの和は MULTALU27X18 の鎖にする
+//! （[`build5a_chain`]）。タイルが足りなければ、積を 1 つ残してほかを C に回す。
 //!
 //! **和の木**: 幅 w（≤ 54）の `Add`・`Sub` から、使い道がその和だけの同じ幅の `Add`・`Sub`・`Mul` をたどり、符号付きの項の並びにする。
 //! 積の項は、両方の入力の意味のある幅が 18 ビット以下（[`crate::mul`] と同じ判定）のもの。積が 1 つなら MULTALU18X18、
@@ -331,7 +332,8 @@ pub fn map_muladd(d: &mut Design, opts: &SynthOptions, slots: usize) -> usize {
         let n_prods = terms.iter().filter(|(_, t)| matches!(t, Term::Prod(_))).count();
         // 積が 3 つ以上で、マクロが 2 つ以上空いていれば鎖にする
         let chain = !g5 && n_prods >= 3 && macros >= 2;
-        let cap = 2;
+        // GW5A は積をすべて集める（鎖にするか、1 つ残してほかを C に回すかは後で決める）
+        let cap = if g5 { usize::MAX } else { 2 };
         for (neg, t) in terms {
             match t {
                 Term::Prod(c) if prods.len() < cap || chain => prods.push((neg, c)),
@@ -400,14 +402,26 @@ pub fn map_muladd(d: &mut Design, opts: &SynthOptions, slots: usize) -> usize {
             continue;
         }
         if g5 {
-            // 積 2 つ: どちらも 12x12 に収まり、ほかの項がなければ MULTADDALU12X12。そうでなければ 12x12 に収まらない方を
-            // MULTALU27X18 に、もう片方は C に（その乗算は後の map_mul で DSP にする）
-            if prods.len() == 2 && !(others.is_empty() && prods.iter().all(|p| small12(d, p.1, opts).is_some())) {
-                if small12(d, prods[0].1, opts).is_some() {
-                    prods.swap(0, 1);
+            let k = prods.len();
+            let all_small = prods.iter().all(|p| small12(d, p.1, opts).is_some());
+            // 積 2 つ: どちらも 12x12 に収まり、ほかの項がなければ MULTADDALU12X12
+            let pair = k == 2 && others.is_empty() && all_small;
+            // 積 3 つ以上、または 12x12 に収まらない積 2 つは、MULTALU27X18 の鎖（CASO → CASI）。タイルが足りなければ鎖にしない
+            let none_small = prods.iter().all(|p| small12(d, p.1, opts).is_none());
+            if !pair && (k >= 3 || (k == 2 && none_small)) && used + k <= slots {
+                build5a_chain(d, &refs, opts, i, w, root, &prods, others, acc, &mut replace);
+                used += k;
+                continue;
+            }
+            // そうでなければ 12x12 に収まらない積を 1 つ MULTALU27X18 に残し、ほかの積は C に（その乗算は後の map_mul で
+            // DSP にする）
+            if k >= 2 && !pair {
+                if let Some(j) = prods.iter().position(|p| small12(d, p.1, opts).is_none()) {
+                    prods.swap(0, j);
                 }
-                let (neg, c) = prods.pop().unwrap();
-                others.push((neg, d.output(c)));
+                for (neg, c) in prods.drain(1..) {
+                    others.push((neg, d.output(c)));
+                }
             }
             build5a(d, &refs, opts, i, w, root, &prods, others, acc, &mut replace);
             used += 1;
@@ -522,6 +536,69 @@ fn build5a(
     acc: Acc,
     replace: &mut HashMap<Net, Net>,
 ) {
+    let prim = if prods.len() == 2 { "multaddalu12x12" } else { "multalu27x18" };
+    let cell = cell5a(d, refs, opts, format!("$muladd{i}${prim}"), w, prods, others, acc, None, false);
+    replace_out(d, cell, w, root, acc, replace);
+}
+
+/// 積和の結果（DOUT の下位 w ビット）で、和の木の根（累算なら FF の Q）を置き換える（FF は使われなくなって消える）。
+fn replace_out(d: &Design, cell: CellId, w: usize, root: CellId, acc: Acc, replace: &mut HashMap<Net, Net>) {
+    let dout = d.output(cell);
+    let src = match acc {
+        Some((f, ..)) => f,
+        None => root,
+    };
+    for k in 0..w {
+        replace.insert(Net::Cell(src, k as u32), dout.bit(k));
+    }
+}
+
+/// GW5A: 積の和を MULTALU27X18 の鎖（CASO → 次の CASI）にする。先頭はほかの項を C に足し、それぞれ ± 積 + CASI
+/// （CASI_SEL = 1）を次へ渡す。累算は最後の DSP で行う。鎖の DSP は配置で続いたタイルに置く（`gowin-place` の dsp5a.rs）。
+#[allow(clippy::too_many_arguments)]
+fn build5a_chain(
+    d: &mut Design,
+    refs: &HashMap<CellId, usize>,
+    opts: &SynthOptions,
+    i: usize,
+    w: usize,
+    root: CellId,
+    prods: &[(bool, CellId)],
+    others: Vec<(bool, Value)>,
+    acc: Acc,
+    replace: &mut HashMap<Net, Net>,
+) {
+    let k = prods.len();
+    let mut others = Some(others);
+    let mut casi: Option<Value> = None;
+    for (j, p) in prods.iter().enumerate() {
+        let last = j + 1 == k;
+        let name = if j == 0 { format!("$muladd{i}$multalu27x18") } else { format!("$muladd{i}_{j}$multalu27x18") };
+        let o = if j == 0 { others.take().unwrap() } else { Vec::new() };
+        let cell = cell5a(d, refs, opts, name, w, &[*p], o, if last { acc } else { None }, casi.take(), !last);
+        if last {
+            replace_out(d, cell, w, root, acc, replace);
+        } else {
+            casi = Some(d.output(cell).slice(MAX_W5A, MAX_W5A));
+        }
+    }
+}
+
+/// GW5A の積和の DSP 1 個（[`build5a`]）。`casi` があれば CASI に受けて足す（CASI_SEL = 1）。`caso` なら CASO も出力にする
+/// （出力は DOUT（48 ビット）、続けて CASO（48 ビット））。
+#[allow(clippy::too_many_arguments)]
+fn cell5a(
+    d: &mut Design,
+    refs: &HashMap<CellId, usize>,
+    opts: &SynthOptions,
+    name: String,
+    w: usize,
+    prods: &[(bool, CellId)],
+    others: Vec<(bool, Value)>,
+    acc: Acc,
+    casi: Option<Value>,
+    caso: bool,
+) -> CellId {
     let bit = |b: bool| Param::Bits(vec![b]);
     let mut params: BTreeMap<String, Param> = BTreeMap::new();
     let mut inputs: Vec<(String, Value)>;
@@ -555,13 +632,13 @@ fn build5a(
             ("C".into(), c48),
             ("D".into(), dv),
             ("SIA".into(), Value::zero(27)),
-            ("CASI".into(), Value::zero(MAX_W5A)),
         ];
         for p in ["PSEL", "ASEL", "CSEL", "PADDSUB"] {
             inputs.push((p.into(), Value::from(Net::Zero)));
         }
     }
-    params.insert("CASI_SEL".into(), bit(false));
+    params.insert("CASI_SEL".into(), bit(casi.is_some()));
+    inputs.push(("CASI".into(), casi.unwrap_or_else(|| Value::zero(MAX_W5A))));
     params.insert("PRE_LOAD".into(), Param::Bits(vec![false; MAX_W5A]));
     let (load, clk, ce, rst, asynchronous) = match acc {
         Some((_, ctl, load, rst)) => {
@@ -590,19 +667,11 @@ fn build5a(
     inputs.push(("CE".into(), Value(vec![ce, Net::Zero])));
     inputs.push(("RESET".into(), Value(vec![rst, Net::Zero])));
     let prim = if two { "MULTADDALU12X12" } else { "MULTALU27X18" };
-    let cell = d.add_named(
-        CellKind::Target { prim: prim.into(), params, inputs, outputs: vec![("DOUT".into(), MAX_W5A)] },
-        format!("$muladd{i}${}", prim.to_lowercase()),
-    );
-    let dout = d.output(cell);
-    let src = match acc {
-        // FF の Q を DOUT に（FF は使われなくなって消える）
-        Some((f, ..)) => f,
-        None => root,
-    };
-    for k in 0..w {
-        replace.insert(Net::Cell(src, k as u32), dout.bit(k));
+    let mut outputs = vec![("DOUT".to_string(), MAX_W5A)];
+    if caso {
+        outputs.push(("CASO".into(), MAX_W5A));
     }
+    d.add_named(CellKind::Target { prim: prim.into(), params, inputs, outputs }, name)
 }
 
 /// 3 つ以上の積の和を、演算子の鎖（CASO → CASI）でつないだ積和にする。使ったマクロの数を返す。

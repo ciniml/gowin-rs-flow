@@ -53,7 +53,8 @@ pub module MULT12X12 #(
 
 /// Gowin の DSP の MULTALU27X18 のラッパー（GW5A 系。UG305）。前置加算器つきの 27x18 の乗算と 48 ビットの加減算。
 /// DOUT = (A ± D) × B ± C など（P_SEL・P_ADDSUB・C_SEL・ADD_SUB_0/1・ACC_SEL などで選ぶ。DYN_* = "TRUE" でポートで選ぶ）。
-/// 演算子の鎖（SIA・SOA・CASI・CASO）は veryl-gowin が対応していないので出さない（中では 0 につなぐ）。
+/// 演算子の鎖は CASO → 次の DSP の CASI だけ（CASI_SEL = 1 で CASI を足す）。つながない CASI は 0。SIA・SOA は
+/// veryl-gowin が対応していないので出さない（中では 0 につなぐ）。
 pub module MULTALU27X18 #(
     param AREG_CLK          : string  = "BYPASS",
     param AREG_CE           : string  = "CE0",
@@ -135,10 +136,12 @@ pub module MULTALU27X18 #(
     param MULT12X12_EN      : string  = "FALSE",
 ) (
     DOUT   : output logic<48>,
+    CASO   : output logic<48>,
     A      : input  logic<27>,
     B      : input  logic<18>,
     C      : input  logic<48>,
     D      : input  logic<26>,
+    CASI   : input  logic<48>,
     ACCSEL : input  logic,
     PSEL   : input  logic,
     ASEL   : input  logic,
@@ -231,14 +234,14 @@ pub module MULTALU27X18 #(
         MULT12X12_EN,
     ) (
         DOUT,
-        CASO: _,
+        CASO,
         SOA: _,
         A,
         SIA: 0,
         B,
         C,
         D,
-        CASI: 0,
+        CASI,
         ACCSEL,
         PSEL,
         ASEL,
@@ -253,7 +256,7 @@ pub module MULTALU27X18 #(
 }
 
 /// Gowin の DSP の MULTADDALU12X12 のラッパー（GW5A 系。UG305）。2 つの 12x12 の積の和（差）と 48 ビットの累算。
-/// 演算子の鎖（CASI・CASO）は veryl-gowin が対応していないので出さない（中では 0 につなぐ）。
+/// 演算子の鎖は CASO → 次の DSP の CASI（CASI_SEL = 1 で CASI を足す）。つながない CASI は 0。
 pub module MULTADDALU12X12 #(
     param A0REG_CLK         : string  = "BYPASS",
     param A0REG_CE          : string  = "CE0",
@@ -313,10 +316,12 @@ pub module MULTADDALU12X12 #(
     param ACC_SEL           : bit     = 0,
 ) (
     DOUT   : output logic<48>,
+    CASO   : output logic<48>,
     A0     : input  logic<12>,
     B0     : input  logic<12>,
     A1     : input  logic<12>,
     B1     : input  logic<12>,
+    CASI   : input  logic<48>,
     ACCSEL : input  logic,
     CASISEL: input  logic,
     ADDSUB : input  logic<2>,
@@ -383,12 +388,12 @@ pub module MULTADDALU12X12 #(
         ACC_SEL,
     ) (
         DOUT,
-        CASO: _,
+        CASO,
         A0,
         B0,
         A1,
         B1,
-        CASI: 0,
+        CASI,
         ACCSEL,
         CASISEL,
         ADDSUB,

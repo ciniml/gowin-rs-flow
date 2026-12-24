@@ -58,7 +58,7 @@ gowin = { path = "<このリポジトリの場所>/lib/gowin" }
 | IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY` |
 | 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF` |
 | メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |
-| DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します）。GW5A: `MULT12X12`、`MULTALU27X18`、`MULTADDALU12X12`（演算子の鎖は使えません。推論するのは乗算だけです） |
+| DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します）。GW5A: `MULT12X12`、`MULTALU27X18`、`MULTADDALU12X12`（演算子の鎖は CASO → CASI だけ。乗算は推論します） |
 | JTAG | `GW_JTAG`、`JtagDr`（ユーザーの JTAG 命令で読み書きできるデータレジスタ） |
 
 ## 推論するもの
@@ -69,7 +69,8 @@ gowin = { path = "<このリポジトリの場所>/lib/gowin" }
   AREG・BREG・DREG と PREG・OREG に取り込みます。`(p ± q) * z`（p・q が符号付きで 26 ビット、z が 18 ビットまで）は
   前置加算器を使います。積が 1 つで MULTALU27X18 に収まる和（`a * b ± c`、`acc += a * b`、消去つきの累算も）は、
   その C の入力と累算を使います。符号付き 12 × 12 ビットに収まる積ちょうど 2 つの和（`a * b ± c * d`、累算も）は
-  MULTADDALU12X12 にします。GW5A では、演算子の鎖・MULT27X36 はまだ使いません。
+  MULTADDALU12X12 にします。そのほかの、MULTALU27X18 に収まる積 2 つ以上の和は、MULTALU27X18 の鎖（CASO → CASI。
+  続いた DSP のタイルに置き、累算は最後の DSP で行います）にします。GW5A では、MULT27X36 はまだ使いません。
 - **メモリ**: `always_ff` で書く配列を、大きさと読み方に応じて BSRAM（SP・SDPB。読み出しの番地と出力のレジスタを
   取り込みます）、SSRAM（RAM16SDP4）、FF のどれかにします。512 ビットまでのメモリは SSRAM を優先します。
   SSRAM のタイルがないデバイス（GW1NS-4）では FF にします。
