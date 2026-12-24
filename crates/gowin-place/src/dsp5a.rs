@@ -11,7 +11,8 @@
 //! - MULT27X36 は nextpnr と同じく、鎖（CASO → CASI）でつないだ 2 個の MULTALU27X18 にする（[`split_mult27x36`]）。
 //!   下位（属性 `MULT27X36_MAIN`）は B[17:0] と DOUT[17:0]、上位（`MULT27X36_AUX`）は B[35:18] と DOUT[62:18]。
 //!   A・D・PSEL・PADDSUB・CLK・CE・RESET とパラメータは両方に
-//! - SIA → SOA の鎖にはまだ対応しない
+//! - A のシフトの鎖（MULTALU27X18 の SOA → 次の MULTALU27X18 の SIA）も同じく続いたタイルに置く。CASO → CASI と両方を
+//!   使うなら、同じ DSP につなぐ（nextpnr の `make_SIA_CAS_chain`）
 //! - タイルの中身を丸ごと入れ替えて動かす配置は GW1N と同じ（[`DspPlan`]）
 
 use std::collections::BTreeMap;
@@ -43,13 +44,12 @@ pub fn pack(d: &mut Design, dev: &Device) -> Result<DspPlan> {
     if cells.is_empty() {
         return Ok(DspPlan::default());
     }
-    let (gnd, vcc) = (d.gnd, d.vcc);
     for &c in &cells {
-        let name = d.cells[c].name.clone();
-        for p in &d.cells[c].ports {
-            if p.name.starts_with("SIA") && p.net.is_some_and(|n| n != gnd && n != vcc) {
-                bail!("{name}: GW5A の DSP の SIA → SOA の鎖（{}）にはまだ対応していない", p.name);
-            }
+        // SOA の追加のレジスタは AREG と同じクロックで動く（AREG を使わないと prim_sim.v でもクロックが入らない）
+        let cell = &d.cells[c];
+        let p = |k: &str| cell.params.get(k).and_then(|v| v.as_str()).map(|v| v.trim().to_string());
+        if p("SOA_PREG_EN").as_deref() == Some("TRUE") && p("AREG_CLK").is_none_or(|v| v == "BYPASS") {
+            bail!("{}: SOA_PREG_EN = \"TRUE\" には AREG（AREG_CLK）が要る", cell.name);
         }
     }
     let mut chain_next = find_chains(d, &cells)?;
@@ -195,37 +195,53 @@ fn split_mult27x36(d: &mut Design, c: CellId) -> (CellId, CellId) {
 /// CASI のビットはすべて 1 つのセルの CASO の同じビットか定数 0（つながっていない）でなければならない。
 fn find_chains(d: &mut Design, cells: &[CellId]) -> Result<std::collections::HashMap<CellId, CellId>> {
     let gnd = d.gnd;
-    let mut caso: std::collections::HashMap<NetId, (CellId, String)> = std::collections::HashMap::new();
-    for &c in cells {
-        for p in &d.cells[c].ports {
-            if p.dir == Dir::Out && p.name.starts_with("CASO") && let Some(n) = p.net {
-                caso.insert(n, (c, p.name[4..].to_string()));
+    let mut links: std::collections::HashMap<CellId, CellId> = std::collections::HashMap::new();
+    // (出力, 入力, 鎖にできる種類): 演算子の鎖と、A のシフトの鎖（MULTALU27X18 どうしで 27 ビット）
+    let kinds: [(&str, &str, &[&str]); 2] =
+        [("CASO", "CASI", &["MULTALU27X18", "MULTADDALU12X12"]), ("SOA", "SIA", &["MULTALU27X18"])];
+    for (out, inp, types) in kinds {
+        let mut src: std::collections::HashMap<NetId, (CellId, String)> = std::collections::HashMap::new();
+        for &c in cells {
+            for p in &d.cells[c].ports {
+                if p.dir == Dir::Out && p.name.starts_with(out) && let Some(n) = p.net {
+                    src.insert(n, (c, p.name[out.len()..].to_string()));
+                }
             }
         }
-    }
-    let mut links = std::collections::HashMap::new();
-    for &c in cells {
-        let mut from: Option<CellId> = None;
-        for p in &d.cells[c].ports {
-            if p.dir != Dir::In || !p.name.starts_with("CASI") || p.name.starts_with("CASISEL") {
-                continue;
+        for &c in cells {
+            let mut from: Option<CellId> = None;
+            let mut nbits = 0;
+            for p in &d.cells[c].ports {
+                if p.dir != Dir::In || !p.name.starts_with(inp) || !p.name[inp.len()..].bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Some(n) = p.net.filter(|n| *n != gnd) else { continue };
+                nbits += 1;
+                match src.get(&n) {
+                    Some((s, bit)) if *bit == p.name[inp.len()..] && from.is_none_or(|f| f == *s) => from = Some(*s),
+                    _ => bail!("{}: {inp} は別の DSP の {out} の同じビットにつなぐ（{}）", d.cells[c].name, p.name),
+                }
             }
-            let Some(n) = p.net.filter(|n| *n != gnd) else { continue };
-            match caso.get(&n) {
-                Some((src, bit)) if *bit == p.name[4..] && from.is_none_or(|f| f == *src) => from = Some(*src),
-                _ => bail!("{}: CASI は別の DSP の CASO の同じビットにつなぐ（{}）", d.cells[c].name, p.name),
+            let Some(f) = from else { continue };
+            if !types.contains(&d.cells[f].typ.as_str()) || !types.contains(&d.cells[c].typ.as_str()) {
+                bail!("{}: GW5A の {out} → {inp} の鎖は {} どうしだけ", d.cells[c].name, types.join("・"));
             }
-        }
-        if let Some(f) = from {
-            let alu = |t: &str| matches!(t, "MULTALU27X18" | "MULTADDALU12X12");
-            if !alu(&d.cells[f].typ) || !alu(&d.cells[c].typ) {
-                bail!("{}: GW5A の鎖は MULTALU27X18・MULTADDALU12X12 どうしだけ", d.cells[c].name);
+            if out == "SOA" && nbits != 27 {
+                bail!("{}: SIA は 27 ビットとも前の DSP の SOA につなぐ（{nbits} ビット）", d.cells[c].name);
             }
-            if links.insert(f, c).is_some() {
-                bail!("{}: CASO を 2 つの DSP につないでいる", d.cells[f].name);
+            match links.get(&f) {
+                Some(&x) if x != c => bail!("{}: 鎖の次の DSP が 2 つある（{} と {}）", d.cells[f].name, d.cells[x].name, d.cells[c].name),
+                Some(_) if out == "CASO" => bail!("{}: CASO を 2 つの DSP につないでいる", d.cells[f].name),
+                _ => {}
             }
-            d.cells[f].attrs.insert("USE_CASCADE_OUT".into(), json!("1"));
-            d.cells[c].attrs.insert("USE_CASCADE_IN".into(), json!("1"));
+            if links.iter().any(|(&k, &v)| v == c && k != f) {
+                bail!("{}: 鎖の前の DSP が 2 つある", d.cells[c].name);
+            }
+            links.insert(f, c);
+            if out == "CASO" {
+                d.cells[f].attrs.insert("USE_CASCADE_OUT".into(), json!("1"));
+                d.cells[c].attrs.insert("USE_CASCADE_IN".into(), json!("1"));
+            }
         }
     }
     Ok(links)

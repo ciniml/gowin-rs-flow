@@ -233,6 +233,41 @@ for k, v in bus.items():
     for (m0, p0), (m1, p1) in zip(v, v[1:]):
         if not num(p0) < num(p1):
             errs.append(f'出力の順番が違う: {show(m0)}・{show(m1)} → {show(p0)}・{show(p1)}')
+# GW5A の DSP の鎖（CASO → CASI、SOA → SIA）は専用の線なので、つないだ DSP の組が同じ行の続いたタイル（3 列右、
+# 中央をまたぐなら 9 列右）にあるかを調べる。MULT27X36 は配置で 2 個に分けるので、鎖の端のセルの名前で引く
+def bel_xy(cname):
+    c = P['cells'].get(cname)
+    g = c and re.match(r'X(\d+)Y(\d+)/', c['attributes'].get('NEXTPNR_BEL', ''))
+    return (int(g[1]), int(g[2])) if g else None
+chains = 0
+dsp_out = {}
+for cname, c in M['cells'].items():
+    for port, bits in c['connections'].items():
+        if c['port_directions'].get(port) == 'output' and port in ('CASO', 'SOA'):
+            for i, b in enumerate(bits):
+                dsp_out[b] = (cname, port, i)
+for cname, c in M['cells'].items():
+    for port, out in (('CASI', 'CASO'), ('SIA', 'SOA')):
+        srcs = {dsp_out.get(b) for b in c['connections'].get(port, []) if b not in ('0', '1')}
+        if not srcs:
+            continue
+        good = {x for x in srcs if x and x[1] == out}
+        if len(good) != 1 and len({x[0] for x in good}) != 1 or None in srcs:
+            errs.append(f'鎖 {cname}.{port}: 前の DSP がひとつでない（{sorted(map(str, srcs))[:3]}）')
+            continue
+        src = next(iter(good))[0]
+        bad = [i for i, b in enumerate(c['connections'][port]) if b not in ('0', '1') and dsp_out[b][2] != i]
+        if bad:
+            errs.append(f'鎖 {cname}.{port}: ビットの番号が前の DSP の {out} と合わない（{bad[:3]}）')
+        # MULT27X36 の分けた 2 個は、名前に _aux$1（下位）・_aux$2（上位）が付く: 鎖の入り口は下位、出口は上位
+        a_, b_ = bel_xy(src) or bel_xy(f'{src}_aux$2'), bel_xy(cname) or bel_xy(f'{cname}_aux$1')
+        if a_ is None or b_ is None:
+            errs.append(f'鎖 {src} → {cname}: 配置の場所がない')
+        elif a_[1] != b_[1] or b_[0] - a_[0] not in (3, 9):
+            errs.append(f'鎖 {src} → {cname}（{port}）: 続いたタイルでない（X{a_[0]}Y{a_[1]} → X{b_[0]}Y{b_[1]}）')
+        chains += 1
+if chains:
+    print(f'DSP の鎖 {chains} 組（続いたタイル）')
 for e in errs[:20]:
     print(e)
 extra = [x for x, c in P['cells'].items() if x not in M['cells'] and EXACT.match(c['type'])]

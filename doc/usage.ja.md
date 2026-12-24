@@ -58,7 +58,7 @@ gowin = { path = "<このリポジトリの場所>/lib/gowin" }
 | IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY` |
 | 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF` |
 | メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |
-| DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します）。GW5A: `MULT12X12`、`MULTALU27X18`、`MULTADDALU12X12`、`MULT27X36`（演算子の鎖は CASO → CASI だけ。乗算は推論します） |
+| DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します）。GW5A: `MULT12X12`、`MULTALU27X18`、`MULTADDALU12X12`、`MULT27X36`（演算子の鎖 CASO → CASI と、MULTALU27X18 の A の入力のシフトの鎖 SOA → SIA は、続いた DSP のタイルに置きます。乗算は推論します） |
 | JTAG | `GW_JTAG`、`JtagDr`（ユーザーの JTAG 命令で読み書きできるデータレジスタ） |
 
 ## 推論するもの

@@ -53,8 +53,10 @@ pub module MULT12X12 #(
 
 /// Gowin の DSP の MULTALU27X18 のラッパー（GW5A 系。UG305）。前置加算器つきの 27x18 の乗算と 48 ビットの加減算。
 /// DOUT = (A ± D) × B ± C など（P_SEL・P_ADDSUB・C_SEL・ADD_SUB_0/1・ACC_SEL などで選ぶ。DYN_* = "TRUE" でポートで選ぶ）。
-/// 演算子の鎖は CASO → 次の DSP の CASI だけ（CASI_SEL = 1 で CASI を足す）。つながない CASI は 0。SIA・SOA は
-/// veryl-gowin が対応していないので出さない（中では 0 につなぐ）。
+/// 演算子の鎖は CASO → 次の DSP の CASI（CASI_SEL = 1 で CASI を足す）。つながない CASI は 0。
+/// A のシフトの鎖は SOA → 次の MULTALU27X18 の SIA（A_SEL = 1、または DYN_A_SEL = "TRUE" で ASEL = 1 なら A の代わりに SIA を使う）。
+/// SOA は A（AREG を使うならその後）で、SOA_PREG_EN = "TRUE" ならさらに 1 段のレジスタ（AREG と同じクロック）を通す。
+/// SIA は 27 ビットとも前の DSP の SOA につなぐ（つながないなら 0）。
 pub module MULTALU27X18 #(
     param AREG_CLK          : string  = "BYPASS",
     param AREG_CE           : string  = "CE0",
@@ -137,10 +139,12 @@ pub module MULTALU27X18 #(
 ) (
     DOUT   : output logic<48>,
     CASO   : output logic<48>,
+    SOA    : output logic<27>,
     A      : input  logic<27>,
     B      : input  logic<18>,
     C      : input  logic<48>,
     D      : input  logic<26>,
+    SIA    : input  logic<27>,
     CASI   : input  logic<48>,
     ACCSEL : input  logic,
     PSEL   : input  logic,
@@ -235,9 +239,9 @@ pub module MULTALU27X18 #(
     ) (
         DOUT,
         CASO,
-        SOA: _,
+        SOA,
         A,
-        SIA: 0,
+        SIA,
         B,
         C,
         D,
