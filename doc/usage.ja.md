@@ -45,7 +45,7 @@ gowin = { path = "<このリポジトリの場所>/lib/gowin" }
 | IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY` |
 | 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF` |
 | メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |
-| DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します） |
+| DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します）。GW5A: `MULT12X12`、`MULTALU27X18`、`MULTADDALU12X12`（推論はせず、演算子の鎖は使えません） |
 | JTAG | `GW_JTAG`、`JtagDr`（ユーザーの JTAG 命令で読み書きできるデータレジスタ） |
 
 ## 推論するもの
@@ -88,5 +88,5 @@ gowin = { path = "<このリポジトリの場所>/lib/gowin" }
 
 ## 制限
 
-- ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA・IO ロジック・CLKDIV なら `build` が通ります（DSP の推論、IO の中の FF、OSCA はまだです。GW5A には GW_JTAG がありません。DB に遅延がないので、STA は IO ロジックを調べません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。
+- ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA・IO ロジック・CLKDIV と、インスタンスした DSP なら `build` が通ります（DSP の推論、IO の中の FF、OSCA はまだです。GW5A には GW_JTAG がありません。DB に遅延がないので、STA は IO ロジックと DSP を調べません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。
 - SDC: `create_clock` だけです。

@@ -6,6 +6,7 @@
 
 pub mod bsram;
 pub mod dsp;
+pub mod dsp5a;
 pub mod iologic;
 pub mod cst;
 pub mod design;

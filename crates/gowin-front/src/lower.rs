@@ -700,8 +700,9 @@ impl<'a> Lowerer<'a> {
                     let Some(val) = v.value.first() else { continue };
                     let p = if v.r#type.kind == TypeKind::String {
                         wir::Param::Str(avalue_to_string(val))
-                    } else if val.width() > 63 {
-                        // BSRAM の INIT_RAM_xx（256 / 288 ビット）など。宣言の幅のビット列のまま渡す
+                    } else if val.width() > 63 || matches!(v.r#type.kind, TypeKind::Bit | TypeKind::Logic) {
+                        // BSRAM の INIT_RAM_xx（256 / 288 ビット）など、`bit`・`logic` で宣言したもの。宣言の幅のビット列のまま渡す
+                        // （Yosys と同じ。gowin_pack は GW5A の DSP の P_SEL などを 1 ビットの文字列 "1" として読む）
                         let w = var_width(v).unwrap_or(val.width());
                         let bits = avalue_to_value(val, w);
                         let b = bits

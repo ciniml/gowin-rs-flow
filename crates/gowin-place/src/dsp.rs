@@ -333,6 +333,9 @@ impl DspPlan {
 }
 
 pub fn pack(d: &mut Design, dev: &Device) -> Result<DspPlan> {
+    if crate::dsp5a::has_dsp5a(dev) {
+        return crate::dsp5a::pack(d, dev);
+    }
     merge_padd(d)?;
     let cells: Vec<CellId> = (0..d.cells.len()).filter(|&c| !d.cells[c].dead && is_dsp(&d.cells[c].typ)).collect();
     if cells.is_empty() {

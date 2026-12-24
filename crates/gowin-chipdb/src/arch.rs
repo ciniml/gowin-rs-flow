@@ -491,6 +491,21 @@ impl Arch {
                             pins.sort();
                             b.bel(x, y, "PLL", BelType::Pll, &pins);
                         }
+                        // GW5A 系の DSP（gowin_arch_gen.create_dsp_5a_tiletype）: MULT12X12 が 2 個、MULTALU27X18、MULTADDALU12X12。
+                        // ピンは DB の portmap のまま（演算子の鎖の CASI・CASO・SIA・SOA は専用の配線なので除く）
+                        if has("D5A", t) {
+                            for name in ["MULT12X1200", "MULT12X1201", "MULTALU27X1800", "MULTADDALU12X1200"] {
+                                let Some(bel) = tile.bels.get(name) else { continue };
+                                let mut pins: Vec<(&str, String)> = bel
+                                    .portmap
+                                    .iter()
+                                    .filter(|(k, _)| !["CASI", "CASO", "SIA", "SOA"].iter().any(|p| k.starts_with(p)))
+                                    .map(|(k, w)| (k.as_str(), w.clone()))
+                                    .collect();
+                                pins.sort();
+                                b.bel(x, y, name, BelType::Dsp, &pins);
+                            }
+                        }
                         // DSP の乗算器（gowin_arch_gen.create_dsp_tiletype）。前置加算器・ALU54D などはまだ作らない。
                         // ピンは入力 A・B・ASIGN・BSIGN・ASEL・BSEL・CE0〜3・CLK0〜3・RESET0〜3 と出力 DOUT
                         if has("D", t) {

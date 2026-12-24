@@ -90,6 +90,17 @@ pub fn bel_pin<'a>(cell_type: &str, port: &'a str) -> Option<&'a str> {
                 Some(p)
             }
         }
+        // GW5A 系の DSP（ピン名はポート名と同じで、バスは A3 のように番号を付けたもの）。ACCSEL は nextpnr と同じく
+        // ACCSEL0・ACCSEL1 の両方につなぐ（2 本目は呼び出し側で足す）。演算子の鎖（CASI・CASO・SIA・SOA）は専用の配線なので配線しない
+        "MULT12X12" | "MULTALU27X18" | "MULTADDALU12X12" => {
+            if p == "ACCSEL" {
+                Some("ACCSEL0")
+            } else if ["CASI", "CASO", "SIA", "SOA"].iter().any(|s| p.starts_with(s)) {
+                None
+            } else {
+                Some(p)
+            }
+        }
         // IO ロジック（ピン名はポート名と同じ。IOB とのあいだの Q・D はパッキングで外してあり、専用の配線）
         _ if is_iologic(t) => Some(p),
         "CLKDIV" => same(&["HCLKIN", "RESETN", "CALIB", "CLKOUT"]),

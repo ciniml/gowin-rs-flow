@@ -46,7 +46,7 @@ bodies, and the tool turns them into Gowin cells.
 | IO logic | `OSER4`, `OSER8`, `OSER10`, `ODDR`, `IDES4`, `IDES8`, `IDES10`, `IDDR`, `IODELAY` |
 | Differential IO | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF` |
 | Memory | `SDPB`, `pROM` (inferred memories need no wrapper; see below) |
-| DSP | `MULTALU18X18`, `MULTADDALU18X18` (multiplications are inferred) |
+| DSP | `MULTALU18X18`, `MULTADDALU18X18` (multiplications are inferred); GW5A: `MULT12X12`, `MULTALU27X18`, `MULTADDALU12X12` (not inferred, no operator chains) |
 | JTAG | `GW_JTAG`, `JtagDr` (a data register reachable through the user JTAG instructions) |
 
 ## What is inferred
@@ -90,5 +90,5 @@ The other subcommands (`front`, `synth`, `pnr`, `sta`, `pack`, `check-route`) ru
 
 ## Known limitations
 
-- Families: GW1N-9C, GW2A-18/18C and GW1NS-4, and no PLLVR (GW1NS-4). GW5A-25A: `build` for LUTs, FFs, ALUs, IO, BSRAM, PLLA, IO logic and CLKDIV, without DSP inference, FFs in the IO or OSCA (and GW5A has no GW_JTAG), and STA does not time the IO logic (no data in the DB); `pack` also takes a netlist routed by nextpnr. Its input-only banks get the BANK_VCCIO of their IO standard as on the other families, where gowin_pack uses 1.2 V.
+- Families: GW1N-9C, GW2A-18/18C and GW1NS-4, and no PLLVR (GW1NS-4). GW5A-25A: `build` for LUTs, FFs, ALUs, IO, BSRAM, PLLA, IO logic and CLKDIV, and instantiated DSP blocks, without DSP inference, FFs in the IO or OSCA (and GW5A has no GW_JTAG), and STA does not time the IO logic or DSP (no data in the DB); `pack` also takes a netlist routed by nextpnr. Its input-only banks get the BANK_VCCIO of their IO standard as on the other families, where gowin_pack uses 1.2 V.
 - SDC: only `create_clock`.

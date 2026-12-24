@@ -111,6 +111,12 @@ pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
                         }
                     }
                 }
+                if matches!(typ, "MULTALU27X18" | "MULTADDALU12X12")
+                    && port == "ACCSEL"
+                    && let Some(n2) = ab.pin("ACCSEL1")
+                {
+                    snk.entry(n.clone()).or_default().push(n2);
+                }
                 if out { drv.entry(n).or_default().push(node) } else { snk.entry(n).or_default().push(node) }
             }
         }

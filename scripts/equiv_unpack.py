@@ -50,7 +50,7 @@ io_ff.restore(pnr)
 BSRAM_TYPES = ('SP', 'SDP', 'DP', 'ROM')
 SSRAM_TYPES = ('RAM16SDP4', 'RAM16SDP2', 'RAM16SDP1')
 DSP_TYPES = ('MULT9X9', 'MULT18X18', 'MULT36X36', 'MULTALU18X18', 'MULTALU36X18', 'MULTADDALU18X18',
-             'PADD9', 'PADD18', 'ALU54D')
+             'PADD9', 'PADD18', 'ALU54D', 'MULT12X12', 'MULTALU27X18', 'MULTADDALU12X12')
 CUT_TYPES = DSP_TYPES + ('GW_JTAG', 'CLKDIV', 'CLKDIV2')
 IOLOGIC_TYPES = ('ODDR', 'ODDRC', 'OSER4', 'OVIDEO', 'OSER8', 'OSER10',
                  'IDDR', 'IDDRC', 'IDES4', 'IVIDEO', 'IDES8', 'IDES10')
@@ -446,6 +446,10 @@ for cname, c in pnr['cells'].items():
         else:
             gold['ports'][f'dspi_{pre}_{pin}'] = {'direction': 'output', 'bits': bits}
             pins.append((pin, 'input'))
+            # GW5A の ACCSEL は BEL の ACCSEL0・ACCSEL1 の両方に入る（両方を比べる）
+            if pin == 'ACCSEL' and c['type'] in ('MULTALU27X18', 'MULTADDALU12X12'):
+                gold['ports'][f'dspi_{pre}_ACCSEL1'] = {'direction': 'output', 'bits': bits}
+                pins.append(('ACCSEL1', 'input'))
     if c['type'] == 'CLKDIV2' and not pins:
         continue
     dsp_pins[(pre, x, y, bel)] = pins
@@ -858,6 +862,9 @@ def cut_dsps(path):
         else:
             bels = db[y, x].bels
             pm = dict(bels[bel].portmap)
+            # GW5A の ACCSEL は BEL の ACCSEL0・ACCSEL1 の両方（同じネット）。ACCSEL0 で比べる
+            if 'ACCSEL0' in pm:
+                pm['ACCSEL'] = pm['ACCSEL0']
             # 本ツールの BEL のピン（crates/gowin-chipdb の arch.rs と同じ）: 前置加算器と乗算器を 1 つにした BEL の、
             # 乗算器の側のピンと、MULT36X36 の下位の乗算器の符号
             if bel.startswith('PADD'):
