@@ -778,6 +778,8 @@ fn map_ffs(d: &mut Design, m: &Memory) -> Result<Value, String> {
         };
         let ff = d.add_named(CellKind::Buf(Value::undef(w)), format!("{}[{a}]", m.name));
         let q = d.output(ff);
+        // 信号の名前（タイミングの報告で FF を指すため）
+        d.names.insert(format!("{}[{a}]", m.name), q.clone());
         let mut next = q.clone();
         for wp in &m.writes {
             let ab = wp.addr.width();

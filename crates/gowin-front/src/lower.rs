@@ -264,6 +264,9 @@ impl<'a> Lowerer<'a> {
                 }
                 self.d.cell_mut(buf).kind = CellKind::Buf(v);
                 self.d.names.insert(slot.name.clone(), slot.signal.clone());
+                if !is_top && slot.kind == VarKind::Input {
+                    self.d.inner_inputs.insert(slot.name.clone());
+                }
             }
         }
         if !undriven.is_empty() {
@@ -664,6 +667,7 @@ impl<'a> Lowerer<'a> {
         }
         let hier: String = inst.hierarchy.iter().map(|h| format!("{h}.")).collect();
         let prefix = format!("{}{hier}{}.", sc.prefix, inst.name);
+        self.d.instances.insert(prefix.trim_end_matches('.').to_string(), child.name.to_string());
         let mut inputs = HashMap::new();
         let env = Env::default();
         for i in &inst.inputs {

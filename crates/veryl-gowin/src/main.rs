@@ -5,6 +5,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use gowin_route::router::{Outrun, Race, Runner};
 
+mod estimate;
 mod svip;
 
 #[derive(Parser)]
@@ -41,6 +42,35 @@ enum Cmd {
         top: Option<String>,
         #[arg(short, long)]
         output: PathBuf,
+    },
+    /// 配置配線をせずに、合成した設計の規模（モジュールごとの内訳つき）と遅い経路を見積もる。
+    /// ピンの割り当ては要らないので、下位のモジュールを --top にしてもよい
+    Estimate {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        top: Option<String>,
+        /// デバイス（Apicula の名前。省略時は [metadata.gowin] family）
+        #[arg(short = 'd', long)]
+        family: Option<String>,
+        /// 型番（速度グレードを決める。省略時は [metadata.gowin] device）
+        #[arg(long)]
+        device: Option<String>,
+        /// SDC で制約していないクロックの周波数（MHz）。合成もこの制約で行う（省略時は SDC だけ）
+        #[arg(long)]
+        mhz: Option<f64>,
+        /// 表示する遅い経路の数
+        #[arg(long, default_value_t = 10)]
+        paths: usize,
+        /// 速さより論理の少なさを優先して合成する
+        #[arg(long)]
+        area: bool,
+        /// クロックの制約に余裕があっても速さを優先して合成する
+        #[arg(long, conflicts_with = "area")]
+        speed: bool,
+        /// 合成したネットリスト（Yosys JSON）の出力先
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// 配置配線済みネットリストの配線を、Apicula から作った配線モデルで検査する（モデルの検証用）
     CheckRoute {
@@ -190,7 +220,14 @@ fn constraints(cfg: &gowin_front::GowinConfig, dir: &std::path::Path) -> Result<
 
 /// 戻り値: 制約に余裕があり、小ささを優先したか。
 /// 合成（SV の IP があれば Yosys で合成して取り込む）。
-fn synth_all(d: &mut wir::Design, cfg: &gowin_front::GowinConfig, dir: &std::path::Path, goal: Goal) -> Result<bool> {
+/// `default_period`（ps）: SDC で制約していない 1 ビットの入力ポートを、この周期のクロックとみなす（estimate の --mhz）。
+fn synth_all(
+    d: &mut wir::Design,
+    cfg: &gowin_front::GowinConfig,
+    dir: &std::path::Path,
+    goal: Goal,
+    default_period: Option<i64>,
+) -> Result<bool> {
     // SV の IP は先に Yosys で合成して取り込む（IP の中のメモリも本ツールの合成で BSRAM にするため）
     if !cfg.sv_sources.is_empty() {
         let files: Vec<PathBuf> = cfg.sv_sources.iter().map(|f| dir.join(f)).collect();
@@ -218,7 +255,14 @@ fn synth_all(d: &mut wir::Design, cfg: &gowin_front::GowinConfig, dir: &std::pat
         log::info!("{family} には SSRAM を置ける M タイルがないので、SSRAM を推論しない");
     }
     match goal {
-        Goal::Auto => opts.clock_periods = constraints(cfg, dir)?.1,
+        Goal::Auto => {
+            opts.clock_periods = constraints(cfg, dir)?.1;
+            if let Some(p) = default_period {
+                for port in d.ports.iter().filter(|p| p.dir != wir::PortDir::Output && p.width == 1) {
+                    opts.clock_periods.entry(port.name.clone()).or_insert(p);
+                }
+            }
+        }
         Goal::Speed => {}
         Goal::Area => (opts.sop, opts.delay_weight) = (false, 0.0),
     }
@@ -647,12 +691,49 @@ fn main() -> Result<()> {
         Cmd::Synth { dir, top, output } => {
             let (mut d, cfg, _) = gowin_front::lower_project(&dir, top.as_deref())?;
             check(&d)?;
-            synth_all(&mut d, &cfg, &dir, Goal::Auto)?;
+            synth_all(&mut d, &cfg, &dir, Goal::Auto, None)?;
             check(&d)?;
             std::fs::write(&output, wir::yosys_json::to_string(&d))?;
             for (k, v) in d.stats() {
                 eprintln!("{v:6} {k}");
             }
+        }
+        Cmd::Estimate { dir, top, family, device, mhz, paths, area, speed, output } => {
+            let t0 = std::time::Instant::now();
+            let (mut d, mut cfg, _) = gowin_front::lower_project(&dir, top.as_deref())?;
+            if family.is_some() {
+                cfg.family = family;
+            }
+            if device.is_some() {
+                cfg.device = device;
+            }
+            let fam = cfg.family.clone().unwrap_or_else(|| "GW1N-9C".into());
+            let device = cfg.device.clone().ok_or_else(|| anyhow::anyhow!("型番がない（--device か [metadata.gowin] device）"))?;
+            check(&d)?;
+            let period = mhz.map(|f| (1e6 / f).round() as i64);
+            let goal = if area { Goal::Area } else if speed { Goal::Speed } else { Goal::Auto };
+            // DB と遅延の表は合成と並行して読む
+            let model = std::thread::scope(|s| -> Result<_> {
+                let h = s.spawn(|| -> Result<_> {
+                    let db = gowin_chipdb::ChipDb::load(&gowin_chipdb::find_apycula_dir()?, &fam)?;
+                    let speed = gowin_sta::delay::speed_of(&db.dev, &device)?;
+                    let arch = gowin_chipdb::arch::Arch::build(&db.dev);
+                    let dm = gowin_sta::delay::DelayModel::new(&db.dev, &arch, &speed)?;
+                    Ok((arch, dm))
+                });
+                synth_all(&mut d, &cfg, &dir, goal, period)?;
+                h.join().expect("DB の読み込みが止まった")
+            })?;
+            check(&d)?;
+            let t_synth = t0.elapsed().as_secs_f64();
+            if let Some(o) = output {
+                std::fs::write(&o, wir::yosys_json::to_string(&d))?;
+            }
+            print!("{}", estimate::size_report(&d));
+            let sdc = constraints(&cfg, &dir)?.1;
+            let (arch, mut dm) = model;
+            print!("{}", estimate::timing_report(&d, &fam, &arch, &mut dm, &sdc, period, paths)?);
+            eprintln!("合成 {t_synth:.1} 秒、全体 {:.1} 秒", t0.elapsed().as_secs_f64());
         }
         Cmd::CheckRoute { netlist, family } => {
             let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
@@ -712,7 +793,7 @@ fn main() -> Result<()> {
             // 小ささを優先した結果が配置配線で制約に間に合わなければ速さ優先で、速さを優先した結果がデバイスに入らなければ
             // 小ささ優先で合成し直す
             let front = (goal != Goal::Area).then(|| d.clone());
-            let relaxed = synth_all(&mut d, &cfg, &dir, goal)?;
+            let relaxed = synth_all(&mut d, &cfg, &dir, goal, None)?;
             if relaxed {
                 eprintln!("合成: クロックの制約に余裕があるので、小ささを優先した（速さを優先するなら --speed）");
             }
@@ -749,7 +830,7 @@ fn main() -> Result<()> {
             if relaxed && violated {
                 eprintln!("小ささを優先した結果は制約に間に合わないので、速さを優先して合成し直す");
                 d = front.clone().expect("小ささを優先したときは残してある");
-                synth_all(&mut d, &cfg, &dir, Goal::Speed)?;
+                synth_all(&mut d, &cfg, &dir, Goal::Speed, None)?;
                 lap("合成（やり直し）", &mut laps);
                 let small = res;
                 res = place(&d, full, fast);
@@ -767,7 +848,7 @@ fn main() -> Result<()> {
             {
                 eprintln!("速さを優先した結果は入りきらない（{e}）ので、小ささを優先して合成し直す");
                 d = f;
-                synth_all(&mut d, &cfg, &dir, Goal::Area)?;
+                synth_all(&mut d, &cfg, &dir, Goal::Area, None)?;
                 lap("合成（やり直し）", &mut laps);
                 res = place(&d, full, fast);
                 lap("配置配線（小ささ優先）", &mut laps);

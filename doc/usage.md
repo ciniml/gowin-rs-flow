@@ -97,6 +97,35 @@ bodies, and the tool turns them into Gowin cells.
 
 The other subcommands (`front`, `synth`, `pnr`, `sta`, `pack`, `check-route`) run single stages; see `--help`.
 
+## Estimating without place and route (`estimate`)
+
+`veryl-gowin estimate [dir]` synthesizes the project as `build` does and prints, within seconds to tens of seconds:
+
+- the cells (LUT, MUX2, ALU, FF, SSRAM, BSRAM, DSP) of the whole design and of each module instance (including its
+  submodules),
+- the fmax of each clock and the slowest paths, with their LUT levels and the start and end signals,
+- the path with the most LUT levels.
+
+No pins are assigned, so any module can be the top (`--top`); its ports are then left unconstrained. The device only
+needs to be in Apicula's database; GW5AT-60B works here although `build` cannot yet write its bitstream.
+
+| Option | Meaning |
+|---|---|
+| `--top <name>` | Module to synthesize |
+| `-d <family>`, `--device <part>` | Device and part number (speed grade) instead of `[metadata.gowin]` |
+| `--mhz <f>` | Frequency of the clocks that the SDC does not constrain; synthesis also targets it |
+| `--paths <n>` | Number of slow paths to list (default 10; one per end signal) |
+| `--area`, `--speed` | As for `build` |
+| `-o <file>` | Also write the synthesized netlist |
+
+The sizes are those of `build`. The per-module split is an estimate: synthesized cells keep no hierarchy, so a cell
+goes to the module of the signal it drives, and unnamed logic goes to the common parent of the modules that use it.
+The timing uses the same analysis as after routing, with wire delays from the fanout fitted to routed examples
+(an input of a LUT is taken at the fastest pin, as routing puts critical signals there). Over 61 routed designs on
+GW1N-9C, GW2A-18C and GW5A-25A the estimated fmax was 0.98 times the routed one in the median, and within −20% to
++25% for 49 of them; very small designs come out slower (down to 0.6 times), and GW1N designs with many DSPs or wide
+multiplexers faster (up to 1.7 times), because their wires get longer in placement.
+
 ## Environment variables
 
 | Variable | Meaning |

@@ -64,6 +64,8 @@ pub struct TimingGraph {
     topo: Vec<PinId>,
     /// 組み合わせループに含まれるなどで順序の決まらなかったピンの数。
     pub loop_pins: usize,
+    /// [`Analysis::top_paths`] に入れる経路の数（0 なら作らない）。
+    pub report_paths: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -124,6 +126,9 @@ pub struct Analysis {
     pub crit: Vec<f32>,
     /// 複数の IO ロジックのリセットに届くネットの到着（[`crate::pnr::PnrTiming::analyze`] が埋める）。
     pub iologic: Vec<crate::pnr::IologicSpread>,
+    /// 同じクロックの経路のうち、余裕の小さいものから [`TimingGraph::report_paths`] 本（終点のセルは別々）と、その余裕（ps）。
+    /// 制約のないクロックの余裕は −（必要な周期）。逆の端どうしの経路は必要な周期を 2 倍して比べる
+    pub top_paths: Vec<(Path, i64)>,
 }
 
 impl TimingGraph {
@@ -141,6 +146,7 @@ impl TimingGraph {
             domains: Vec::new(),
             topo: Vec::new(),
             loop_pins: 0,
+            report_paths: 0,
         };
         for (ci, c) in cells.iter().enumerate() {
             for (port, out, net) in &c.ports {
@@ -281,6 +287,7 @@ impl TimingGraph {
         // 領域の組ごとに最悪の終点
         let mut worst: HashMap<(usize, usize), (i64, usize, i64, usize)> = HashMap::new(); // (遅延, capture, hold, 終点数)
         let mut endpoints = Vec::new();
+        let mut cand: Vec<(i64, usize, usize)> = Vec::new(); // (余裕, capture, 送り側の領域)
         for (ci, c) in self.captures.iter().enumerate() {
             let lat = route[c.clk].max;
             for d in 0..nd {
@@ -288,6 +295,11 @@ impl TimingGraph {
                 endpoints.push(Endpoint { pin: c.pin, from: self.domains[d], to: self.domains[c.domain], arrival: a.max });
                 let need = a.max + c.setup - lat;
                 let hold = a.min - (c.hold + lat);
+                let (dl, dc) = (self.domains[d], self.domains[c.domain]);
+                if self.report_paths > 0 && dl.net == dc.net {
+                    let eff = if dl.edge == dc.edge { need } else { need * 2 };
+                    cand.push((period(dl.net).unwrap_or(0) - eff, ci, d));
+                }
                 let e = worst.entry((d, c.domain)).or_insert((i64::MIN, ci, i64::MAX, 0));
                 if need > e.0 {
                     e.0 = need;
@@ -394,6 +406,18 @@ impl TimingGraph {
                 }
             }
         }
-        Analysis { clocks, cross, endpoints, crit, iologic: Vec::new() }
+        cand.sort();
+        let mut top_paths = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (slack, ci, d) in cand {
+            if top_paths.len() >= self.report_paths {
+                break;
+            }
+            let c = &self.captures[ci];
+            if seen.insert(self.pins[c.pin].cell) {
+                top_paths.push((trace(d, c), slack));
+            }
+        }
+        Analysis { clocks, cross, endpoints, crit, iologic: Vec::new(), top_paths }
     }
 }

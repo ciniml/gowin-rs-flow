@@ -11,7 +11,7 @@ pub mod check;
 pub mod clean;
 pub mod yosys_json;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// セルの添字。
@@ -478,6 +478,10 @@ pub struct Design {
     pub outputs: BTreeMap<usize, Value>,
     /// 名前付きの信号（デバッグ・制約・Yosys JSON の netnames）。
     pub names: BTreeMap<String, Value>,
+    /// 下位のモジュールのインスタンス（階層名 → モジュール名）。見積もり（veryl-gowin estimate）の内訳に使う。
+    pub instances: BTreeMap<String, String>,
+    /// `names` のうち、下位のモジュールの入力ポート（駆動が親の側にある名前）。
+    pub inner_inputs: BTreeSet<String>,
 }
 
 impl Design {

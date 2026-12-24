@@ -73,6 +73,7 @@ Other subcommands:
 |---|---|
 | `front` | Lowers Veryl to a pre-synthesis netlist (Yosys JSON) |
 | `synth` | Synthesizes to Gowin cells |
+| `estimate` | Synthesizes and estimates size per module and the slowest paths, without place and route ([usage](doc/usage.md#estimating-without-place-and-route-estimate)) |
 | `pnr` | Places and routes a synthesized netlist |
 | `sta` | Runs timing analysis on a routed netlist |
 | `pack` | Writes a bitstream from a routed netlist |
