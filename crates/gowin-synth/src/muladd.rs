@@ -216,7 +216,8 @@ fn factor_mux(d: &mut Design, opts: &SynthOptions) {
 
 /// 和の木を積和にする。使った 9x9 の枠の数を返す。
 pub fn map_muladd(d: &mut Design, opts: &SynthOptions, slots: usize) -> usize {
-    if !opts.dsp || !opts.dsp_alu {
+    // GW5A の DSP には MULTALU18X18・MULTADDALU18X18 がない
+    if !opts.dsp || !opts.dsp_alu || opts.dsp5a_tiles > 0 {
         return 0;
     }
     factor_mux(d, opts);
