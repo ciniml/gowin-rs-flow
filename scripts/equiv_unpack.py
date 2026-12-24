@@ -329,6 +329,68 @@ for cname, c in pnr['cells'].items():
             gold['ports'][f'plli_{pre}_{port}'] = {'direction': 'output', 'bits': bits}
             pll_ins[pre].add(port)
 
+# GW5A の PLLA: gowin_unpack はインスタンスを出さない。出力は両側で同じ名前の入力ポート、入力（クロック以外）は
+# 両側で同じ名前の出力ポートにする。gate ではピンのワイヤ（DB の extra_func の pll）で切る。設定は cmp_bitgen で比べる
+plla_sites = {}  # 接頭辞 → (row, col, gold の入力ピン, gold の出力ピン)
+for cname, c in pnr['cells'].items():
+    if c['type'] != 'PLLA':
+        continue
+    x, y, _ = xy(c)
+    pre = f'R{y+1}C{x+1}'
+    g = gold['cells'].pop(cname, None)
+    if g is None:
+        sys.exit(f'PLLA {cname} が gold にない')
+    ins, outs = set(), set()
+    for port, bits in g['connections'].items():
+        if not bits:
+            continue
+        if g['port_directions'][port] == 'output':
+            for i, b in enumerate(bits):
+                pn = port if len(bits) == 1 else f'{port}{i}'
+                gold['ports'][f'pll_{pre}_{pn}'] = {'direction': 'input', 'bits': [b]}
+                outs.add(pn)
+        elif port not in ('CLKIN', 'CLKFB'):
+            for i, b in enumerate(bits):
+                pn = port if len(bits) == 1 else f'{port}{i}'
+                gold['ports'][f'plli_{pre}_{pn}'] = {'direction': 'output', 'bits': [b]}
+                ins.add(pn)
+    plla_sites[pre] = (y, x, ins, outs)
+
+def cut_pllas(path):
+    """gate: PLLA の出力のワイヤ（と同じノードのワイヤ）を pll_* から駆動し、入力のワイヤを plli_* に出す。"""
+    if not plla_sites:
+        return
+    db = load_db()
+    al = node_aliases()
+    src = open(path).read()
+    driven = set(re.findall(r'^assign\s+(\S+)\s*=', src, re.M))
+    wires = set(re.findall(r'^wire\s+(\S+);', src, re.M))
+    used = set(re.findall(r'\bR\d+C\d+_\w+', src))
+    out = []
+    for pre, (y, x, ins, outs) in plla_sites.items():
+        p = next((p for p in db_plla(db) if (p[0], p[1]) == (y, x)), None)
+        if p is None:
+            sys.exit(f'{pre} に PLLA がない')
+        _, _, pins_in, pins_out = p
+        for pn in sorted(outs):
+            w = f'{pre}_{pins_out[pn]}'
+            out.append(f'wire pll_{pre}_{pn};')
+            for n in al.get(w, [w]):
+                if n in used and n not in driven:
+                    if n not in wires:
+                        out.append(f'wire {n};')
+                    out.append(f'assign {n} = pll_{pre}_{pn};')
+        for pn in sorted(ins):
+            w = f'{pre}_{pins_in[pn]}'
+            src_w = next((n for n in al.get(w, [w]) if n in driven), w)
+            out.append(f'wire plli_{pre}_{pn};\nassign plli_{pre}_{pn} = {src_w};')
+    i = src.rindex('endmodule')
+    open(path, 'w').write(src[:i] + '\n'.join(out) + '\n' + src[i:])
+
+def db_plla(db):
+    """DB の PLLA: [(row, col, 入力ピン → ワイヤ, 出力ピン → ワイヤ)]"""
+    return [(r, c, f['pll']['inputs'], f['pll']['outputs']) for (r, c), f in db.extra_func.items() if 'pll' in f]
+
 # ALU の I2（C のワイヤ）: cells_sim の ALU では使わないが、ハードウェアでは決まった定数が要るので、値を直接比べる
 alu_i2 = {}  # gate のワイヤ → 名前
 if gold_pnr:
@@ -1168,6 +1230,7 @@ with tempfile.TemporaryDirectory() as td:
     fix_undriven(uv)
     cut_ffs(uv)
     cut_plls(uv)
+    cut_pllas(uv)
     cut_bsrams(uv)
     cut_ssrams(uv)
     cut_dsps(uv)
@@ -1188,8 +1251,8 @@ cd top
 {ren}
 {'expose -input w:ffq_*; expose w:ffi_*' if ffnames else ''}
 {'expose -input w:lutq_*; expose w:lutf_*' if luts else ''}
-{'expose -input w:pll_*' if pll_params else ''}
-{'expose w:plli_*' if any(pll_ins.values()) else ''}
+{'expose -input w:pll_*' if pll_params or any(v[3] for v in plla_sites.values()) else ''}
+{'expose w:plli_*' if any(pll_ins.values()) or any(v[2] for v in plla_sites.values()) else ''}
 {'expose w:alui_*' if alu_i2 else ''}
 {'expose -input w:bsram_*; expose w:bsrami_*' if bsram_ins else ''}
 {'expose -input w:ssram_*; expose w:ssrami_*' if ssram_ins else ''}

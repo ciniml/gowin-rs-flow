@@ -34,7 +34,7 @@ in Rust, with no vendor tools and no Yosys or nextpnr on the main path.
 | GW2A-18C (GW2A-18, GW2AR-18) | Tang Nano 20K, Tang Primer 20K |
 | GW1NS-4 | builds and passes equivalence checking, not yet tried on hardware (PLLVR is not supported yet) |
 
-GW5A-25A (Tang Primer 25K) is in progress, and nothing has been tried on hardware yet. `build` runs the whole flow for designs made of LUTs, FFs, ALUs, IO and BSRAM. Multipliers are built from LUTs and ALUs, because the GW5A DSP blocks are not inferred (as in Yosys) and cannot be placed yet. FFs are not put into the IO, and PLLA, OSCA, IO logic, CLKDIV and GW_JTAG cannot be placed yet. The bitstream generator (`pack`) also handles netlists placed and routed by nextpnr-himbaechel, and writes the same bitstream as gowin_pack for LUTs, FFs, ALUs, IO, BSRAM (with initial values), DSP (MULT12X12, MULTADDALU12X12, MULTALU27X18), IO logic, CLKDIV, OSCA and PLLA. Other families are not supported.
+GW5A-25A (Tang Primer 25K) is in progress, and nothing has been tried on hardware yet. `build` runs the whole flow for designs made of LUTs, FFs, ALUs, IO, BSRAM and PLLA (`gowin::PLLA`). Multipliers are built from LUTs and ALUs, because the GW5A DSP blocks are not inferred (as in Yosys) and cannot be placed yet. FFs are not put into the IO, and OSCA, IO logic and CLKDIV cannot be placed yet. GW5A has no GW_JTAG. The bitstream generator (`pack`) also handles netlists placed and routed by nextpnr-himbaechel, and writes the same bitstream as gowin_pack for LUTs, FFs, ALUs, IO, BSRAM (with initial values), DSP (MULT12X12, MULTADDALU12X12, MULTALU27X18), IO logic, CLKDIV, OSCA and PLLA. Other families are not supported.
 
 ## Requirements
 

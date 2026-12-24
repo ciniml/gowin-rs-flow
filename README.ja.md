@@ -33,7 +33,7 @@
 | GW2A-18C（GW2A-18、GW2AR-18） | Tang Nano 20K、Tang Primer 20K |
 | GW1NS-4 | ビルドと等価性の検査は通る。実機ではまだ試していない（PLLVR は未対応） |
 
-GW5A-25A（Tang Primer 25K）は対応の途中で、実機ではまだ試していません。`build` は、LUT・FF・ALU・IO・BSRAM でできた設計なら最後まで通ります。GW5A の DSP は推論せず（Yosys と同じ）、まだ配置もできないので、乗算は LUT と ALU で組みます。FF は IO の中に入れません。PLLA・OSCA・IO ロジック・CLKDIV・GW_JTAG はまだ配置できません。ビットストリーム生成（`pack`）は、nextpnr-himbaechel で配置配線したネットリストも扱え、LUT・FF・ALU・IO・BSRAM（初期値を含む）・DSP（MULT12X12、MULTADDALU12X12、MULTALU27X18）・IO ロジック・CLKDIV・OSCA・PLLA について gowin_pack と同じビットストリームを書きます。ほかのファミリには対応していません。
+GW5A-25A（Tang Primer 25K）は対応の途中で、実機ではまだ試していません。`build` は、LUT・FF・ALU・IO・BSRAM・PLLA（`gowin::PLLA`）でできた設計なら最後まで通ります。GW5A の DSP は推論せず（Yosys と同じ）、まだ配置もできないので、乗算は LUT と ALU で組みます。FF は IO の中に入れません。OSCA・IO ロジック・CLKDIV はまだ配置できません。GW5A には GW_JTAG がありません。ビットストリーム生成（`pack`）は、nextpnr-himbaechel で配置配線したネットリストも扱え、LUT・FF・ALU・IO・BSRAM（初期値を含む）・DSP（MULT12X12、MULTADDALU12X12、MULTALU27X18）・IO ロジック・CLKDIV・OSCA・PLLA について gowin_pack と同じビットストリームを書きます。ほかのファミリには対応していません。
 
 ## 必要なもの
 

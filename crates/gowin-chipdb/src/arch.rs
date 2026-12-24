@@ -94,7 +94,7 @@ pub enum BelType {
     Gsr,
     /// `GW_JTAG`（ユーザー回路から JTAG を使うセル）。
     Jtag,
-    /// rPLL（GW1N-9C などの `RPLLA`）。
+    /// rPLL（GW1N-9C などの `RPLLA`）と GW5A 系の PLLA。
     Pll,
     /// BSRAM（横に 3 タイルを占めるブロック RAM。BEL は左端のタイル）。
     Bsram,
@@ -611,6 +611,11 @@ impl Arch {
                         pins.sort();
                         b.bel(x, y, name, BelType::Clkdiv, &pins);
                     }
+                }
+                // GW5A 系の PLLA（gowin_arch_gen の extra_func の 'pll'。BEL の名前は nextpnr と同じ PLL）
+                if let Some(p) = dev.plla.iter().find(|p| (p.col as usize, p.row as usize) == (x, y)) {
+                    let pins: Vec<(&str, String)> = p.inputs.iter().chain(&p.outputs).map(|(k, w)| (k.as_str(), w.clone())).collect();
+                    b.bel(x, y, "PLL", BelType::Pll, &pins);
                 }
                 b.pip_table(x, y, &tile.pips, PipKind::Normal);
                 b.pip_table(x, y, &tile.clock_pips, PipKind::Clock);

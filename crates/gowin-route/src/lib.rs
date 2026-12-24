@@ -75,7 +75,7 @@ pub fn bel_pin<'a>(cell_type: &str, port: &'a str) -> Option<&'a str> {
         // ピン名はポート名と同じ（tck_o など。パッドのポートと pause_dr_o はワイヤがないので BEL のピンにない）
         "GW_JTAG" => Some(p),
         // ピン名はポート名と同じ（バスは nextpnr と同じく FBDSEL0 のように番号を付けたもの）
-        "rPLL" => Some(p),
+        "rPLL" | "PLLA" => Some(p),
         // nextpnr のパッキング後の BSRAM（ピン名は DO0、ADA3、CLKB など）
         "SP" | "SDP" | "DP" | "ROM" => Some(p),
         // SSRAM（ピン名は nextpnr と同じく DI[0]、RAD[3] など。バスのポートは呼び出し側でビットごとの名前にする）

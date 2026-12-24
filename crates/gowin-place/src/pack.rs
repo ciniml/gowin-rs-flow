@@ -265,6 +265,23 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         fixed.push(Fixed { cell: c, x, y });
     }
 
+    // GW5A 系の PLLA: DB の extra_func の場所に (row, col) の順に置く。つながっていない入力は GND にする
+    let mut plla_sites = dev.plla.iter().filter(|p| !dev.disabled_pll.contains(&(p.row, p.col)));
+    for c in 0..d.cells.len() {
+        if d.cells[c].typ != "PLLA" {
+            continue;
+        }
+        let p = plla_sites.next().ok_or_else(|| anyhow!("PLLA が足りない（{} 個）", dev.plla.len()))?;
+        for (pin, _) in &p.inputs {
+            if d.cells[c].port(pin).is_none() {
+                d.connect(c, pin, Dir::In, gnd);
+            }
+        }
+        let (x, y) = (p.col as usize, p.row as usize);
+        d.cells[c].bel = Some((x, y, "PLL".into()));
+        fixed.push(Fixed { cell: c, x, y });
+    }
+
     // GW_JTAG（場所は 1 か所）
     let mut n_jtag = 0;
     for c in 0..d.cells.len() {

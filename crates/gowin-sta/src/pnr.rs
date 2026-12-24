@@ -93,6 +93,36 @@ fn pll_ratios(params: &Value) -> Vec<(&'static str, i64, i64)> {
     vec![("CLKOUT", main.0, main.1), ("CLKOUTP", ps.0, ps.1), ("CLKOUTD", d.0, d.1 * sdiv), ("CLKOUTD3", d3.0, d3.1 * 3)]
 }
 
+/// GW5A 系の PLLA の出力ごとの周波数の比（gowin_pack と同じく、分周比のパラメータはそのままの値）。
+/// CLKOUTi = FCLKIN / IDIV × FBDIV × (MDIV + MDIV_FRAC/8) / ODIVi（ODIV0 は小数部 ODIV0_FRAC/8 も）。
+/// CLKi_OUT_SEL = 1 なら入力をそのまま出す。ほかの出力の分周器から入る出力（CLKi_IN_SEL ≠ 0）は扱わない
+fn plla_ratios(params: &Value) -> Vec<(String, i64, i64)> {
+    let p = |k: &str| params.get(k).map(|v| match v {
+        Value::String(s) => s.trim().to_string(),
+        other => other.to_string(),
+    });
+    let bin = |k: &str, d: i64| p(k).and_then(|s| i64::from_str_radix(&s, 2).ok()).unwrap_or(d);
+    let (fb, id) = (bin("FBDIV_SEL", 1).max(1), bin("IDIV_SEL", 1).max(1));
+    let m8 = 8 * bin("MDIV_SEL", 8).max(1) + bin("MDIV_FRAC_SEL", 0);
+    let mut v = Vec::new();
+    for i in 0..7 {
+        if bin(&format!("CLK{i}_IN_SEL"), 0) != 0 {
+            continue;
+        }
+        let port = format!("CLKOUT{i}");
+        if bin(&format!("CLK{i}_OUT_SEL"), 0) == 1 {
+            v.push((port, 1, 1));
+            continue;
+        }
+        let mut o8 = 8 * bin(&format!("ODIV{i}_SEL"), 8).max(1);
+        if i == 0 {
+            o8 += bin("ODIV0_FRAC_SEL", 0);
+        }
+        v.push((port, fb * m8, id * o8));
+    }
+    v
+}
+
 fn parse_wire(arch: &Arch, s: &str) -> Option<NodeId> {
     let (xy, name) = s.split_once('/')?;
     let (x, y) = xy.strip_prefix('X')?.split_once('Y')?;
@@ -183,6 +213,18 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
             };
             for (port, mul, div) in pll_ratios(&c["parameters"]) {
                 if let Some(o) = find(port) {
+                    derived.insert(o, Derived { clkin: find("CLKIN"), fclkin_mhz, mul, div });
+                }
+            }
+        }
+        if typ == "PLLA" {
+            let find = |p: &str| ports.iter().find(|x| x.0 == p).map(|x| x.2);
+            let fclkin_mhz = match &c["parameters"]["FCLKIN"] {
+                Value::String(s) => s.trim().parse().unwrap_or(100.0),
+                _ => 100.0,
+            };
+            for (port, mul, div) in plla_ratios(&c["parameters"]) {
+                if let Some(o) = find(&port) {
                     derived.insert(o, Derived { clkin: find("CLKIN"), fclkin_mhz, mul, div });
                 }
             }

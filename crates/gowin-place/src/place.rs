@@ -950,8 +950,8 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         {
             skip.insert(n);
         }
-        if (c.typ == "rPLL" || c.typ == "RAM16SDP4")
-            && let Some(n) = c.port(if c.typ == "rPLL" { "CLKIN" } else { "CLK" })
+        if matches!(c.typ.as_str(), "rPLL" | "PLLA" | "RAM16SDP4")
+            && let Some(n) = c.port(if c.typ == "RAM16SDP4" { "CLK" } else { "CLKIN" })
         {
             skip.insert(n);
         }

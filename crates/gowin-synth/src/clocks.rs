@@ -50,6 +50,24 @@ fn walk(d: &Design, clocks: &HashMap<String, i64>, n: Net, depth: usize) -> Opti
                 _ => None,
             }
         }
+        "PLLA" => {
+            // GW5A 系。CLKOUTi = CLKIN / IDIV × FBDIV × (MDIV + MDIV_FRAC/8) / ODIVi（STA の plla_ratios と同じ）。
+            // 出力どうしをつなぐ使い方（CLKi_IN_SEL）は扱わない
+            let i: u32 = port.strip_prefix("CLKOUT")?.parse().ok()?;
+            if num(params, &format!("CLK{i}_IN_SEL"), 0.0)? != 0.0 {
+                return None;
+            }
+            let clkin = input("CLKIN")?;
+            if num(params, &format!("CLK{i}_OUT_SEL"), 0.0)? == 1.0 {
+                return Some(clkin);
+            }
+            let m = num(params, "MDIV_SEL", 8.0)? + num(params, "MDIV_FRAC_SEL", 0.0)? / 8.0;
+            let mut o = num(params, &format!("ODIV{i}_SEL"), 8.0)?;
+            if i == 0 {
+                o += num(params, "ODIV0_FRAC_SEL", 0.0)? / 8.0;
+            }
+            Some(clkin * num(params, "IDIV_SEL", 1.0)? * o / (num(params, "FBDIV_SEL", 1.0)? * m))
+        }
         _ => None,
     }
 }

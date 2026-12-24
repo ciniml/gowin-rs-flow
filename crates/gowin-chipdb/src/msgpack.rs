@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use rmpv::Value;
 
-use crate::{AloneTable, Bel, Coord, Device, FeatureTable, Jtag, PipTable, Tile};
+use crate::{AloneTable, Bel, Coord, Device, FeatureTable, Jtag, PipTable, Plla, Tile};
 
 pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     let f = std::fs::File::open(path)?;
@@ -194,6 +194,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     let mut jtag = None;
     let mut disabled_pll = Vec::new();
     let mut pll_slots = HashMap::new();
+    let mut plla = Vec::new();
     for (k, f) in map(get(top, "extra_func")?)? {
         let k = arr(k)?;
         let Value::Map(fm) = f else { continue };
@@ -206,6 +207,15 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
             && let Ok(i) = get(pm, "slot_idx")
         {
             pll_slots.insert((int(&k[0])? as u32, int(&k[1])? as u32), int(i)? as u8);
+            let ports = |name: &str| -> Result<Vec<(String, String)>> {
+                let mut v = Vec::new();
+                for (p, w) in map(get(pm, name)?)? {
+                    v.push((str(p)?.to_string(), str(w)?.to_string()));
+                }
+                v.sort();
+                Ok(v)
+            };
+            plla.push(Plla { row: int(&k[0])? as u32, col: int(&k[1])? as u32, inputs: ports("inputs")?, outputs: ports("outputs")? });
         }
         if let Ok(g) = get(fm, "gsr") {
             gsr_wire = Some(((int(&k[0])? as u32, int(&k[1])? as u32), str(get(map(g)?, "wire")?)?.to_string()));
@@ -255,6 +265,10 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
         io_cfg,
         io_cfg_fns,
         pll_slots,
+        plla: {
+            plla.sort_by_key(|p: &Plla| (p.row, p.col));
+            plla
+        },
         corner_tiles_io,
         nodes,
         tile_types,

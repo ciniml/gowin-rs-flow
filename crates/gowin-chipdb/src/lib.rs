@@ -103,6 +103,8 @@ pub struct Device {
     pub io_cfg_fns: HashMap<String, Vec<String>>,
     /// GW5A 系の PLLA の追加スロットの番号（`extra_func[(row, col)]['pll']['slot_idx']`）。
     pub pll_slots: HashMap<(u32, u32), u8>,
+    /// GW5A 系の PLLA の場所とピン（`extra_func[(row, col)]['pll']` の inputs・outputs）。(row, col) の順に並べる。
+    pub plla: Vec<Plla>,
     /// 角のタイルをどの辺の IO として扱うか。
     pub corner_tiles_io: HashMap<(u32, u32), String>,
     /// 常につながっているワイヤの組（グローバルクロックなど）。(名前, [(row, col, wire)])
@@ -133,6 +135,16 @@ pub struct Device {
     /// タイル列・行の先頭のビット位置（`fuse_bitmap` の配置）。
     pub row_offset: Vec<usize>,
     pub col_offset: Vec<usize>,
+}
+
+/// GW5A 系の PLLA の BEL。
+#[derive(Clone, Debug)]
+pub struct Plla {
+    pub row: u32,
+    pub col: u32,
+    /// ポート名 → タイルのワイヤ名。
+    pub inputs: Vec<(String, String)>,
+    pub outputs: Vec<(String, String)>,
 }
 
 /// `GW_JTAG` のセル。JTAG の 4 本のピンは専用で、パッドのポートはワイヤを持たない。

@@ -92,7 +92,7 @@ pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
                     iol_reset.insert(node);
                 }
                 if ((typ.starts_with("DFF") || crate::io_ff(typ).is_some()) && port == "CLK")
-                    || (typ == "rPLL" && (port == "CLKIN" || port == "CLKFB"))
+                    || (matches!(typ, "rPLL" | "PLLA") && (port == "CLKIN" || port == "CLKFB"))
                     || bsram_clk
                     || ssram_clk
                     || iol_clk
