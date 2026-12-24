@@ -111,8 +111,13 @@ pub fn cell_tables(dev: &Device, speed: &str) -> Result<CellTables> {
     bsram_timings(&|g, k| val(g, k), &mut cells)?;
     bsram_timings_nextpnr(&|g, k| val(g, k), &mut cells)?;
     ssram_timings(&|g, k| val(g, k), &mut cells)?;
-    dsp_timings(&|g, k| val(g, k), &mut cells)?;
-    let dsp_alu = alu_dsp_base(&|g, k| val(g, k))?;
+    // GW5A の DB には DSP の表（mult・padd・alu54）がない。そのときは DSP を解析しない（nextpnr と同じ）
+    let dsp_alu = if t.contains_key("mult") {
+        dsp_timings(&|g, k| val(g, k), &mut cells)?;
+        alu_dsp_base(&|g, k| val(g, k))?
+    } else {
+        HashMap::new()
+    };
     Ok(CellTables { cells, dsp_alu })
 }
 
@@ -272,6 +277,10 @@ fn cell_timings(val: &dyn Fn(&str, &str) -> Option<Delay>) -> Result<HashMap<Str
         }
         Ok(c)
     };
+    // GW5A の DB には iddroddr の表がない。そのときは IO ロジックを解析しない（nextpnr と同じ）
+    if val("iddroddr", "clk_oposs").is_none() {
+        return Ok(cells);
+    }
     let names = |pfx: &str, r: std::ops::Range<usize>| -> Vec<String> { r.map(|i| format!("{pfx}{i}")).collect() };
     for (typ, n, tx) in [("OSER4", 4, 2), ("OSER8", 8, 4), ("OSER10", 10, 0), ("OVIDEO", 7, 0)] {
         let mut ins = names("D", 0..n);
