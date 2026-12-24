@@ -2,7 +2,8 @@
 //!
 //! nextpnr の `himbaechel/uarch/gowin`（pack_luts.cc の pack_alus、gowin.cc の slice_valid / create_passthrough_luts）と
 //! 同じ規則に従う。
-//! - ALU チェーン: 先頭にキャリー生成のセル（CIN = 0 なら C2L、1 なら ONE2C）を置き、タイルの ALU0 から x 方向に 6 個ずつ並べる。
+//! - ALU チェーン: 先頭にキャリー生成のセル（CIN = 0 なら C2L、1 なら ONE2C。GW5A は代わりにスライス 0 の CIN のマルチプレクサ）を置き、
+//!   タイルの ALU0 から x 方向に 6 個ずつ並べる。
 //!   末尾の COUT を論理で使うなら C2L のセルで取り出す。長さは偶数にそろえる（奇数の鎖どうしを続けて 1 本にし、
 //!   余った 1 本だけ C2L の詰め物を足す。先頭のセルは CIN を見ないので、前の鎖の COUT が入ってきてもよい）。
 //!   すべての ALU の I2（C 入力）は VCC
@@ -225,7 +226,8 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
     }
     // IO ロジック（パッドのバッファの隣）と CLKDIV（HCLK）
     crate::iologic::pack(d, dev, &mut fixed)?;
-    if io_ff {
+    // GW5A の IO の中の FF（IREG・OREG）のヒューズはまだ確かめていない（gowin_pack も未対応）ので入れない
+    if io_ff && !dev.family.starts_with("GW5A") {
         // 入力と出力の両方に入れられる FF（パッドからパッドへ）は、公式ツールと同じく、D が双方向のピンなら入力の側、
         // 入力だけのピンなら出力の側に入れる
         crate::iologic::pack_in_ffs(d, dev, &mut fixed, "IOBUF");
@@ -299,6 +301,7 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
     let ssrams = pack_ssram(d)?;
 
     // ALU チェーン
+    let cin_mux = dev.chip_flags.iter().any(|f| f == "HAS_CIN_MUX");
     let (drv, users) = d.net_users();
     let is_alu = |d: &Design, c: CellId| d.cells[c].typ == "ALU";
     let mut chains = Vec::new();
@@ -312,22 +315,25 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         if from_alu {
             continue; // 先頭ではない
         }
-        // 先頭のキャリー生成
         let name = d.cells[c].name.clone();
-        let head = d.add_cell(&format!("{name}_HEAD_ALULC"), "ALU");
-        let hn = d.add_net(&format!("{name}_HEAD_ALULC"));
-        d.connect(head, "COUT", Dir::Out, hn);
-        d.connect(head, "I2", Dir::In, vcc);
-        let mode = if cin == gnd {
-            "C2L"
-        } else if cin == vcc {
-            "ONE2C"
-        } else {
+        if cin != gnd && cin != vcc {
             bail!("ALU {name} の CIN が論理から来る場合は未対応");
-        };
-        d.cells[head].params.insert("ALU_MODE".into(), json!(mode));
-        d.connect(c, "CIN", Dir::In, hn);
-        let mut alus = vec![head];
+        }
+        let mut alus = Vec::new();
+        if cin_mux {
+            // GW5A: スライス 0 の CIN のマルチプレクサで 0 か 1 を入れる（nextpnr の pack_alus と同じ。鎖は ALU0 から）
+            d.cells[c].params.insert("CIN_NETTYPE".into(), json!(if cin == vcc { "VCC" } else { "GND" }));
+            d.cells[c].ports.retain(|p| p.name != "CIN");
+        } else {
+            // 先頭のキャリー生成
+            let head = d.add_cell(&format!("{name}_HEAD_ALULC"), "ALU");
+            let hn = d.add_net(&format!("{name}_HEAD_ALULC"));
+            d.connect(head, "COUT", Dir::Out, hn);
+            d.connect(head, "I2", Dir::In, vcc);
+            d.cells[head].params.insert("ALU_MODE".into(), json!(if cin == gnd { "C2L" } else { "ONE2C" }));
+            d.connect(c, "CIN", Dir::In, hn);
+            alus.push(head);
+        }
         let mut cur = c;
         loop {
             in_chain[cur] = true;
@@ -356,10 +362,16 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         }
         chains.push(alus);
     }
-    // 奇数の長さの鎖を 2 本ずつ続ける
+    // 奇数の長さの鎖を 2 本ずつ続ける。CIN のマルチプレクサを使う GW5A では、鎖ごとに ALU0 から始めるので続けず、
+    // 末尾に埋め草を足す
     let mut odd: Option<Vec<CellId>> = None;
     let mut merged = Vec::new();
-    for alus in chains {
+    for mut alus in chains {
+        if cin_mux && alus.len() % 2 == 1 {
+            let dummy = d.add_cell(&format!("{}_DUMMY_ALULC", d.cells[*alus.last().unwrap()].name.clone()), "ALU");
+            d.cells[dummy].params.insert("ALU_MODE".into(), json!("C2L"));
+            alus.push(dummy);
+        }
         if alus.len() % 2 == 0 {
             merged.push(alus);
         } else if let Some(mut a) = odd.take() {

@@ -236,7 +236,7 @@ fn pack_rom(d: &mut Design, c: CellId) -> Result<()> {
     Ok(())
 }
 
-fn pack_sdpb(d: &mut Design, cx: &Ctx, c: CellId) -> Result<()> {
+fn pack_sdpb(d: &mut Design, cx: &Ctx, c: CellId) -> Result<Option<CellId>> {
     let x9 = d.cells[c].typ == "SDPX9B";
     subtype(d, c, x9);
     let dbw = if x9 { 36 } else { 32 };
@@ -245,8 +245,13 @@ fn pack_sdpb(d: &mut Design, cx: &Ctx, c: CellId) -> Result<()> {
         set_int(d, c, p, x);
     }
     d.cells[c].params.entry("RESET_MODE").or_insert(json!("SYNC"));
-    if cx.has("NEED_SDP_FIX") {
-        bail!("SDP を 2 個に分ける手当て（NEED_SDP_FIX）は未対応");
+    let mut aux = None;
+    let bw0 = int_or(d, c, "BIT_WIDTH_0", dbw)?;
+    if (bw0 == 32 || bw0 == 36) && cx.has("NEED_SDP_FIX") {
+        if int_or(d, c, "BIT_WIDTH_1", dbw)? != bw0 {
+            bail!("ポート A と B の幅が違う SDP を 2 個に分ける手当ては未対応");
+        }
+        aux = Some(divide_sdp(d, c)?);
     }
     let bw = int_or(d, c, "BIT_WIDTH_1", dbw)?;
     if bw < 16 && cx.has("NEED_BSRAM_OUTREG_FIX") {
@@ -267,7 +272,70 @@ fn pack_sdpb(d: &mut Design, cx: &Ctx, c: CellId) -> Result<()> {
     }
     rename_data(d, c, bw, "DI", "DI", 0);
     d.cells[c].typ = "SDP".into();
-    Ok(())
+    Ok(aux)
+}
+
+/// 別のセルのポートに同じネットをつなぐ（`copyPortTo`）。元のポートがなければ何もしない。
+fn copy_to(d: &mut Design, c: CellId, from: &str, to_cell: CellId, to: &str) {
+    if let Some(n) = d.cells[c].port(from) {
+        let dir = port_dir(d, c, from).unwrap_or(Dir::In);
+        d.connect(to_cell, to, dir, n);
+    }
+}
+
+/// 別のセルのポートへ付け替える（`movePortTo`）。元のポートはなくなる。
+fn move_to(d: &mut Design, c: CellId, from: &str, to_cell: CellId, to: &str) {
+    copy_to(d, c, from, to_cell, to);
+    disconnect(d, c, from);
+}
+
+/// 32/36 ビットの SDP が正しく動かないチップ（GW5A。chip_flags の NEED_SDP_FIX）では、16/18 ビットの SDP 2 個に分ける
+/// （`divide_sdp`）。上位の半分を新しいセル `<名前>_AUX` に移し、アドレスの 4 ビット目で 2 つを分ける。新しいセルは
+/// まだパッキングしていない元の形（SDPB・SDPX9B）なので、呼び出し側でパッキングする。
+fn divide_sdp(d: &mut Design, c: CellId) -> Result<CellId> {
+    let bw = int_or(d, c, "BIT_WIDTH_0", 32)?;
+    let name = format!("{}_AUX", d.cells[c].name);
+    let s = d.add_cell(&name, if bw == 32 { "SDPB" } else { "SDPX9B" });
+    let nb = bw / 2;
+    set_int(d, c, "BIT_WIDTH_0", nb);
+    set_int(d, c, "BIT_WIDTH_1", nb);
+    d.cells[s].params = d.cells[c].params.clone();
+    d.cells[s].attrs.insert("AUX".into(), json!(1));
+    for i in 0..3 {
+        copy_to(d, c, &format!("BLKSELA{i}"), s, &format!("BLKSELA{i}"));
+        copy_to(d, c, &format!("BLKSELB{i}"), s, &format!("BLKSELB{i}"));
+    }
+    for p in ["CEA", "CEB", "CLKA", "CLKB", "OCE", "RESET"] {
+        copy_to(d, c, p, s, p);
+    }
+    let (vcc, gnd) = (d.vcc, d.gnd);
+    // ポート A: バイトイネーブルの上の 2 本は新しいセルへ
+    move_to(d, c, "ADA2", s, "ADA0");
+    move_to(d, c, "ADA3", s, "ADA1");
+    for cell in [c, s] {
+        d.connect(cell, "ADA2", Dir::In, gnd);
+        d.connect(cell, "ADA3", Dir::In, gnd);
+    }
+    d.connect(c, "ADA4", Dir::In, gnd);
+    d.connect(s, "ADA4", Dir::In, vcc);
+    for i in 5..14 {
+        copy_to(d, c, &format!("ADA{i}"), s, &format!("ADA{i}"));
+    }
+    // ポート B
+    for i in 0..4 {
+        d.connect(c, &format!("ADB{i}"), Dir::In, gnd);
+        d.connect(s, &format!("ADB{i}"), Dir::In, gnd);
+    }
+    d.connect(c, "ADB4", Dir::In, gnd);
+    d.connect(s, "ADB4", Dir::In, vcc);
+    for i in 5..14 {
+        copy_to(d, c, &format!("ADB{i}"), s, &format!("ADB{i}"));
+    }
+    for i in 0..nb {
+        move_to(d, c, &format!("DI{}", nb + i), s, &format!("DI{i}"));
+        move_to(d, c, &format!("DO{}", nb + i), s, &format!("DO{i}"));
+    }
+    Ok(s)
 }
 
 fn pack_dpb(d: &mut Design, cx: &Ctx, c: CellId) -> Result<()> {
@@ -367,15 +435,22 @@ pub fn pack(d: &mut Design, dev: &Device) -> Result<Vec<(CellId, usize, usize)>>
     }
     let (_, users) = d.net_users();
     let cx = Ctx { flags: &dev.chip_flags, users };
+    let mut cells = cells;
+    // 分けてできたセル（nextpnr と同じく、元のセルをすべて済ませてからパッキングする。それ以上は分かれない）
+    let mut aux = Vec::new();
     for &c in &cells {
         let r = match d.cells[c].typ.as_str() {
             "pROM" | "pROMX9" => pack_rom(d, c),
-            "SDPB" | "SDPX9B" => pack_sdpb(d, &cx, c),
+            "SDPB" | "SDPX9B" => pack_sdpb(d, &cx, c).map(|a| aux.extend(a)),
             "DPB" | "DPX9B" => pack_dpb(d, &cx, c),
             _ => pack_sp(d, &cx, c),
         };
         r.map_err(|e| e.context(format!("BSRAM {}", d.cells[c].name)))?;
     }
+    for &c in &aux {
+        pack_sdpb(d, &cx, c).map_err(|e| e.context(format!("BSRAM {}", d.cells[c].name)))?;
+    }
+    cells.extend(aux);
     let mut sites = Vec::new();
     for x in 0..dev.cols() {
         for y in 0..dev.rows() {
