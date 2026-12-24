@@ -132,8 +132,9 @@ def same(m, p):
     return True
 
 def num(d):
-    """出力の番号。パッキングが足したセル（…_cache_dff$3 など。最初のものは番号なし）は、名前の最後の番号"""
-    if d[0] in M['cells']:
+    """出力の番号。パッキングが足したセル（…_cache_dff$3 など。最初のものは番号なし）は、名前の最後の番号。
+    GW5A で 32/36 ビットの SDP を 2 個に分けた上の半分（…_AUX）は、元のセルと同じくピンの番号"""
+    if d[0] in M['cells'] or d[0].endswith('_AUX'):
         return [int(x) for x in re.findall(r'\d+', d[1])] + [d[2]]
     return [int(re.search(r'(\d*)$', d[0])[1] or 0)]
 
@@ -208,6 +209,10 @@ for name, c in M['cells'].items():
         ports = {'IBUF': [], 'OBUF': ['I'], 'TBUF': ['I', 'OEN'], 'IOBUF': ['I', 'OEN']}.get(t) if kind == 'IO' else \
             [p for p in cm if c['port_directions'][p] == 'input' and not (t == 'ALU' and p == 'I2')]
         pairs = [(p, src_m(cm[p][0]), src_p(cp[p][0]) if cp.get(p) else None) for p in ports or [] if cm.get(p)]
+        # GW5A のチェーンの先頭は CIN をつながず、スライス 0 の CIN のマルチプレクサで 0 か 1 を入れる（CIN_NETTYPE）
+        cin_type = q.get('parameters', {}).get('CIN_NETTYPE') if t == 'ALU' else None
+        if cin_type in ('VCC', 'GND') and not cp.get('CIN'):
+            pairs = [(k, m, ('1' if cin_type == 'VCC' else '0') if k == 'CIN' else p) for k, m, p in pairs]
     for k, m, p in pairs:
         # シリアライザ（OSER10 など）の出力は、パッドまで専用の経路なのでネットがなくなる
         if kind == 'IO' and p is None and isinstance(m, tuple) and re.match(r'[OI](SER|DES|DDR|VIDEO|DDR)', M['cells'].get(m[0], {'type': ''})['type']):

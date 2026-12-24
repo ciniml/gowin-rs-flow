@@ -91,6 +91,11 @@ if gold_pnr:
     for c in gold['cells'].values():
         # nextpnr が ALU に付ける（cells_sim にない）パラメータ
         c['parameters'].pop('RAW_ALU_LUT', None)
+        # GW5A のチェーンの先頭は CIN をつながず、スライス 0 の CIN のマルチプレクサで 0 か 1 を入れる
+        cin = c['parameters'].pop('CIN_NETTYPE', None)
+        if c['type'] == 'ALU' and cin in ('VCC', 'GND') and not c['connections'].get('CIN'):
+            c['connections']['CIN'] = ['1' if cin == 'VCC' else '0']
+            c.setdefault('port_directions', {})['CIN'] = 'input'
     for cname in list(gold['cells']):
         c = gold['cells'][cname]
         mode = c['parameters'].get('ALU_MODE')
@@ -497,6 +502,92 @@ def drop_pad_only(path):
             sys.exit(f'gate に IO {rc}_{bel} がない')
     open(path, 'w').write(src)
 
+def fix_defines(path):
+    """gowin_unpack は GW5A の IOB のピンのワイヤの別名を `define R1C68_IOBB_C2 R1C69_C2` と書くが、使う側に ` を
+    付けないので展開されず、IOBB の入力が駆動元なしになる。別名を元の名前に置き換える。"""
+    src = open(path).read()
+    defs = dict(re.findall(r'^`define\s+(\S+)\s+(\S+)\s*$', src, re.M))
+    if not defs:
+        return
+    src = re.sub(r'^`define\s+\S+\s+\S+\s*\n', '', src, flags=re.M)
+    src = re.sub(r'^wire\s+(\S+);\n', lambda m: '' if m[1] in defs else m[0], src, flags=re.M)
+    src = re.sub(r'`?\b(R\d+C\d+_\w+)\b', lambda m: defs.get(m[1], m[0]), src)
+    open(path, 'w').write(src)
+
+def fix_dff67(path):
+    """GW5A のスライス 3 の FF（DFF6・DFF7）は、スライス 2 の CLK2・LSR2・CE2 で動く（nextpnr の HAS_DFF67）。
+    gowin_unpack は DB の portmap どおり CLK3・LSR3・CE3（PIP のないワイヤ）につなぎ、CE・セット／リセットを定数にするので、
+    スライス 2 のワイヤにつなぎ直す。"""
+    if not a.family.startswith('GW5A'):
+        return
+    src = open(path).read()
+    def repl(m):
+        rc, body = m[3], m[5]
+        body = re.sub(r'\.CLK\([^)]*\)', f'.CLK({rc}_CLK2)', body)
+        body = re.sub(r'\.CE\([^)]*\)', f'.CE({rc}_CE2)', body)
+        body = re.sub(r'\.(SET|RESET|PRESET|CLEAR)\([^)]*\)', lambda p: f'.{p[1]}({rc}_LSR2)', body)
+        return f'{m[1]} {m[2]} ({body});'
+    src = re.sub(r'^(DFF\w*)\s+((R\d+C\d+)_DFF\w*_([67]))\s*\((.*?)\);', repl, src, flags=re.M | re.S)
+    open(path, 'w').write(src)
+
+def fix_gw5a_alus(path):
+    """gowin_unpack は GW5A の ALU（スライスの属性 MODE_5A_0・MODE_5A_1 = ALU）を見分けず、LUT4 として出す。
+    ALU の関数は LUT のビットにあるので、gowin_unpack が RAW の ALU に使う形（doc/alu.md: P = LUT4(D,C,B,A)、
+    G = 下位 4 ビットの LUT2(B,A)、SUM = P ^ CIN、COUT = P ? CIN : G）に置き換える。スライス 0 の CIN は
+    ALU_CIN_MUX（VCC・GND、既定は左のタイルの COUT）。"""
+    if not a.family.startswith('GW5A'):
+        return
+    db = load_db()
+    from apycula import attrids, chipdb
+    from apycula.bslib import read_bitstream
+    from apycula.gowin_unpack import parse_attrvals
+    tiles = chipdb.tile_bitmap(db, read_bitstream(a.fs)[0], empty=True)
+    info = db.rev_logicinfo('SLICE')
+    alu = attrids.cls_attrvals['ALU']
+    cin_const = {attrids.cls_attrvals['ALU_5A_CIN_VCC']: "1'b1", attrids.cls_attrvals['ALU_5A_CIN_GND']: "1'b0"}
+    src = open(path).read()
+    wires = set(re.findall(r'^wire\s+(\S+);', src, re.M))
+    out = []
+    def wire(w):
+        if w not in wires:
+            wires.add(w)
+            out.append(f'wire {w};')
+        return w
+    for (y, x), tile in sorted(tiles.items()):
+        sv = db.shortval.get(db[y, x].ttyp, {})
+        if 'CLS0' not in sv:
+            continue
+        rc = f'R{y+1}C{x+1}'
+        for sl in range(3):
+            av = parse_attrvals(tile, info, sv[f'CLS{sl}'], attrids.cls_attrids, 'CLS')
+            idxs = [2 * sl + k for k in range(2) if av.get(f'MODE_5A_{k}') == alu]
+            if sl == 0 and idxs:
+                v = av.get('ALU_CIN_MUX')
+                if v in cin_const:
+                    out.append(f'assign {wire(rc + "_CIN0")} = {cin_const[v]};')
+                elif v not in (None, attrids.cls_attrvals['ALU_5A_CIN_COUT']):
+                    sys.exit(f'{rc}: ALU_CIN_MUX {v} は未対応')
+            for i in idxs:
+                inst = re.compile(r"^LUT4\s+%s_LUT4_%d\s*\((.*?)\);\ndefparam\s+%s_LUT4_%d\.INIT\s*=\s*16'h(\w+);\n" % (rc, i, rc, i), re.M | re.S)
+                m = inst.search(src)
+                init = int(m[2], 16) if m else 0xffff  # ヒューズが 1 つもない LUT は INIT 16'hffff で、gowin_unpack は出さない
+                if m:
+                    src = src[:m.start()] + src[m.end():]
+                p, g = wire(f'{rc}_ALU{i}_P'), wire(f'{rc}_ALU{i}_G')
+                pins = {k: wire(f'{rc}_{k}{i}') for k in 'ABCD'}
+                cin = wire(f'{rc}_CIN{i}')
+                cout = wire(f'{rc}_CIN{i + 1}' if i != 5 else f'R{y+1}C{x+2}_CIN0')
+                out.append(f"LUT4 {rc}_ALU_{i}_P (.F({p}), .I0({pins['A']}), .I1({pins['B']}), .I2({pins['C']}), .I3({pins['D']}));\n"
+                           f"defparam {rc}_ALU_{i}_P.INIT = 16'h{init:04x};\n"
+                           f"LUT2 {rc}_ALU_{i}_G (.F({g}), .I0({pins['A']}), .I1({pins['B']}));\n"
+                           f"defparam {rc}_ALU_{i}_G.INIT = 4'h{init & 0xf:x};\n"
+                           f"assign {wire(f'{rc}_F{i}')} = {p} ^ {cin};\n"
+                           f"assign {cout} = {p} ? {cin} : {g};")
+    if out:
+        i = src.rindex('endmodule')
+        src = src[:i] + '\n'.join(out) + '\n' + src[i:]
+    open(path, 'w').write(src)
+
 def fix_diff_ios(path):
     """差動の IO かどうかをヒューズで調べてから、gate の差動の IO の形をそろえる。
     gowin_unpack は差動の設定を経験則で見分けるので、規格によっては、差動の入力が普通の IBUF 2 個や差動の出力に、
@@ -510,6 +601,12 @@ def fix_diff_ios(path):
     info = db.rev_logicinfo('IOB')
     def fuses_on(name, x, y, bel, attrs):
         want = {(attrids.iob_attrids[k], attrids.iob_attrvals[v]) for k, v in attrs.items()}
+        # GW5A 系は IOB のヒューズが別のタイルにある（gowin_pack の get_iob_fuses）
+        off = getattr(db[y, x].bels.get(bel), 'fuse_cell_offset', None)
+        if off:
+            x, y = x + off[1], y + off[0]
+        if a.family == 'GW5A-25A' and (x, y, bel) == (91, 2, 'IOBB'):
+            bel = 'IOBA'
         rows = [f for k, f in db.longval[db[y, x].ttyp][bel].items()
                 if all(i >= 0 for i in k) and {tuple(info[i]) for i in k if i} == want]
         if len(rows) != 1 or not rows[0]:
@@ -524,7 +621,12 @@ def fix_diff_ios(path):
         if diff and bel == 'IOBB' and fuses_on(name, x, y, bel, driver) != {False}:
             sys.exit(f'{name}（X{x}Y{y}/{bel}）: 入力なのに、差動の出力のヒューズが立っている')
     outs = [(f'R{y+1}C{x+1}', x, y, True) for (x, y) in diff_io if diffs[f'R{y+1}C{x+1}'][0].startswith('ELVDS')]
-    for name, x, y, diff in outs + plain_outs:
+    if a.family.startswith('GW5A'):
+        # GW5A の DB には ELVDS の N 側の設定（LVCMOS_D）がない。GW5A の差動出力はまだ確かめていない
+        if outs:
+            sys.exit('GW5A の差動出力の検査は未対応')
+    checked = [] if a.family.startswith('GW5A') else plain_outs
+    for name, x, y, diff in outs + checked:
         if fuses_on(name, x, y, 'IOBB', driver) != {diff}:
             sys.exit(f'{name}（X{x}Y{y}/IOBB）: ELVDS の出力{"なのに" if diff else "でないのに"}、N 側の差動の出力のヒューズが'
                      f'{"立っていない" if diff else "立っている"}')
@@ -1054,6 +1156,9 @@ with tempfile.TemporaryDirectory() as td:
     uv = os.path.join(td, 'unpacked.v')
     subprocess.run([f'{oss}/bin/gowin_unpack', '-d', a.family, '-o', uv, a.fs], check=True,
                    stderr=subprocess.DEVNULL)
+    fix_defines(uv)
+    fix_dff67(uv)
+    fix_gw5a_alus(uv)
     drop_pad_only(uv)
     fix_diff_ios(uv)
     add_io_ffs(uv)
