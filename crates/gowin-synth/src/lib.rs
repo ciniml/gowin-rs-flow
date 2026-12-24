@@ -206,7 +206,12 @@ pub fn synthesize(design: &mut Design, opts: &SynthOptions) -> Result<bool, Stri
     ffopt::extract_ce(design);
     ffopt::extract_ce_bits(design);
     wir::clean::clean(design);
-    let used = muladd::map_muladd(design, opts, opts.dsp_mult9_slots);
+    let slots = if opts.dsp5a_tiles > 0 {
+        opts.dsp5a_tiles.saturating_sub(dspreg::dsp5a_tiles_used(design))
+    } else {
+        opts.dsp_mult9_slots
+    };
+    let used = muladd::map_muladd(design, opts, slots);
     mul::map_mul(design, opts, used);
     if opts.dsp_regs {
         dspreg::absorb_dsp_regs(design);

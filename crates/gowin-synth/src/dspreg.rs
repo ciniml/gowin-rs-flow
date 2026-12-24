@@ -257,6 +257,8 @@ pub fn absorb_dsp_regs(d: &mut Design) {
 /// 優先で 0、GSR で 0）。1 つの乗算器の段はすべて同じ制御にし、CLK0・CE0・RESET0 の線を使う。
 /// 1 つのタイルの 2 個の MULT12X12 は CLK・CE・RESET を共有するので、MULT12X12 の制御を変えるとタイルが増えることがある。
 /// `tiles`（DSP のタイルの数）を超えるなら、その MULT12X12 には取り込まない。
+/// 積和（[`crate::muladd`] の `$muladd`）は、出力の側は OREG だけ（PREG は積だけを遅らせ C を遅らせない）で、累算のものは
+/// OREG をすでに使っているので取り込まない（入力の FF は、その制御に合うものだけ）。入力の側は C も C_IREG に取り込む。
 pub fn absorb_dsp5a_regs(d: &mut Design, tiles: usize) {
     let cells: Vec<usize> = (0..d.cells.len())
         .filter(|&i| {
@@ -269,9 +271,21 @@ pub fn absorb_dsp5a_regs(d: &mut Design, tiles: usize) {
     for m in cells {
         let id = CellId(m as u32);
         let small = prim_of(&d.cells[m].kind) == "MULT12X12";
+        let muladd = d.cells[m].name.as_deref().is_some_and(|n| n.starts_with("$muladd"));
+        let have = muladd.then(|| dsp5a_ctl(d, &d.cells[m].kind)).flatten();
+        let outs: &[&str] = if have.is_some() {
+            &[]
+        } else if muladd {
+            &["OREG"]
+        } else {
+            &["OREG", "PREG"]
+        };
+        let ins: &[(&str, &str)] = if muladd { &[("A", "AREG"), ("B", "BREG"), ("C", "C_IREG")] } else { &[("A", "AREG"), ("B", "BREG")] };
         // 最初に取り込める段の制御（下の順に試すのと同じ）
-        let first = out_stage(d, id, None).map(|x| x.0).or_else(|| {
-            ["A", "B"].iter().find_map(|p| in_stage(d, &d.cells[m].kind, p, None).map(|x| x.0))
+        let first = have.or_else(|| {
+            (!outs.is_empty()).then(|| out_stage(d, id, None).map(|x| x.0)).flatten().or_else(|| {
+                ins.iter().find_map(|(p, _)| in_stage(d, &d.cells[m].kind, p, None).map(|x| x.0))
+            })
         });
         let Some(c) = first else { continue };
         let lines = ctl_lines(d, &mut inv, c);
@@ -284,22 +298,46 @@ pub fn absorb_dsp5a_regs(d: &mut Design, tiles: usize) {
                 continue;
             }
         }
-        let mut used = false;
-        for reg in ["OREG", "PREG"] {
+        let mut used = have.is_some();
+        for &reg in outs {
             let Some((_, repl)) = out_stage(d, id, Some(c)) else { break };
             set_stage(&mut d.cells[m].kind, reg);
             d.map_all_nets(|n| *repl.get(&n).unwrap_or(&n));
             used = true;
         }
-        for (port, reg) in [("A", "AREG"), ("B", "BREG")] {
+        for &(port, reg) in ins {
             let Some((_, v)) = in_stage(d, &d.cells[m].kind, port, Some(c)) else { continue };
             set_input(&mut d.cells[m].kind, port, v);
             set_stage(&mut d.cells[m].kind, reg);
             used = true;
         }
-        assert!(used);
-        set_lines(&mut d.cells[m].kind, lines, c);
+        if !used {
+            continue;
+        }
+        if have.is_none() {
+            set_lines(&mut d.cells[m].kind, lines, c);
+        }
     }
+}
+
+/// 累算の積和がすでに使っている制御（OREG を使っていれば、CLK0・CE0・RESET0 の線から。負論理のリセットは Not を外す）。
+fn dsp5a_ctl(d: &Design, k: &CellKind) -> Option<Ctl> {
+    let CellKind::Target { params, .. } = k else { return None };
+    if !matches!(params.get("OREG_CLK"), Some(Param::Str(s)) if s != "BYPASS") {
+        return None;
+    }
+    let asynchronous = matches!(params.get("MULT_RESET_MODE"), Some(Param::Str(s)) if s == "ASYNC");
+    let ce = input(k, "CE").bit(0);
+    let r = input(k, "RESET").bit(0);
+    let reset = match r {
+        Net::Zero => None,
+        Net::Cell(c, 0) => match &d.cells[c.index()].kind {
+            CellKind::Not(v) if v.width() == 1 => Some((v.bit(0), false, asynchronous)),
+            _ => Some((r, true, asynchronous)),
+        },
+        _ => Some((r, true, asynchronous)),
+    };
+    Some(Ctl { clk: input(k, "CLK").bit(0), ce: (ce != Net::One).then_some(ce), reset })
 }
 
 /// 出力の段: DOUT のどのビットも、使い道が制御 `c`（None ならどれでも、ただしすべて同じ）の FF の D だけなら、その制御と、
