@@ -483,3 +483,65 @@ module MULTALU27X18 (DOUT, CASO, SOA, A, B, C, D, SIA, CASI, PSEL, ASEL, CSEL, C
     assign CASO = d_out;
     assign SOA = soa_r;
 endmodule
+
+// DOUT = ACC ± (A0 × B0) ± (A1 × B1) + CASI'（積はどちらも符号付き 12x12 で 24 ビット、48 ビットに符号拡張）。
+// ADD_SUB_0・ADD_SUB_1 がそれぞれの積の符号（1 で減算）。ACC・CASI'・段は MULTALU27X18 と同じ。
+module MULTADDALU12X12 (DOUT, CASO, A0, B0, A1, B1, CASI, ACCSEL, CASISEL, ADDSUB, CLK, CE, RESET);
+    parameter A0REG_CLK = "BYPASS", A0REG_CE = "CE0", A0REG_RESET = "RESET0";
+    parameter A1REG_CLK = "BYPASS", A1REG_CE = "CE0", A1REG_RESET = "RESET0";
+    parameter B0REG_CLK = "BYPASS", B0REG_CE = "CE0", B0REG_RESET = "RESET0";
+    parameter B1REG_CLK = "BYPASS", B1REG_CE = "CE0", B1REG_RESET = "RESET0";
+    parameter ACCSEL_IREG_CLK = "BYPASS", ACCSEL_IREG_CE = "CE0", ACCSEL_IREG_RESET = "RESET0";
+    parameter CASISEL_IREG_CLK = "BYPASS", CASISEL_IREG_CE = "CE0", CASISEL_IREG_RESET = "RESET0";
+    parameter ADDSUB0_IREG_CLK = "BYPASS", ADDSUB0_IREG_CE = "CE0", ADDSUB0_IREG_RESET = "RESET0";
+    parameter ADDSUB1_IREG_CLK = "BYPASS", ADDSUB1_IREG_CE = "CE0", ADDSUB1_IREG_RESET = "RESET0";
+    parameter PREG0_CLK = "BYPASS", PREG0_CE = "CE0", PREG0_RESET = "RESET0";
+    parameter PREG1_CLK = "BYPASS", PREG1_CE = "CE0", PREG1_RESET = "RESET0";
+    parameter FB_PREG_EN = "FALSE";
+    parameter ACCSEL_PREG_CLK = "BYPASS", ACCSEL_PREG_CE = "CE0", ACCSEL_PREG_RESET = "RESET0";
+    parameter CASISEL_PREG_CLK = "BYPASS", CASISEL_PREG_CE = "CE0", CASISEL_PREG_RESET = "RESET0";
+    parameter ADDSUB0_PREG_CLK = "BYPASS", ADDSUB0_PREG_CE = "CE0", ADDSUB0_PREG_RESET = "RESET0";
+    parameter ADDSUB1_PREG_CLK = "BYPASS", ADDSUB1_PREG_CE = "CE0", ADDSUB1_PREG_RESET = "RESET0";
+    parameter OREG_CLK = "BYPASS", OREG_CE = "CE0", OREG_RESET = "RESET0";
+    parameter MULT_RESET_MODE = "SYNC";
+    parameter [47:0] PRE_LOAD = 48'h0;
+    parameter DYN_ADD_SUB_0 = "FALSE", ADD_SUB_0 = 1'b0, DYN_ADD_SUB_1 = "FALSE", ADD_SUB_1 = 1'b0;
+    parameter DYN_CASI_SEL = "FALSE", CASI_SEL = 1'b0;
+    parameter DYN_ACC_SEL = "FALSE", ACC_SEL = 1'b0;
+    output [47:0] DOUT, CASO;
+    input [11:0] A0, B0, A1, B1;
+    input [47:0] CASI;
+    input ACCSEL, CASISEL;
+    input [1:0] ADDSUB, CLK, CE, RESET;
+    localparam M = MULT_RESET_MODE;
+    wire [11:0] a0, b0, a1, b1;
+    GW5A_DSP_REG #(12, A0REG_CLK, A0REG_CE, A0REG_RESET, M) u_a0 (A0, CLK, CE, RESET, a0);
+    GW5A_DSP_REG #(12, B0REG_CLK, B0REG_CE, B0REG_RESET, M) u_b0 (B0, CLK, CE, RESET, b0);
+    GW5A_DSP_REG #(12, A1REG_CLK, A1REG_CE, A1REG_RESET, M) u_a1 (A1, CLK, CE, RESET, a1);
+    GW5A_DSP_REG #(12, B1REG_CLK, B1REG_CE, B1REG_RESET, M) u_b1 (B1, CLK, CE, RESET, b1);
+    wire signed [23:0] m0 = $signed(a0) * $signed(b0), m1 = $signed(a1) * $signed(b1);
+    wire [23:0] out0, out1;
+    GW5A_DSP_REG #(24, PREG0_CLK, PREG0_CE, PREG0_RESET, M) u_p0 (m0, CLK, CE, RESET, out0);
+    GW5A_DSP_REG #(24, PREG1_CLK, PREG1_CE, PREG1_RESET, M) u_p1 (m1, CLK, CE, RESET, out1);
+    wire as0_0, as0_1, as1_0, as1_1, ci_0, ci_1;
+    wire [1:0] acc_i = (DYN_ACC_SEL == "FALSE" ? ACC_SEL : ACCSEL) ? 2'b10 : 2'b01;
+    wire [1:0] acc_0, acc_1;
+    GW5A_DSP_REG #(1, ADDSUB0_IREG_CLK, ADDSUB0_IREG_CE, ADDSUB0_IREG_RESET, M) u_a0i (DYN_ADD_SUB_0 == "FALSE" ? ADD_SUB_0 : ADDSUB[0], CLK, CE, RESET, as0_0);
+    GW5A_DSP_REG #(1, ADDSUB0_PREG_CLK, ADDSUB0_PREG_CE, ADDSUB0_PREG_RESET, M) u_a0p (as0_0, CLK, CE, RESET, as0_1);
+    GW5A_DSP_REG #(1, ADDSUB1_IREG_CLK, ADDSUB1_IREG_CE, ADDSUB1_IREG_RESET, M) u_a1i (DYN_ADD_SUB_1 == "FALSE" ? ADD_SUB_1 : ADDSUB[1], CLK, CE, RESET, as1_0);
+    GW5A_DSP_REG #(1, ADDSUB1_PREG_CLK, ADDSUB1_PREG_CE, ADDSUB1_PREG_RESET, M) u_a1p (as1_0, CLK, CE, RESET, as1_1);
+    GW5A_DSP_REG #(1, CASISEL_IREG_CLK, CASISEL_IREG_CE, CASISEL_IREG_RESET, M) u_cii (DYN_CASI_SEL == "FALSE" ? CASI_SEL : CASISEL, CLK, CE, RESET, ci_0);
+    GW5A_DSP_REG #(1, CASISEL_PREG_CLK, CASISEL_PREG_CE, CASISEL_PREG_RESET, M) u_cip (ci_0, CLK, CE, RESET, ci_1);
+    GW5A_DSP_REG #(2, ACCSEL_IREG_CLK, ACCSEL_IREG_CE, ACCSEL_IREG_RESET, M) u_aci (acc_i, CLK, CE, RESET, acc_0);
+    GW5A_DSP_REG #(2, ACCSEL_PREG_CLK, ACCSEL_PREG_CE, ACCSEL_PREG_RESET, M) u_acp (acc_0, CLK, CE, RESET, acc_1);
+    wire [47:0] d_out, fb_r;
+    wire [47:0] dout_reg = FB_PREG_EN == "FALSE" ? d_out : fb_r;
+    wire [47:0] acc_load = acc_1[1] ? dout_reg : (acc_1 == 2'b01 ? PRE_LOAD : 48'b0);
+    wire [47:0] m_out0 = {{24{out0[23]}}, out0}, m_out1 = {{24{out1[23]}}, out1};
+    wire [47:0] d_casi = ci_1 ? CASI : 48'b0;
+    wire [47:0] alu = acc_load + (as0_1 ? -m_out0 : m_out0) + (as1_1 ? -m_out1 : m_out1) + d_casi;
+    GW5A_DSP_REG #(48, OREG_CLK, OREG_CE, OREG_RESET, M) u_o (alu, CLK, CE, RESET, d_out);
+    GW5A_DSP_REG #(48, FB_PREG_EN == "FALSE" ? "BYPASS" : OREG_CLK, OREG_CE, OREG_RESET, M) u_fb (d_out, CLK, CE, RESET, fb_r);
+    assign DOUT = d_out;
+    assign CASO = d_out;
+endmodule

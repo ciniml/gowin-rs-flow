@@ -1,6 +1,7 @@
 //! 積と和の組み合わせ（`a * b + c`、`a * b - c * d`、`acc += a * b`）を DSP の積和（MULTALU18X18・MULTADDALU18X18）にする。
 //! [`crate::mul`] の前に動かす（ここで使わなかった乗算はそのあと MULT9X9・MULT18X18 などになる）。
-//! GW5A（[`SynthOptions::dsp5a_tiles`]）では、積 1 つの和だけを MULTALU27X18 にする（[`build5a`]。鎖と 2 つの積はまだ）。
+//! GW5A（[`SynthOptions::dsp5a_tiles`]）では、積 1 つの和を MULTALU27X18 に、符号付き 12x12 に収まる積ちょうど 2 つの和を
+//! MULTADDALU12X12 にする（[`build5a`]。ほかの項があれば片方の積を C に回す。鎖はまだ）。
 //!
 //! **和の木**: 幅 w（≤ 54）の `Add`・`Sub` から、使い道がその和だけの同じ幅の `Add`・`Sub`・`Mul` をたどり、符号付きの項の並びにする。
 //! 積の項は、両方の入力の意味のある幅が 18 ビット以下（[`crate::mul`] と同じ判定）のもの。積が 1 つなら MULTALU18X18、
@@ -141,6 +142,22 @@ fn is_prod(d: &Design, refs: &HashMap<CellId, usize>, c: CellId, opts: &SynthOpt
     if opts.dsp5a_tiles > 0 { product5a(d, refs, c, opts).is_some() } else { product(d, c, opts).is_some() }
 }
 
+/// GW5A: 積が MULTADDALU12X12 の 12x12（符号付き）に収まるか。(A, B)（12 ビットに拡張）
+fn small12(d: &Design, c: CellId, opts: &SynthOptions) -> Option<(Value, Value)> {
+    let CellKind::Mul(a, b) = &d.cells[c.index()].kind else { return None };
+    let w = a.width();
+    let (na, sa) = shape5a(a, w);
+    let (nb, sb) = shape5a(b, w);
+    let sw = |n: usize, s: bool| n + usize::from(!s);
+    if na == 0 || nb == 0 || sw(na, sa) > 12 || sw(nb, sb) > 12 || na.max(nb) < opts.dsp_min_width {
+        return None;
+    }
+    let ext = |v: &Value, n: usize, s: bool| -> Value {
+        Value((0..12).map(|i| if i < n { v.bit(i) } else if s { v.bit(n - 1) } else { Net::Zero }).collect())
+    };
+    Some((ext(a, na, sa), ext(b, nb, sb)))
+}
+
 /// 2 つの乗算が同じ入力か（順番は問わない）。
 fn same_mul(d: &Design, x: CellId, y: CellId) -> bool {
     match (&d.cells[x.index()].kind, &d.cells[y.index()].kind) {
@@ -255,7 +272,7 @@ pub fn map_muladd(d: &mut Design, opts: &SynthOptions, slots: usize) -> usize {
     if !opts.dsp || !opts.dsp_alu {
         return 0;
     }
-    // GW5A は MULTALU27X18 で、積は 1 つだけ（`slots` はタイルの数、1 つの積和で 1 タイル）
+    // GW5A は MULTALU27X18 か MULTADDALU12X12（`slots` はタイルの数、1 つの積和で 1 タイル）
     let g5 = opts.dsp5a_tiles > 0;
     let (unit, max_w) = if g5 { (1, MAX_W5A) } else { (ALU_SLOTS, MAX_W) };
     factor_mux(d, opts);
@@ -314,7 +331,7 @@ pub fn map_muladd(d: &mut Design, opts: &SynthOptions, slots: usize) -> usize {
         let n_prods = terms.iter().filter(|(_, t)| matches!(t, Term::Prod(_))).count();
         // 積が 3 つ以上で、マクロが 2 つ以上空いていれば鎖にする
         let chain = !g5 && n_prods >= 3 && macros >= 2;
-        let cap = if g5 { 1 } else { 2 };
+        let cap = 2;
         for (neg, t) in terms {
             match t {
                 Term::Prod(c) if prods.len() < cap || chain => prods.push((neg, c)),
@@ -325,7 +342,7 @@ pub fn map_muladd(d: &mut Design, opts: &SynthOptions, slots: usize) -> usize {
         if prods.is_empty() || (prods.len() == 1 && others.is_empty()) {
             continue;
         }
-        if prods.len() == 2 && !chain {
+        if prods.len() == 2 && !chain && !g5 {
             if prods[0].0 && !prods[1].0 {
                 prods.swap(0, 1);
             }
@@ -357,7 +374,8 @@ pub fn map_muladd(d: &mut Design, opts: &SynthOptions, slots: usize) -> usize {
                     .iter()
                     .position(|(neg, v)| !neg && (v.slice(0, w) == q || acc_mux(d, &refs, v, &q, w).is_some()));
                 // MULTADDALU18X18 のモード 1 は C を使えない（鎖なら最後の MULTALU18X18 のモード 1 で累算する）
-                let fits = pos.is_some_and(|_| chain || prods.len() == 1 || others.len() == 1);
+                // GW5A は積 2 つでも C か MULTADDALU12X12 で累算できる
+                let fits = pos.is_some_and(|_| g5 || chain || prods.len() == 1 || others.len() == 1);
                 if let (Some(p), true) = (pos, fits) {
                     let (_, v) = others.remove(p);
                     let load = if v.slice(0, w) == q {
@@ -382,7 +400,16 @@ pub fn map_muladd(d: &mut Design, opts: &SynthOptions, slots: usize) -> usize {
             continue;
         }
         if g5 {
-            build5a(d, &refs, opts, i, w, root, prods[0], others, acc, &mut replace);
+            // 積 2 つ: どちらも 12x12 に収まり、ほかの項がなければ MULTADDALU12X12。そうでなければ 12x12 に収まらない方を
+            // MULTALU27X18 に、もう片方は C に（その乗算は後の map_mul で DSP にする）
+            if prods.len() == 2 && !(others.is_empty() && prods.iter().all(|p| small12(d, p.1, opts).is_some())) {
+                if small12(d, prods[0].1, opts).is_some() {
+                    prods.swap(0, 1);
+                }
+                let (neg, c) = prods.pop().unwrap();
+                others.push((neg, d.output(c)));
+            }
+            build5a(d, &refs, opts, i, w, root, &prods, others, acc, &mut replace);
             used += 1;
             continue;
         }
@@ -477,8 +504,10 @@ type Acc = Option<(CellId, Ctl, Net, Option<Net>)>;
 /// GW5A の積和の結果の幅（MULTALU27X18 の DOUT）。
 const MAX_W5A: usize = 48;
 
-/// GW5A: 積 1 つの積和を MULTALU27X18 にする: DOUT = ACC ± A*B ± C（ADD_SUB_0 が積、ADD_SUB_1 が C の符号）。
-/// ほかの項は C にまとめる（C_SEL = 1）。累算なら出力のレジスタ（OREG）に FF を取り込み、ACC を DOUT の帰還にする
+/// GW5A: 積和を MULTALU27X18 か MULTADDALU12X12 にする。積 1 つなら MULTALU27X18: DOUT = ACC ± A*B ± C（ADD_SUB_0 が積、ADD_SUB_1 が C の符号）。
+/// ほかの項は C にまとめる（C_SEL = 1）。積 2 つ（`prods` が 2 個、ほかの項なし）なら MULTADDALU12X12 にする:
+/// DOUT = ACC ± A0*B0 ± A1*B1（ADD_SUB_0・ADD_SUB_1 がそれぞれの積の符号）。
+/// 累算なら出力のレジスタ（OREG）に FF を取り込み、ACC を DOUT の帰還にする
 /// （ACCSEL = ACCLOAD。ACCLOAD が 1 に決まっていれば ACC_SEL = 1）。累算でなければ ACC は PRE_LOAD（0）。
 #[allow(clippy::too_many_arguments)]
 fn build5a(
@@ -488,28 +517,51 @@ fn build5a(
     i: usize,
     w: usize,
     root: CellId,
-    prod: (bool, CellId),
+    prods: &[(bool, CellId)],
     others: Vec<(bool, Value)>,
     acc: Acc,
     replace: &mut HashMap<Net, Net>,
 ) {
-    let others: Vec<(bool, Value)> = others.into_iter().map(|(n, v)| (n, v.slice(0, w))).collect();
-    let (c_val, c_sub) = combine(d, &others, w);
-    let c48 = Value((0..MAX_W5A).map(|k| if k < w { c_val.bit(k) } else { Net::Zero }).collect());
-    let (neg, m) = prod;
-    let ops = product5a(d, refs, m, opts).unwrap();
-    let (dv, psel, psub) = match ops.pre {
-        Some((v, sub)) => (v, true, sub),
-        None => (Value::zero(26), false, false),
-    };
     let bit = |b: bool| Param::Bits(vec![b]);
     let mut params: BTreeMap<String, Param> = BTreeMap::new();
-    for (k, v) in [("P_SEL", psel), ("A_SEL", false), ("CASI_SEL", false), ("P_ADDSUB", psub)] {
-        params.insert(k.into(), bit(v));
+    let mut inputs: Vec<(String, Value)>;
+    let two = prods.len() == 2;
+    if two {
+        debug_assert!(others.is_empty());
+        let (a0, b0) = small12(d, prods[0].1, opts).unwrap();
+        let (a1, b1) = small12(d, prods[1].1, opts).unwrap();
+        params.insert("ADD_SUB_0".into(), bit(prods[0].0));
+        params.insert("ADD_SUB_1".into(), bit(prods[1].0));
+        inputs = vec![("A0".to_string(), a0), ("B0".into(), b0), ("A1".into(), a1), ("B1".into(), b1)];
+    } else {
+        let others: Vec<(bool, Value)> = others.into_iter().map(|(n, v)| (n, v.slice(0, w))).collect();
+        let (c_val, c_sub) = combine(d, &others, w);
+        let c48 = Value((0..MAX_W5A).map(|k| if k < w { c_val.bit(k) } else { Net::Zero }).collect());
+        let (neg, m) = prods[0];
+        let ops = product5a(d, refs, m, opts).unwrap();
+        let (dv, psel, psub) = match ops.pre {
+            Some((v, sub)) => (v, true, sub),
+            None => (Value::zero(26), false, false),
+        };
+        for (k, v) in [("P_SEL", psel), ("A_SEL", false), ("P_ADDSUB", psub)] {
+            params.insert(k.into(), bit(v));
+        }
+        params.insert("C_SEL".into(), bit(!others.is_empty()));
+        params.insert("ADD_SUB_0".into(), bit(neg));
+        params.insert("ADD_SUB_1".into(), bit(c_sub));
+        inputs = vec![
+            ("A".to_string(), ops.a),
+            ("B".into(), ops.b),
+            ("C".into(), c48),
+            ("D".into(), dv),
+            ("SIA".into(), Value::zero(27)),
+            ("CASI".into(), Value::zero(MAX_W5A)),
+        ];
+        for p in ["PSEL", "ASEL", "CSEL", "PADDSUB"] {
+            inputs.push((p.into(), Value::from(Net::Zero)));
+        }
     }
-    params.insert("C_SEL".into(), bit(!others.is_empty()));
-    params.insert("ADD_SUB_0".into(), bit(neg));
-    params.insert("ADD_SUB_1".into(), bit(c_sub));
+    params.insert("CASI_SEL".into(), bit(false));
     params.insert("PRE_LOAD".into(), Param::Bits(vec![false; MAX_W5A]));
     let (load, clk, ce, rst, asynchronous) = match acc {
         Some((_, ctl, load, rst)) => {
@@ -531,25 +583,16 @@ fn build5a(
         _ => params.insert("DYN_ACC_SEL".into(), Param::Str("TRUE".into())),
     };
     params.insert("MULT_RESET_MODE".into(), Param::Str(if asynchronous { "ASYNC" } else { "SYNC" }.into()));
-    let mut inputs = vec![
-        ("A".to_string(), ops.a),
-        ("B".into(), ops.b),
-        ("C".into(), c48),
-        ("D".into(), dv),
-        ("SIA".into(), Value::zero(27)),
-        ("CASI".into(), Value::zero(MAX_W5A)),
-    ];
-    for p in ["PSEL", "ASEL", "CSEL", "CASISEL", "PADDSUB"] {
-        inputs.push((p.into(), Value::from(Net::Zero)));
-    }
+    inputs.push(("CASISEL".into(), Value::from(Net::Zero)));
     inputs.push(("ACCSEL".into(), Value::from(if matches!(load, Net::Zero | Net::One) { Net::Zero } else { load })));
     inputs.push(("ADDSUB".into(), Value::zero(2)));
     inputs.push(("CLK".into(), Value(vec![clk, Net::Zero])));
     inputs.push(("CE".into(), Value(vec![ce, Net::Zero])));
     inputs.push(("RESET".into(), Value(vec![rst, Net::Zero])));
+    let prim = if two { "MULTADDALU12X12" } else { "MULTALU27X18" };
     let cell = d.add_named(
-        CellKind::Target { prim: "MULTALU27X18".into(), params, inputs, outputs: vec![("DOUT".into(), MAX_W5A)] },
-        format!("$muladd{i}$multalu27x18"),
+        CellKind::Target { prim: prim.into(), params, inputs, outputs: vec![("DOUT".into(), MAX_W5A)] },
+        format!("$muladd{i}${}", prim.to_lowercase()),
     );
     let dout = d.output(cell);
     let src = match acc {

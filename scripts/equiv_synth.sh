@@ -3,7 +3,7 @@
 # Yosys の Gowin セルのシミュレーションモデル（techlibs/gowin/cells_sim.v）で展開して調べる。
 # rPLL・BSRAM（pROM、SDPB など）・IO のシリアライザ（OSER10、IDES10、IDDR など）・CLKDIV は中身を調べず、両側でポートを上位のポートとして切り出す。
 # 差動の出力・入力（合成前の ELVDS_OBUF・TLVDS_OBUF・ELVDS_IBUF・TLVDS_IBUF、合成後の DIFF つきの OBUF・IBUF の組）は P 側だけを比べる。
-# DSP の乗算器（MULT9X9・MULT18X18 など、GW5A の MULT12X12・MULTALU27X18）は scripts/sim/gowin_dsp_sim.v のモデルで展開する
+# DSP の乗算器（MULT9X9・MULT18X18 など、GW5A の MULT12X12・MULTALU27X18・MULTADDALU12X12）は scripts/sim/gowin_dsp_sim.v のモデルで展開する
 # （18x18 より広いものは SAT で重いことがある）。
 #   使い方: scripts/equiv_synth.sh <gold.json> <gate.json> [トップ]
 set -euo pipefail

@@ -259,11 +259,11 @@ pub fn absorb_dsp_regs(d: &mut Design) {
 /// `tiles`（DSP のタイルの数）を超えるなら、その MULT12X12 には取り込まない。
 /// 積和（[`crate::muladd`] の `$muladd`）は、出力の側は OREG だけ（PREG は積だけを遅らせ C を遅らせない）で、累算のものは
 /// OREG をすでに使っているので取り込まない（入力の FF は、その制御に合うものだけ）。入力の側は C も C_IREG に取り込む。
-/// 前置加算器の D は DREG に取り込む。
+/// 前置加算器の D は DREG に取り込む。MULTADDALU12X12（積 2 つの積和）の入力は A0REG・B0REG・A1REG・B1REG に取り込む。
 pub fn absorb_dsp5a_regs(d: &mut Design, tiles: usize) {
     let cells: Vec<usize> = (0..d.cells.len())
         .filter(|&i| {
-            matches!(&d.cells[i].kind, CellKind::Target { prim, .. } if prim == "MULT12X12" || prim == "MULTALU27X18")
+            matches!(&d.cells[i].kind, CellKind::Target { prim, .. } if ["MULT12X12", "MULTALU27X18", "MULTADDALU12X12"].contains(&prim.as_str()))
                 && d.cells[i].name.as_deref().is_some_and(|n| n.starts_with("$mul"))
         })
         .collect();
@@ -281,7 +281,9 @@ pub fn absorb_dsp5a_regs(d: &mut Design, tiles: usize) {
         } else {
             &["OREG", "PREG"]
         };
-        let ins: &[(&str, &str)] = if muladd {
+        let ins: &[(&str, &str)] = if prim_of(&d.cells[m].kind) == "MULTADDALU12X12" {
+            &[("A0", "A0REG"), ("B0", "B0REG"), ("A1", "A1REG"), ("B1", "B1REG")]
+        } else if muladd {
             &[("A", "AREG"), ("B", "BREG"), ("D", "DREG"), ("C", "C_IREG")]
         } else if small {
             &[("A", "AREG"), ("B", "BREG")]
