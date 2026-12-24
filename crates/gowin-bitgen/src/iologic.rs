@@ -65,8 +65,9 @@ pub fn is_io_ff(t: &str) -> bool {
 }
 
 /// IO の中の FF 1 個の属性。公式ツールが FF の 20 種類について立てるヒューズに合わせた（gowin_pack は対応していない）。
-/// 戻り値の 2 つめは、セット／リセットを使うか。
-fn io_ff_attrs(c: &PlacedCell) -> Result<(Vec<(&'static str, &'static str)>, bool)> {
+/// 戻り値の 2 つめは、セット／リセットを使うか。`gw5` は GW5A 系（公式ツールは、非同期でない FF ならセット／リセットが
+/// なくても SRMODE=LSR_OVER_CE を立てる。GW5A-25A の 20 種類 × A・B で確かめた）。
+fn io_ff_attrs(c: &PlacedCell, gw5: bool) -> Result<(Vec<(&'static str, &'static str)>, bool)> {
     let (out, ff) = match c.typ.strip_prefix(OREG) {
         Some(ff) => (true, ff),
         None => (false, c.typ.strip_prefix(IREG).ok_or_else(|| anyhow!("IO の中の FF でない: {}", c.typ))?),
@@ -110,7 +111,7 @@ fn io_ff_attrs(c: &PlacedCell) -> Result<(Vec<(&'static str, &'static str)>, boo
             av.push(("IREG_REGSET", "SET"));
         }
     }
-    if matches!(sr, "S" | "R") {
+    if matches!(sr, "S" | "R") || (gw5 && sr.is_empty()) {
         av.push(("SRMODE", "LSR_OVER_CE"));
     }
     // 反転の LUT を吸収した CE・セット／リセット（入力と出力の FF で共有の設定）
@@ -125,16 +126,16 @@ fn io_ff_attrs(c: &PlacedCell) -> Result<(Vec<(&'static str, &'static str)>, boo
 
 /// IO の中の FF の属性値。同じサイトに入力と出力の FF があれば、まとめて 1 回で引く（使わない側のセット／リセットを
 /// 切る行が、もう片方の設定と打ち消し合うため）。入力の FF は、同じサイトに出力の FF があれば None（そちらで引く）。
-pub fn io_ff_attrvals(db: &ChipDb, c: &PlacedCell, cells: &[PlacedCell]) -> Result<Option<HashSet<i64>>> {
+pub fn io_ff_attrvals(db: &ChipDb, c: &PlacedCell, cells: &[PlacedCell], gw5: bool) -> Result<Option<HashSet<i64>>> {
     let s = site(&c.idx);
     let partner = cells.iter().find(|x| x.x == c.x && x.y == c.y && site(&x.idx) == s && x.name != c.name && is_io_ff(&x.typ));
     if c.typ.starts_with(IREG) && partner.is_some() {
         return Ok(None);
     }
-    let (mut av, lsr_o) = io_ff_attrs(c)?;
+    let (mut av, lsr_o) = io_ff_attrs(c, gw5)?;
     let mut lsr_i = false;
     if let Some(p) = partner {
-        let (pv, l) = io_ff_attrs(p)?;
+        let (pv, l) = io_ff_attrs(p, gw5)?;
         lsr_i = l;
         av.extend(pv);
     } else if c.typ.starts_with(IREG) {

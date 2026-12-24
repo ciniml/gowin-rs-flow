@@ -108,5 +108,5 @@ gowin = { path = "<このリポジトリの場所>/lib/gowin" }
 
 ## 制限
 
-- ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA・OSCA・IO ロジック・CLKDIV と、DSP（インスタンスしたものと、`*` から推論したもの）なら `build` が通ります（IO の中の FF はまだです。GW5A には GW_JTAG がありません。DB に遅延がないので、STA は IO ロジックと DSP を調べません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。
+- ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA・OSCA・IO ロジック・CLKDIV と、DSP（インスタンスしたものと、`*` から推論したもの）なら `build` が通ります（パッドの隣の FF は、ほかのファミリと同じく IO の中に入れます。GW5A には GW_JTAG がありません。DB に遅延がないので、STA は IO ロジックと DSP を調べません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。
 - SDC: `create_clock` だけです（`set_clock_groups` は受け付けますが、結果は変わりません）。クロックをまたぐ経路は、同じ PLL の出力どうしのような関係のあるクロックの間でも検査しません。

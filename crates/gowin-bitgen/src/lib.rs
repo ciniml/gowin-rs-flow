@@ -690,10 +690,19 @@ impl Packer<'_> {
             _ if t.starts_with("DFF") => self.dff(c)?,
             "IBUF" | "OBUF" | "TBUF" | "IOBUF" => self.io(c, cells)?,
             _ if iologic::is_io_ff(t) => {
-                if let Some(av) = iologic::io_ff_attrvals(self.db, c, cells)? {
-                    let table = format!("IOLOGIC{}", iologic::site(&c.idx));
-                    let b = self.db.shortval_fuses(self.db.dev.ttyp(c.x, c.y), &av, &table)?;
-                    self.fuses.set(self.db, c.x, c.y, b);
+                if let Some(av) = iologic::io_ff_attrvals(self.db, c, cells, self.series == Series::Gw5a)? {
+                    let site = iologic::site(&c.idx);
+                    let table = format!("IOLOGIC{site}");
+                    // GW5A 系の B 側のヒューズは IOB の fuse_cell_offset のタイルにある
+                    let (mut x, mut y) = (c.x, c.y);
+                    if self.series == Series::Gw5a
+                        && let Some((dr, dc)) = self.db.dev.tile(x, y).bels.get(&format!("IOB{site}")).and_then(|b| b.fuse_cell_offset)
+                    {
+                        x = (x as i64 + dc) as usize;
+                        y = (y as i64 + dr) as usize;
+                    }
+                    let b = self.db.shortval_fuses(self.db.dev.ttyp(x, y), &av, &table)?;
+                    self.fuses.set(self.db, x, y, b);
                 }
             }
             _ if iologic::is_iologic(t) => {

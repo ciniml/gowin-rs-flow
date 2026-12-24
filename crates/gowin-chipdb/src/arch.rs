@@ -272,8 +272,14 @@ impl Builder<'_> {
     }
 
     fn bel(&mut self, x: usize, y: usize, name: &str, typ: BelType, pins: &[(&str, String)]) {
-        let pins = pins.iter().map(|(p, w)| (p.to_string(), self.wire(x, y, w))).collect();
-        self.bels.push((x as u16, y as u16, name.to_string(), typ, pins));
+        self.bel_ext(x, y, name, typ, pins, &[]);
+    }
+
+    /// `ext` = ほかのタイルのワイヤにつながるピン (ピン, (列, 行, ワイヤ))。
+    fn bel_ext(&mut self, x: usize, y: usize, name: &str, typ: BelType, pins: &[(&str, String)], ext: &[(&str, (usize, usize, String))]) {
+        let mut v: Vec<(String, u32)> = pins.iter().map(|(p, w)| (p.to_string(), self.wire(x, y, w))).collect();
+        v.extend(ext.iter().map(|(p, (wx, wy, w))| (p.to_string(), self.wire(*wx, *wy, w))));
+        self.bels.push((x as u16, y as u16, name.to_string(), typ, v));
     }
 
     /// 端の外に出た方向つき配線を折り返す（`gowin_arch_gen.uturn`）。
@@ -331,6 +337,16 @@ impl Arch {
             .collect();
         let has_dff67 = dev.chip_flags.iter().any(|f| f == "HAS_DFF67");
         let sd_ttypes = dev.ff_sel_ttypes();
+        // GW5A 系の IO の B は隣のタイルにある（A のタイルの IOLOGICCLK0 などはその別名）。(列, 行) → B のタイル (列, 行)
+        let iob_b_tile: HashMap<(usize, usize), (usize, usize)> = dev
+            .nodes
+            .iter()
+            .filter_map(|(_, ws)| {
+                let (r, c, _) = ws.iter().find(|w| w.2 == "IOLOGICCLK0")?;
+                let (nr, nc, _) = ws.iter().find(|w| w.2 == "CLK0")?;
+                Some(((*c as usize, *r as usize), (*nc as usize, *nr as usize)))
+            })
+            .collect();
 
         let mut b = Builder {
             dev,
@@ -467,20 +483,26 @@ impl Arch {
                                 .collect();
                             pins.sort();
                             // IO の中の FF の CE は CE0・CE1（公式ツールのビットストリームで確かめた。portmap の CE は
-                            // IODELAY の VALUE と同じワイヤで、FF のものではない）
+                            // IODELAY の VALUE と同じワイヤで、FF のものではない）。入力の FF（IREG_*）の Q は A なら F0、
+                            // B なら Q0。GW5A 系の B は隣のタイル（IOLOGICB の設定もそこにある）の CE0 と F0
                             let site = &name[7..];
-                            let ce = if site == "A" { "CE0" } else { "CE1" };
-                            // 入力の FF（IREG_*）の Q は A なら F0、B なら Q0
+                            let gw5b = if site == "B" { iob_b_tile.get(&(x, y)).copied() } else { None };
+                            let (ce, q) = match (site, gw5b) {
+                                ("A", _) => ("CE0", "F0"),
+                                (_, Some(_)) => ("CE0", "IOLOGICF0"),
+                                _ => ("CE1", "Q0"),
+                            };
+                            let ce_w = gw5b.map_or((x, y, ce.to_string()), |(bx, by)| (bx, by, ce.to_string()));
                             let mut ipins = pins.clone();
-                            ipins.push(("IREG_Q", if site == "A" { "F0" } else { "Q0" }.to_string()));
-                            ipins.push(("IREG_CE", ce.to_string()));
-                            b.bel(x, y, &format!("{name}I"), BelType::Iologic, &ipins);
+                            ipins.push(("IREG_Q", q.to_string()));
+                            b.bel_ext(x, y, &format!("{name}I"), BelType::Iologic, &ipins, &[("IREG_CE", ce_w.clone())]);
                             // 出力の FF（OREG_*）の D は IOB の I と同じワイヤ
+                            let mut ext = Vec::new();
                             if let Some(w) = tile.bels.get(&format!("IOB{site}")).and_then(|b| b.portmap.get("I")) {
                                 pins.push(("OREG_D", w.clone()));
-                                pins.push(("OREG_CE", ce.to_string()));
+                                ext.push(("OREG_CE", ce_w));
                             }
-                            b.bel(x, y, &format!("{name}O"), BelType::Iologic, &pins);
+                            b.bel_ext(x, y, &format!("{name}O"), BelType::Iologic, &pins, &ext);
                         }
                     }
                     TileClass::Other => {

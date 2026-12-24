@@ -62,11 +62,31 @@ def insert_gate(src, db, tiles):
     an, vn = {v: k for k, v in attrids.iologic_attrids.items()}, attrids.iologic_num2val
     name = lambda i: ('!' if i < 0 else '') + f'{an.get(info[abs(i)][0])}={vn.get(info[abs(i)][1])}'
     tables = {}
+    # GW5A 系: B の IOB の IO ロジックの設定は、IOB の fuse_cell_offset のタイル（隣）の IOLOGICB の表にあり、FF の
+    # クロック・CE・セット／リセット・入力の FF の Q も、そのタイルの CLK0・CE0・LSR0・F0（ヒューズのタイル → IOB のタイル）
+    b_io = {}
+    for r in range(db.rows):
+        for c in range(db.cols):
+            off = getattr(db[r, c].bels.get('IOBB'), 'fuse_cell_offset', None)
+            if off:
+                b_io[(r + off[0], c + off[1])] = (r, c)
+    # gowin_unpack と同じく、ノードでつながったワイヤは名前のいちばん短いものにする（GW5A の B の IOBB_C2 など）
+    alias = {}
+    for _, ws in db.nodes.values():
+        ws = sorted(ws, key=lambda w: len(w[2]))
+        for w in ws[1:]:
+            alias[f'R{w[0]+1}C{w[1]+1}_{w[2]}'] = f'R{ws[0][0]+1}C{ws[0][1]+1}_{ws[0][2]}'
+    wn = lambda n: alias.get(n, n)
     for (r, c), t in tiles.items():
         for ab in 'AB':
             table = db.shortval.get(db[r, c].ttyp, {}).get(f'IOLOGIC{ab}')
             if not table:
                 continue
+            gw5 = bool(b_io)
+            if gw5 and ab == 'B' and (r, c) not in b_io:
+                continue
+            ir, ic = b_io[(r, c)] if gw5 and ab == 'B' else (r, c)
+            rci = f'R{ir+1}C{ic+1}'  # IOB のタイル
             key = (db[r, c].ttyp, ab)
             if key not in tables:
                 tables[key] = {frozenset(name(i) for i in k if i): v for k, v in table.items()}
@@ -74,7 +94,7 @@ def insert_gate(src, db, tiles):
             on = lambda *a: bool(rows.get(frozenset(a))) and all(t[y][x] for y, x in rows[frozenset(a)])
             any_on = lambda pre: any(all(x.startswith(pre) for x in k) and all(t[y][x] for y, x in v) for k, v in rows.items() if k and v)
             rc = f'R{r+1}C{c+1}'
-            clk, ce, lsr = PINS[ab]
+            clk, ce, lsr = PINS['A' if gw5 else ab]
             bad = [a for a in ('OREG_OUTREGMODE=LATCH', 'IREG_INREGMODE=LATCH', 'GSR=DISGSR') if on(a)]
             def inv(w, what):
                 # IO ロジックの中の反転（配置が反転の LUT を吸収したもの）
@@ -86,7 +106,7 @@ def insert_gate(src, db, tiles):
                 return v
             if on('TSMUX_TS=INV'):
                 # トライステートの OEN の反転（IOB の TRIMUX_PADDT=INV と同じヒューズ。gowin_unpack は読まない）
-                mt = re.search(r'^(?:TBUF|IOBUF)\s+%s_\w+_%s\s*\(([^;]*?)\.OEN\((\S+?)\)' % (rc, ab), src, re.M)
+                mt = re.search(r'^(?:TBUF|IOBUF)\s+%s_\w+_%s\s*\(([^;]*?)\.OEN\((\S+?)\)' % (rci, ab), src, re.M)
                 if not mt:
                     raise SystemExit(f'{rc} IO{ab} で OEN を反転しているのに、トライステートのバッファがない')
                 v = inv(mt[2], 'OEN')
@@ -95,13 +115,14 @@ def insert_gate(src, db, tiles):
             inp = on('CLKIMUX=ENABLE') and not any_on('INMODE=')     # INMODE: IDDR・IDES など
             if ab == 'B':
                 # 4 倍以上の IDES・OSER（DDR3 の DQ など）は A 側のものが B 側も使う
-                ta = db.shortval.get(db[r, c].ttyp, {}).get('IOLOGICA')
-                ka = (db[r, c].ttyp, 'A')
+                ta = db.shortval.get(db[ir, ic].ttyp, {}).get('IOLOGICA')
+                ka = (db[ir, ic].ttyp, 'A')
                 if ta and ka not in tables:
                     tables[ka] = {frozenset(name(i) for i in k if i): v for k, v in ta.items()}
                 ra = tables.get(ka, {})
+                ti = tiles[(ir, ic)]  # A 側の表は IOB のタイルのビット
                 wide = any(all(x.startswith(('INMODE=IDDRX', 'OUTMODE=ODDRX', 'INMODE=MIDDRX', 'OUTMODE=MODDRX')) and not x.endswith('X1') for x in k)
-                           and all(t[y][x] for y, x in v) for k, v in ra.items() if k and v)
+                           and all(ti[y][x] for y, x in v) for k, v in ra.items() if k and v)
                 if wide:
                     out = inp = False
             if (out or inp) and bad:
@@ -113,9 +134,9 @@ def insert_gate(src, db, tiles):
                 neg = on('CLKOMUX_CLK=INV', 'OREG_OUTREGMODE=FF') if io == 'O' else on('CLKIMUX_1=0', 'IREG_INREGMODE=FF')
                 kind = 'DFF' + ('N' if neg else '')
                 regset = on('OREG_REGSET=SET') if io == 'O' else on('IREG_REGSET=SET')
-                pins = {'CLK': f'{rc}_{clk}'}
-                lsr_w = inv(f'{rc}_{lsr}', 'LSR') if on('LSRMUX_LSR=INV') else f'{rc}_{lsr}'
-                ce_w = inv(f'{rc}_{ce}', 'CE') if on('CEIOMUX_CE=INV') else f'{rc}_{ce}'
+                pins = {'CLK': wn(f'{rc}_{clk}')}
+                lsr_w = inv(wn(f'{rc}_{lsr}'), 'LSR') if on('LSRMUX_LSR=INV') else wn(f'{rc}_{lsr}')
+                ce_w = inv(wn(f'{rc}_{ce}'), 'CE') if on('CEIOMUX_CE=INV') else wn(f'{rc}_{ce}')
                 if on(f'!LSR{p}MUX_0=0'):
                     s_ = {(1, 1): 'S', (0, 1): 'R', (1, 0): 'P', (0, 0): 'C'}[regset, on('SRMODE=LSR_OVER_CE')]
                     kind += s_
@@ -126,25 +147,25 @@ def insert_gate(src, db, tiles):
                 if not on(f'CE{p}MUX_1=1'):
                     kind += 'E'
                     pins['CE'] = ce_w
-                iob = db[r, c].bels[f'IOB{ab}'].portmap
+                iob = db[ir, ic].bels[f'IOB{ab}'].portmap
                 if io == 'O':
                     q = f'oreg_q_{rc}_{ab}'
-                    pins['D'] = f'{rc}_{iob["I"]}'
-                    src, n = re.subn(r'^((?:[ET]LVDS_)?(?:OBUF|TBUF|IOBUF)\s+%s_\w+_%s\s*\([^;]*?\.I\()(\S+?)\)' % (rc, ab),
+                    pins['D'] = wn(f'{rci}_{iob["I"]}')
+                    src, n = re.subn(r'^((?:[ET]LVDS_)?(?:OBUF|TBUF|IOBUF)\s+%s_\w+_%s\s*\([^;]*?\.I\()(\S+?)\)' % (rci, ab),
                                      lambda g: f'{g[1]}{q})' if g[2] == pins['D'] else g[0], src, flags=re.M)
                     if n != 1:
                         raise SystemExit(f'{rc} IO{ab} の中に FF があるのに、出力バッファがない')
                     qn = q
                     src = src[:src.rindex('endmodule')] + f'wire {q};\n' + src[src.rindex('endmodule'):]
                 else:
-                    # D はパッドの値（入力のバッファの O のワイヤ）、Q は A なら F0、B なら Q0
+                    # D はパッドの値（入力のバッファの O のワイヤ）、Q は A なら F0、B なら Q0（GW5A 系は B もヒューズのタイルの F0）
                     # 差動の入力は、equiv_unpack の fix_diff_ios がバッファを代入に置き換えている
-                    if not (re.search(r'^(?:[ET]LVDS_)?(?:IBUF|IOBUF)\s+%s_\w+_%s\s*\(' % (rc, ab), src, re.M)
-                            or re.search(r'^assign\s+%s_%s\s*=' % (rc, iob['O']), src, re.M)):
+                    if not (re.search(r'^(?:[ET]LVDS_)?(?:IBUF|IOBUF)\s+%s_\w+_%s\s*\(' % (rci, ab), src, re.M)
+                            or re.search(r'^assign\s+%s\s*=' % wn(f'{rci}_{iob["O"]}'), src, re.M)):
                         raise SystemExit(f'{rc} IO{ab} の中に入力の FF があるのに、入力のバッファがない')
-                    pins['D'] = f'{rc}_{iob["O"]}'
-                    qn = f'{rc}_{"F0" if ab == "A" else "Q0"}'
+                    pins['D'] = wn(f'{rci}_{iob["O"]}')
+                    qn = wn(f'{rc}_{"F0" if ab == "A" or gw5 else "Q0"}')
                 body = ''.join(f'.{k}({w}),\n' if w else f".{k}(1'b0),\n" for k, w in pins.items())
                 i = src.rindex('endmodule')
-                src = src[:i] + f'{kind} {rc}_{kind}_I{io}{ab} (\n{body}.Q({qn})\n);\n' + src[i:]
+                src = src[:i] + f'{kind} {rci}_{kind}_I{io}{ab} (\n{body}.Q({qn})\n);\n' + src[i:]
     return src

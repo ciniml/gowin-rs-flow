@@ -228,8 +228,7 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
     }
     // IO ロジック（パッドのバッファの隣）と CLKDIV（HCLK）
     crate::iologic::pack(d, dev, &mut fixed)?;
-    // GW5A の IO の中の FF（IREG・OREG）のヒューズはまだ確かめていない（gowin_pack も未対応）ので入れない
-    if io_ff && !dev.family.starts_with("GW5A") {
+    if io_ff {
         // 入力と出力の両方に入れられる FF（パッドからパッドへ）は、公式ツールと同じく、D が双方向のピンなら入力の側、
         // 入力だけのピンなら出力の側に入れる
         crate::iologic::pack_in_ffs(d, dev, &mut fixed, "IOBUF");
