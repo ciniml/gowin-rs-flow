@@ -200,6 +200,14 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
                 derived.insert(o, Derived { clkin: Some(i), fclkin_mhz: 100.0, mul: 2, div: (div * 2.0).round() as i64 });
             }
         }
+        if typ.starts_with("LUT") {
+            // 入力が 1 本だけの LUT（GW5A の合成で、立ち下がりエッジの FF のクロックを反転したものなど）の出力は、
+            // 入力と同じ周期のクロックとみなす
+            let ins: Vec<usize> = ports.iter().filter(|x| !x.1).map(|x| x.2).collect();
+            if let ([i], Some(o)) = (ins.as_slice(), ports.iter().find(|x| x.1).map(|x| x.2)) {
+                derived.insert(o, Derived { clkin: Some(*i), fclkin_mhz: 100.0, mul: 1, div: 1 });
+            }
+        }
         // BSRAM は READ_MODE・RESET_MODE、DSP はレジスタの使い方で遅延の表を選ぶ
         // パラメータになければ属性（前置加算器の PADD など）
         let typ = crate::delay::cell_timing_type(dm, &typ, &|k: &str| {

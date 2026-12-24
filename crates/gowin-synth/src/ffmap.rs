@@ -10,12 +10,17 @@
 //!
 //! 立ち下がりエッジは `DFFN…`。リセット・CE はプリミティブ側が正論理なので、負論理なら Not を挟む
 //! （Not は後の LUT マップで LUT1 などに吸収される）。
+//!
+//! GW5A（`gw5a`）では、Yosys の `synth_gowin -family gw5a` と同じく DFF・DFFN と、立ち上がりエッジの DFFRE・DFFSE・
+//! DFFCE・DFFPE だけを使う（Gowin の UG303 では GW5A の FF はこの 4 種類。公式ツールの出力には DFF もある）。
+//! CE のない FF は CE を 1 に、リセットのない CE つきの FF は RESET を 0 にした DFFRE にする。立ち下がりエッジで
+//! CE かリセットのある FF は、Yosys の dfflegalize と同じくクロックを Not で反転する。
 
 use std::collections::{BTreeMap, HashMap};
 
 use wir::{CellId, CellKind, Design, Net, Param};
 
-pub fn map_flipflops(d: &mut Design) {
+pub fn map_flipflops(d: &mut Design, gw5a: bool) {
     let mut replace: HashMap<Net, Net> = HashMap::new();
     for i in 0..d.cells.len() {
         let CellKind::Dff(ff) = d.cells[i].kind.clone() else { continue };
@@ -27,6 +32,12 @@ pub fn map_flipflops(d: &mut Design) {
                 (Some(r.asynchronous), net, r.value.clone())
             }
         };
+        // GW5A: CE かリセットのある FF は、立ち上がりエッジの CE つきの FF にする
+        let full = gw5a && (ff.ce.is_some() || sr_port.is_some());
+        let (sr_port, rst_net) = if full && sr_port.is_none() { (Some(false), Net::Zero) } else { (sr_port, rst_net) };
+        let ce = if full { Some(ff.ce.unwrap_or(Net::One)) } else { ff.ce };
+        let (clk, posedge) =
+            if full && !ff.posedge { (d.add_value(CellKind::Not(ff.clk.into())).bit(0), true) } else { (ff.clk, ff.posedge) };
         for b in 0..ff.d.width() {
             let v = vals[b];
             let (base, port) = match sr_port {
@@ -35,14 +46,14 @@ pub fn map_flipflops(d: &mut Design) {
                 Some(false) => if v { ("DFFS", Some("SET")) } else { ("DFFR", Some("RESET")) },
             };
             let mut prim = String::from(base);
-            if !ff.posedge {
+            if !posedge {
                 prim.insert(3, 'N');
             }
-            if ff.ce.is_some() {
+            if ce.is_some() {
                 prim.push('E');
             }
-            let mut inputs = vec![("CLK".to_string(), wir::Value::from(ff.clk)), ("D".into(), ff.d.bit(b).into())];
-            if let Some(ce) = ff.ce {
+            let mut inputs = vec![("CLK".to_string(), wir::Value::from(clk)), ("D".into(), ff.d.bit(b).into())];
+            if let Some(ce) = ce {
                 inputs.push(("CE".into(), ce.into()));
             }
             if let Some(p) = port {

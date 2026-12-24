@@ -110,6 +110,8 @@ pub struct SynthOptions {
     pub dsp_regs: bool,
     /// 積と和の組み合わせ（`a * b + c`、`acc += a * b` など）を DSP の積和（MULTALU18X18・MULTADDALU18X18）にする。
     pub dsp_alu: bool,
+    /// GW5A の FF の種類だけを使う（[`ffmap`]）。
+    pub gw5a_ffs: bool,
 }
 
 impl Default for SynthOptions {
@@ -146,6 +148,7 @@ impl Default for SynthOptions {
             dsp_min_width: 4,
             dsp_regs: true,
             dsp_alu: true,
+            gw5a_ffs: false,
         }
     }
 }
@@ -214,7 +217,7 @@ pub fn synthesize(design: &mut Design, opts: &SynthOptions) -> Result<bool, Stri
     wir::clean::cse(design);
     wir::clean::clean(design);
     ffopt::fold_ce(design);
-    ffmap::map_flipflops(design);
+    ffmap::map_flipflops(design, opts.gw5a_ffs);
     if !opts.clock_periods.is_empty() {
         let relaxed = SynthOptions { sop: false, delay_weight: 0.0, relax: true, ..opts.clone() };
         if let Some(d) = choose_lut_arith(design, &relaxed) {
