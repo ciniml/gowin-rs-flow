@@ -32,8 +32,9 @@ gowin = { path = "<path to this repository>/lib/gowin" }
   matching logic (LUTs, FFs, ALUs, MUX2_LUTs, SSRAM) inside the rectangles (several allowed). `exclusive` after the
   rectangles keeps other logic out. Patterns use `*`; `/` and `.` both separate hierarchy levels. Synthesis drops
   the names of logic cells, so a cell matches by its own name (primitives) or the name of the signal it drives
-  (FF outputs are named registers). An unnamed cell joins a region when all the cells it drives are in it. BSRAM,
-  DSP and IO are not constrained. An ALU chain longer than the region is wide may overhang it if it spans the
+  (FF outputs are named registers). An unnamed cell joins a region when all the cells it drives are in it. BSRAM
+  matching a region takes BSRAM sites inside it (unlike Gowin EDA, which rejects BSRAM in a GRP_LOC), and other
+  BSRAM stays out of exclusive regions. DSP and IO are not constrained. An ALU chain longer than the region is wide may overhang it if it spans the
   region's whole row.
 - **PLL sites** (CST): `INS_LOC "u_pll" R10C56;` puts the rPLL instance `u_pll` (`*` allowed) at the PLL site of
   that tile. Without it, PLLs take the free sites in order. On GW2A-18C, Apicula's DB marks the two top sites

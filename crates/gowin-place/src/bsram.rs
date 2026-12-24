@@ -428,7 +428,9 @@ fn pack_sp(d: &mut Design, cx: &Ctx, c: CellId) -> Result<()> {
 }
 
 /// BSRAM を nextpnr のパッキング後の形にし、空いている BSRAM の BEL に順に置く。置いたセルを返す。
-pub fn pack(d: &mut Design, dev: &Device) -> Result<Vec<(CellId, usize, usize)>> {
+/// 配置の領域（.cst の GRP_LOC）に名前の合う BSRAM は、先にその領域の中の場所に置く。ほかの BSRAM は exclusive の
+/// 領域の中に置かない（BSRAM は焼きなましで動かさないので、ここで決まる）。
+pub fn pack(d: &mut Design, dev: &Device, regions: &[crate::cst::Region]) -> Result<Vec<(CellId, usize, usize)>> {
     let cells: Vec<CellId> = (0..d.cells.len()).filter(|&c| !d.cells[c].dead && is_bsram_prim(&d.cells[c].typ)).collect();
     if cells.is_empty() {
         return Ok(Vec::new());
@@ -467,8 +469,30 @@ pub fn pack(d: &mut Design, dev: &Device) -> Result<Vec<(CellId, usize, usize)>>
     if cells.len() > sites.len() {
         bail!("BSRAM が足りない（{} 個使うが {} 個しかない）", cells.len(), sites.len());
     }
+    let region_of = |c: CellId| regions.iter().position(|r| r.matches(&d.cells[c].name));
+    let mut used = vec![false; sites.len()];
+    let mut at: Vec<Option<usize>> = vec![None; cells.len()];
+    // 領域の BSRAM を先に（領域の中で順に）
+    for (k, &c) in cells.iter().enumerate() {
+        let Some(r) = region_of(c) else { continue };
+        let Some(s) = (0..sites.len()).find(|&s| !used[s] && regions[r].contains(sites[s].0, sites[s].1)) else {
+            bail!("BSRAM {} を配置の領域 {} に置ける場所がない", d.cells[c].name, regions[r].name);
+        };
+        used[s] = true;
+        at[k] = Some(s);
+    }
+    let in_excl = |(x, y): (usize, usize)| regions.iter().any(|r| r.exclusive && r.contains(x, y));
+    for (k, _) in cells.iter().enumerate() {
+        if at[k].is_some() {
+            continue;
+        }
+        let s = (0..sites.len()).find(|&s| !used[s] && !in_excl(sites[s])).ok_or_else(|| anyhow::anyhow!("BSRAM が足りない（exclusive の領域の外に {} 個置けない）", cells.len()))?;
+        used[s] = true;
+        at[k] = Some(s);
+    }
     let mut out = Vec::new();
-    for (&c, &(x, y)) in cells.iter().zip(&sites) {
+    for (k, &c) in cells.iter().enumerate() {
+        let (x, y) = sites[at[k].unwrap()];
         d.cells[c].bel = Some((x, y, "BSRAM".into()));
         out.push((c, x, y));
     }

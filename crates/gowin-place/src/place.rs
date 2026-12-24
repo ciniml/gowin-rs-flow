@@ -1103,7 +1103,9 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         }
     }
     for (r, reg) in p.regions.iter().enumerate() {
-        let fixed = (0..d.cells.len()).filter(|&c| creg[c] == r as u16 && !in_units[c] && !d.cells[c].dead).count();
+        let is_bsram = |c: usize| d.cells[c].bel.as_ref().is_some_and(|b| b.2 == "BSRAM");
+        let bsram = (0..d.cells.len()).filter(|&c| !d.cells[c].dead && is_bsram(c) && reg.matches(&d.cells[c].name)).count();
+        let fixed = (0..d.cells.len()).filter(|&c| creg[c] == r as u16 && !in_units[c] && !d.cells[c].dead && !is_bsram(c)).count();
         let count = |v: &[u16]| v.iter().filter(|&&x| x == r as u16).count();
         // シードを並行に試すので、1 回だけ出す
         static SHOWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -1117,13 +1119,13 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         };
         if first {
             eprintln!(
-                "配置の領域 {}: LC {}、ALU チェーン {}、MUX2_LUT の組 {}、SSRAM {}{}",
+                "配置の領域 {}: LC {}、ALU チェーン {}、MUX2_LUT の組 {}、SSRAM {}、BSRAM {bsram}{}",
                 reg.name,
                 count(&lc_reg),
                 count(&chain_reg),
                 count(&wide_reg),
                 count(&ssram_reg),
-                if fixed > 0 { format!("（ほかの {fixed} セル（BSRAM・DSP・IO など）には効かない）") } else { String::new() }
+                if fixed > 0 { format!("（ほかの {fixed} セル（DSP・IO など）には効かない）") } else { String::new() }
             );
         }
         if reg.exclusive {

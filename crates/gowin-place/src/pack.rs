@@ -330,7 +330,7 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
     }
 
     // BSRAM（出力レジスタの手当てで FF、BLKSEL の手当てで LUT を足すので、LUT・FF のパッキングより前）
-    for (c, x, y) in crate::bsram::pack(d, dev)? {
+    for (c, x, y) in crate::bsram::pack(d, dev, &cst.regions)? {
         fixed.push(Fixed { cell: c, x, y });
     }
 
