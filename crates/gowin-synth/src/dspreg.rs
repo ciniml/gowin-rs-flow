@@ -263,7 +263,7 @@ pub fn absorb_dsp_regs(d: &mut Design) {
 pub fn absorb_dsp5a_regs(d: &mut Design, tiles: usize) {
     let cells: Vec<usize> = (0..d.cells.len())
         .filter(|&i| {
-            matches!(&d.cells[i].kind, CellKind::Target { prim, .. } if ["MULT12X12", "MULTALU27X18", "MULTADDALU12X12"].contains(&prim.as_str()))
+            matches!(&d.cells[i].kind, CellKind::Target { prim, .. } if ["MULT12X12", "MULTALU27X18", "MULTADDALU12X12", "MULT27X36"].contains(&prim.as_str()))
                 && d.cells[i].name.as_deref().is_some_and(|n| n.starts_with("$mul"))
         })
         .collect();
@@ -439,7 +439,9 @@ pub(crate) fn dsp5a_tiles_used(d: &Design) -> usize {
                         inputs.iter().filter(|(p, _)| matches!(p.as_str(), "CLK" | "CE" | "RESET")).flat_map(|(_, v)| v.0.clone()).collect();
                     *groups.entry(key).or_default() += 1;
                 }
-                "MULTALU27X18" | "MULTADDALU12X12" | "MULT27X36" => full += 1,
+                "MULTALU27X18" | "MULTADDALU12X12" => full += 1,
+                // 続いた 2 タイル
+                "MULT27X36" => full += 2,
                 _ => {}
             }
         }

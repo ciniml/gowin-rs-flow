@@ -545,3 +545,39 @@ module MULTADDALU12X12 (DOUT, CASO, A0, B0, A1, B1, CASI, ACCSEL, CASISEL, ADDSU
     assign DOUT = d_out;
     assign CASO = d_out;
 endmodule
+
+// DOUT = A' × B（符号付き、63 ビット）。A' は P_SEL で A（27 ビット）か前置加算 A[25:0] ± D[25:0]（26 ビットを符号拡張）。
+// 段: A・B・D・PSEL・PADDSUB → 積（PREG）→ 出力（OREG）。
+module MULT27X36 (DOUT, A, B, D, PSEL, PADDSUB, CLK, CE, RESET);
+    parameter AREG_CLK = "BYPASS", AREG_CE = "CE0", AREG_RESET = "RESET0";
+    parameter BREG_CLK = "BYPASS", BREG_CE = "CE0", BREG_RESET = "RESET0";
+    parameter DREG_CLK = "BYPASS", DREG_CE = "CE0", DREG_RESET = "RESET0";
+    parameter PADDSUB_IREG_CLK = "BYPASS", PADDSUB_IREG_CE = "CE0", PADDSUB_IREG_RESET = "RESET0";
+    parameter PREG_CLK = "BYPASS", PREG_CE = "CE0", PREG_RESET = "RESET0";
+    parameter PSEL_IREG_CLK = "BYPASS", PSEL_IREG_CE = "CE0", PSEL_IREG_RESET = "RESET0";
+    parameter OREG_CLK = "BYPASS", OREG_CE = "CE0", OREG_RESET = "RESET0";
+    parameter MULT_RESET_MODE = "SYNC";
+    parameter DYN_P_SEL = "FALSE", P_SEL = 1'b0, DYN_P_ADDSUB = "FALSE", P_ADDSUB = 1'b0;
+    output [62:0] DOUT;
+    input [26:0] A;
+    input [35:0] B;
+    input [25:0] D;
+    input PSEL, PADDSUB;
+    input [1:0] CLK, CE, RESET;
+    localparam M = MULT_RESET_MODE;
+    wire [26:0] ina;
+    wire [35:0] inb;
+    wire [25:0] ind;
+    wire psel_0, paddsub_0;
+    GW5A_DSP_REG #(27, AREG_CLK, AREG_CE, AREG_RESET, M) u_a (A, CLK, CE, RESET, ina);
+    GW5A_DSP_REG #(36, BREG_CLK, BREG_CE, BREG_RESET, M) u_b (B, CLK, CE, RESET, inb);
+    GW5A_DSP_REG #(26, DREG_CLK, DREG_CE, DREG_RESET, M) u_d (D, CLK, CE, RESET, ind);
+    GW5A_DSP_REG #(1, PSEL_IREG_CLK, PSEL_IREG_CE, PSEL_IREG_RESET, M) u_ps (DYN_P_SEL == "TRUE" ? PSEL : P_SEL, CLK, CE, RESET, psel_0);
+    GW5A_DSP_REG #(1, PADDSUB_IREG_CLK, PADDSUB_IREG_CE, PADDSUB_IREG_RESET, M) u_pa (DYN_P_ADDSUB == "TRUE" ? PADDSUB : P_ADDSUB, CLK, CE, RESET, paddsub_0);
+    wire [26:0] ina_ext = {ina[25], ina[25:0]}, ind_ext = {ind[25], ind[25:0]};
+    wire [26:0] a_in = psel_0 ? (paddsub_0 ? ina_ext - ind_ext : ina_ext + ind_ext) : ina;
+    wire signed [62:0] m = $signed(a_in) * $signed(inb);
+    wire [62:0] out0;
+    GW5A_DSP_REG #(63, PREG_CLK, PREG_CE, PREG_RESET, M) u_p (m, CLK, CE, RESET, out0);
+    GW5A_DSP_REG #(63, OREG_CLK, OREG_CE, OREG_RESET, M) u_o (out0, CLK, CE, RESET, DOUT);
+endmodule

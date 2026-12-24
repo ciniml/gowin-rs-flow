@@ -133,9 +133,13 @@ def same(m, p):
 
 def num(d):
     """出力の番号。パッキングが足したセル（…_cache_dff$3 など。最初のものは番号なし）は、名前の最後の番号。
-    GW5A で 32/36 ビットの SDP を 2 個に分けた上の半分（…_AUX）は、元のセルと同じくピンの番号"""
+    GW5A で 32/36 ビットの SDP を 2 個に分けた上の半分（…_AUX）は、元のセルと同じくピンの番号。GW5A の MULT27X36 を
+    2 個の MULTALU27X18 に分けたもの（…_aux$1 が下位、…_aux$2 が上位）は、その番号とピンの番号"""
     if d[0] in M['cells'] or d[0].endswith('_AUX'):
         return [int(x) for x in re.findall(r'\d+', d[1])] + [d[2]]
+    g = re.fullmatch(r'(.*)_aux\$(\d+)', d[0])
+    if g and M['cells'].get(g[1], {}).get('type') == 'MULT27X36':
+        return [int(g[2])] + [int(x) for x in re.findall(r'\d+', d[1])] + [d[2]]
     return [int(re.search(r'(\d*)$', d[0])[1] or 0)]
 
 def show(d):

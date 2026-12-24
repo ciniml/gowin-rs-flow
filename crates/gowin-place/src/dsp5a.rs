@@ -8,7 +8,10 @@
 //! - 演算子の鎖（CASO → CASI）は、MULTALU27X18・MULTADDALU12X12 どうしを同じ行の続いたタイル（nextpnr の
 //!   `get_dsp_next_in_chain_5a`: 3 列右、中央をまたぐなら 9 列右）に置き、属性 `USE_CASCADE_OUT`・`USE_CASCADE_IN` を書く。
 //!   鎖の中は専用の配線で、配線しない。鎖を含むタイルは配置で動かさない（`locked`）
-//! - SIA → SOA の鎖と MULT27X36 にはまだ対応しない
+//! - MULT27X36 は nextpnr と同じく、鎖（CASO → CASI）でつないだ 2 個の MULTALU27X18 にする（[`split_mult27x36`]）。
+//!   下位（属性 `MULT27X36_MAIN`）は B[17:0] と DOUT[17:0]、上位（`MULT27X36_AUX`）は B[35:18] と DOUT[62:18]。
+//!   A・D・PSEL・PADDSUB・CLK・CE・RESET とパラメータは両方に
+//! - SIA → SOA の鎖にはまだ対応しない
 //! - タイルの中身を丸ごと入れ替えて動かす配置は GW1N と同じ（[`DspPlan`]）
 
 use std::collections::BTreeMap;
@@ -30,6 +33,12 @@ pub fn has_dsp5a(dev: &Device) -> bool {
 }
 
 pub fn pack(d: &mut Design, dev: &Device) -> Result<DspPlan> {
+    let big: Vec<CellId> = (0..d.cells.len()).filter(|&c| !d.cells[c].dead && d.cells[c].typ == "MULT27X36").collect();
+    let mut pairs = std::collections::HashMap::new();
+    for c in big {
+        let (l, h) = split_mult27x36(d, c);
+        pairs.insert(l, h);
+    }
     let cells: Vec<CellId> = (0..d.cells.len()).filter(|&c| !d.cells[c].dead && is_dsp5a(&d.cells[c].typ)).collect();
     if cells.is_empty() {
         return Ok(DspPlan::default());
@@ -37,16 +46,19 @@ pub fn pack(d: &mut Design, dev: &Device) -> Result<DspPlan> {
     let (gnd, vcc) = (d.gnd, d.vcc);
     for &c in &cells {
         let name = d.cells[c].name.clone();
-        if d.cells[c].typ == "MULT27X36" {
-            bail!("{name}: GW5A の MULT27X36 の配置にはまだ対応していない");
-        }
         for p in &d.cells[c].ports {
             if p.name.starts_with("SIA") && p.net.is_some_and(|n| n != gnd && n != vcc) {
                 bail!("{name}: GW5A の DSP の SIA → SOA の鎖（{}）にはまだ対応していない", p.name);
             }
         }
     }
-    let chain_next = find_chains(d, &cells)?;
+    let mut chain_next = find_chains(d, &cells)?;
+    for (l, h) in pairs {
+        if chain_next.contains_key(&l) || chain_next.values().any(|&x| x == h) {
+            bail!("{}: MULT27X36 は鎖にできない", d.cells[l].name);
+        }
+        chain_next.insert(l, h);
+    }
     for &c in &cells {
         d.cells[c].ports.retain(|p| !["CASI", "CASO", "SIA", "SOA"].iter().any(|s| p.name.starts_with(s)));
     }
@@ -138,6 +150,45 @@ fn next_in_chain(dev: &Device, (x, y): (usize, usize)) -> Option<(usize, usize)>
     } else {
         None
     }
+}
+
+/// MULT27X36 を、鎖でつないだ 2 個の MULTALU27X18（下位・上位）にする（nextpnr の `pack_dsp.cc` と同じ）。(下位, 上位)。
+fn split_mult27x36(d: &mut Design, c: CellId) -> (CellId, CellId) {
+    let name = d.cells[c].name.clone();
+    let params = d.cells[c].params.clone();
+    let ports = std::mem::take(&mut d.cells[c].ports);
+    d.cells[c].dead = true;
+    let l = d.add_cell(&format!("{name}_aux$1"), "MULTALU27X18");
+    let h = d.add_cell(&format!("{name}_aux$2"), "MULTALU27X18");
+    for x in [l, h] {
+        d.cells[x].params = params.clone();
+    }
+    d.cells[l].attrs.insert("MULT27X36_MAIN".into(), json!("1"));
+    d.cells[h].attrs.insert("MULT27X36_AUX".into(), json!("1"));
+    d.cells[l].attrs.insert("USE_CASCADE_OUT".into(), json!("1"));
+    d.cells[h].attrs.insert("USE_CASCADE_IN".into(), json!("1"));
+    for p in ports {
+        let Some(n) = p.net else { continue };
+        let num = |pre: &str| p.name.strip_prefix(pre).and_then(|r| r.parse::<usize>().ok());
+        if let Some(i) = num("B") {
+            if i < 18 {
+                d.connect(l, &format!("B{i}"), p.dir, n);
+            } else {
+                d.connect(h, &format!("B{}", i - 18), p.dir, n);
+            }
+        } else if let Some(i) = num("DOUT") {
+            if i < 18 {
+                d.connect(l, &format!("DOUT{i}"), p.dir, n);
+            } else {
+                d.connect(h, &format!("DOUT{}", i - 18), p.dir, n);
+            }
+        } else {
+            // A・D・PSEL・PADDSUB・CLK・CE・RESET は両方に
+            d.connect(l, &p.name, p.dir, n);
+            d.connect(h, &p.name, p.dir, n);
+        }
+    }
+    (l, h)
 }
 
 /// 演算子の鎖（CASO → CASI）のつながりを探し、属性 `USE_CASCADE_OUT`・`USE_CASCADE_IN` を書く。前のセル → 後ろのセル。

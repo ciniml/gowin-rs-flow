@@ -6,7 +6,7 @@
 
 メモリ（BSRAM）を含む設計は Yosys の equiv_* では比べられない（BSRAM の中身の状態が gold のメモリと対応しない）ので、
 この方法で調べる。BSRAM（SDPB・SP・pROM）は scripts/sim/gowin_bsram_sim.v のモデル（UG285 に合わせたもの。
-同じ番地への読み書きが同時に起きると x を出す）、DSP の乗算器（MULT9X9・MULT18X18 など、GW5A の MULT12X12・MULTALU27X18・MULTADDALU12X12）は scripts/sim/gowin_dsp_sim.v、
+同じ番地への読み書きが同時に起きると x を出す）、DSP の乗算器（MULT9X9・MULT18X18 など、GW5A の MULT12X12・MULTALU27X18・MULTADDALU12X12・MULT27X36）は scripts/sim/gowin_dsp_sim.v、
 ほかのセルは Yosys の cells_sim.v を使う。シミュレータは Icarus Verilog。
 
 - クロック（--clk）は周期 10、リセット（--rst、名前が _n で終われば負論理）は最初の 3 サイクルだけかける

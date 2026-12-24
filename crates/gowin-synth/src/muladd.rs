@@ -112,7 +112,7 @@ fn product(d: &Design, c: CellId, opts: &SynthOptions) -> Option<(Value, bool, V
 /// 27 ビット、もう片方が 18 ビット以下のもの。
 fn product5a(d: &Design, refs: &HashMap<CellId, usize>, c: CellId, opts: &SynthOptions) -> Option<Ops5a> {
     let CellKind::Mul(a, b) = &d.cells[c.index()].kind else { return None };
-    if let Some(ops) = preadd5a(d, refs, a, b, opts) {
+    if let Some(ops) = preadd5a(d, refs, a, b, opts, false) {
         return Some(ops);
     }
     let (na, sa) = shape5a(a, a.width());

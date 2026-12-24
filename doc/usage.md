@@ -58,7 +58,7 @@ bodies, and the tool turns them into Gowin cells.
 | IO logic | `OSER4`, `OSER8`, `OSER10`, `ODDR`, `IDES4`, `IDES8`, `IDES10`, `IDDR`, `IODELAY` |
 | Differential IO | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF` |
 | Memory | `SDPB`, `pROM` (inferred memories need no wrapper; see below) |
-| DSP | `MULTALU18X18`, `MULTADDALU18X18` (multiplications are inferred); GW5A: `MULT12X12`, `MULTALU27X18`, `MULTADDALU12X12` (operator chains only through CASO → CASI; multiplications are inferred) |
+| DSP | `MULTALU18X18`, `MULTADDALU18X18` (multiplications are inferred); GW5A: `MULT12X12`, `MULTALU27X18`, `MULTADDALU12X12`, `MULT27X36` (operator chains only through CASO → CASI; multiplications are inferred) |
 | JTAG | `GW_JTAG`, `JtagDr` (a data register reachable through the user JTAG instructions) |
 
 ## What is inferred
@@ -72,7 +72,8 @@ bodies, and the tool turns them into Gowin cells.
   MULTALU27X18 (`a * b ± c`, `acc += a * b`, also with a clear) uses its C input and accumulator. A sum of exactly
   two products that fit 12 x 12 bits signed (`a * b ± c * d`, also accumulated) uses MULTADDALU12X12. Other sums
   of two or more products that fit MULTALU27X18 become a chain of MULTALU27X18 (CASO → CASI, placed in adjacent DSP
-  tiles; the accumulator is in the last one). MULT27X36 is not used there yet.
+  tiles; the accumulator is in the last one). A product that fits 27 x 36 bits signed and would otherwise need two
+  or more tiles becomes MULT27X36 (two adjacent tiles).
 - **Memories**: arrays written in `always_ff` become BSRAM (SP, SDPB; read-address and output registers are
   absorbed), SSRAM (RAM16SDP4) or FFs, depending on size and read style. Memories up to 512 bits prefer SSRAM.
   Devices without SSRAM tiles (GW1NS-4) use FFs instead.
