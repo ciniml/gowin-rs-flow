@@ -202,13 +202,16 @@ fn synth_all(d: &mut wir::Design, cfg: &gowin_front::GowinConfig, dir: &std::pat
     let mut opts = gowin_synth::SynthOptions { dsp_mult9_slots: mult9_slots(family), ..Default::default() };
     // 見積もりの 1 単位の ps。配置配線の結果では GW2A-18 C8 で 41〜47、GW1N-9C C6 で 67〜108 だったので、余裕を見る
     opts.unit_ps = if family.starts_with("GW2A") { 60.0 } else { 120.0 };
+    let db = gowin_chipdb::find_apycula_dir().and_then(|dir| gowin_chipdb::ChipDb::load(&dir, family)).ok();
     if family.starts_with("GW5A") {
-        // GW5A の DSP（MULT12X12・MULT27X36 など）は推論しない（Yosys の synth_gowin と同じ）。FF は GW5A の種類だけ
-        opts.dsp = false;
+        // GW5A の DSP は乗算だけを MULT12X12・MULTALU27X18 にする（DB のタイルの数だけ。DB が読めなければ推論しない）。
+        // FF は GW5A の種類だけ
+        opts.dsp5a_tiles = db.as_ref().map_or(0, |db| db.dev.dsp5a_tiles());
+        opts.dsp = opts.dsp5a_tiles > 0;
         opts.gw5a_ffs = true;
     }
     // M タイルのないデバイス（GW1NS-4 など）では SSRAM を推論しない（配置できない）。DB が読めなければ既定のまま
-    if let Ok(db) = gowin_chipdb::find_apycula_dir().and_then(|dir| gowin_chipdb::ChipDb::load(&dir, family))
+    if let Some(db) = &db
         && db.dev.ssram_tiles() == 0
     {
         opts.ssram = false;

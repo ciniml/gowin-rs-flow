@@ -112,6 +112,8 @@ pub struct SynthOptions {
     pub dsp_alu: bool,
     /// GW5A の FF の種類だけを使う（[`ffmap`]）。
     pub gw5a_ffs: bool,
+    /// GW5A 系の DSP のタイルの数。0 でなければ、乗算を GW5A の乗算器（MULT12X12・MULTALU27X18）にする（[`mul`]）。
+    pub dsp5a_tiles: usize,
 }
 
 impl Default for SynthOptions {
@@ -148,6 +150,7 @@ impl Default for SynthOptions {
             dsp_min_width: 4,
             dsp_regs: true,
             dsp_alu: true,
+            dsp5a_tiles: 0,
             gw5a_ffs: false,
         }
     }

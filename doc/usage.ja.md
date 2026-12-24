@@ -58,13 +58,15 @@ gowin = { path = "<このリポジトリの場所>/lib/gowin" }
 | IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY` |
 | 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF` |
 | メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |
-| DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します）。GW5A: `MULT12X12`、`MULTALU27X18`、`MULTADDALU12X12`（推論はせず、演算子の鎖は使えません） |
+| DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します）。GW5A: `MULT12X12`、`MULTALU27X18`、`MULTADDALU12X12`（演算子の鎖は使えません。推論するのは乗算だけです） |
 | JTAG | `GW_JTAG`、`JtagDr`（ユーザーの JTAG 命令で読み書きできるデータレジスタ） |
 
 ## 推論するもの
 
 - **算術**: 加算・減算・比較は、LUT より小さいか速いときに ALU のチェーンにします。
 - **乗算**: `*` を MULT9X9・MULT18X18・MULT36X36 にします。設計が許せば、前置加算器とレジスタも取り込みます。
+  GW5A では MULT12X12・MULTALU27X18 にします（広い積は 26 × 17 ビットずつに分け、ALU で足します）。GW5A では、
+  レジスタ・前置加算器・積和・MULT27X36 はまだ使いません。
 - **メモリ**: `always_ff` で書く配列を、大きさと読み方に応じて BSRAM（SP・SDPB。読み出しの番地と出力のレジスタを
   取り込みます）、SSRAM（RAM16SDP4）、FF のどれかにします。512 ビットまでのメモリは SSRAM を優先します。
   SSRAM のタイルがないデバイス（GW1NS-4）では FF にします。
@@ -101,5 +103,5 @@ gowin = { path = "<このリポジトリの場所>/lib/gowin" }
 
 ## 制限
 
-- ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA・IO ロジック・CLKDIV と、インスタンスした DSP なら `build` が通ります（DSP の推論、IO の中の FF、OSCA はまだです。GW5A には GW_JTAG がありません。DB に遅延がないので、STA は IO ロジックと DSP を調べません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。
+- ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA・IO ロジック・CLKDIV と、DSP（インスタンスしたものと、`*` から推論したもの）なら `build` が通ります（IO の中の FF、OSCA はまだです。GW5A には GW_JTAG がありません。DB に遅延がないので、STA は IO ロジックと DSP を調べません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。
 - SDC: `create_clock` だけです（`set_clock_groups` は受け付けますが、結果は変わりません）。クロックをまたぐ経路は、同じ PLL の出力どうしのような関係のあるクロックの間でも検査しません。

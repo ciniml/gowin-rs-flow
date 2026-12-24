@@ -191,6 +191,11 @@ impl Device {
         let m = self.tile_types.get("M").map_or(&[][..], |v| v.as_slice());
         self.grid.iter().flatten().filter(|t| m.contains(t)).count()
     }
+    /// GW5A 系の DSP のタイル（MULTALU27X18 の BEL がある D5A）の数。GW5A-25A は 28。
+    pub fn dsp5a_tiles(&self) -> usize {
+        let d = self.tile_types.get("D5A").map_or(&[][..], |v| v.as_slice());
+        self.grid.iter().flatten().filter(|t| d.contains(t) && self.tiles[t].bels.contains_key("MULTALU27X1800")).count()
+    }
     /// (x = 列, y = 行) のタイル。
     pub fn tile(&self, x: usize, y: usize) -> &Tile {
         &self.tiles[&self.grid[y][x]]

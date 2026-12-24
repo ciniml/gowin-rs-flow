@@ -27,6 +27,8 @@
 //! （PADD9・PADD18）の出力を乗算器の A にする（Gowin EDA と同じ）。和はその幅で折り返さない値でなければならないので、
 //! p・q の意味のある幅から和の取りうる範囲を求め、収まる幅を選ぶ（負になりうるなら乗算器の A を符号付きにする）。
 //! `p ± q` の使い道がこの乗算だけのときだけ。配置で前置加算器と乗算器を 1 つの枠にまとめる（`gowin-place` の dsp.rs）。
+//!
+//! **GW5A**（[`SynthOptions::dsp5a_tiles`] が 0 でない）: MULT12X12・MULTALU27X18 にする（[`map_mul5a`]）。
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -61,6 +63,9 @@ impl Budget {
 
 /// `used`: 先に積和（[`crate::muladd`]）で使った 9x9 の枠の数（マクロを丸ごと使うので 4 の倍数）。
 pub fn map_mul(d: &mut Design, opts: &SynthOptions, used: usize) {
+    if opts.dsp5a_tiles > 0 {
+        return map_mul5a(d, opts);
+    }
     let mut replace: HashMap<Net, Net> = HashMap::new();
     let mut slots = Budget { macros: if opts.dsp { opts.dsp_mult9_slots.saturating_sub(used) / 4 } else { 0 }, n36: 0, nmac: 0, n18: 0, n9: 0 };
     let refs = ref_counts(d);
@@ -158,6 +163,172 @@ fn dsp_mul(d: &mut Design, a: &Value, b: &Value, opts: &SynthOptions, slots: &mu
         });
     }
     acc
+}
+
+/// GW5A 系: 乗算を MULT12X12（符号付き 12x12、DSP のタイルに 2 個）か MULTALU27X18（符号付き 27x18、タイルに 1 個。
+/// C・前置加算器・累算は使わない）にする。どちらも入力は符号付きなので、符号なしの入力は 1 ビット広げて 0 を入れる。
+/// 広い入力は、広い方を 26 ビット、狭い方を 17 ビットずつの切れ端に分け（下位の切れ端は符号なし、最上位だけ入力の符号に
+/// 従う）、切れ端の組ごとの積をずらして `Add` で足す（GW1N の [`dsp_mul`] と同じ）。両方の切れ端が符号付きで 12 ビットに
+/// 収まる組は MULT12X12、それ以外は MULTALU27X18。タイルが足りなければ部分積の加算にする。
+/// 前後の FF の取り込み、積和、MULT27X36 はまだ使わない。
+fn map_mul5a(d: &mut Design, opts: &SynthOptions) {
+    // インスタンスした DSP の分を除く。MULT12X12 は CLK・CE・RESET が同じものが 2 個で 1 タイル（配置の dsp5a.rs と同じ）
+    let mut full = 0usize;
+    let mut groups: HashMap<Vec<Net>, usize> = HashMap::new();
+    for c in &d.cells {
+        if let CellKind::Target { prim, inputs, .. } = &c.kind {
+            match prim.as_str() {
+                "MULT12X12" => {
+                    let key: Vec<Net> = inputs.iter().filter(|(p, _)| matches!(p.as_str(), "CLK" | "CE" | "RESET")).flat_map(|(_, v)| v.0.clone()).collect();
+                    *groups.entry(key).or_default() += 1;
+                }
+                "MULTALU27X18" | "MULTADDALU12X12" | "MULT27X36" => full += 1,
+                _ => {}
+            }
+        }
+    }
+    full += groups.values().map(|n| n.div_ceil(2)).sum::<usize>();
+    let mut left = if opts.dsp { opts.dsp5a_tiles.saturating_sub(full) } else { 0 };
+    // 推論した MULT12X12 の数（CLK・CE・RESET がすべて 0 なので、同士で組になる）
+    let mut halves = 0usize;
+    let mut replace: HashMap<Net, Net> = HashMap::new();
+    for i in 0..d.cells.len() {
+        let id = CellId(i as u32);
+        let CellKind::Mul(a, b) = d.cells[i].kind.clone() else { continue };
+        let p = match dsp5a_mul(d, &a, &b, opts, &mut left, &mut halves, i) {
+            Some(p) => p,
+            None => soft_mul(d, &a, &b),
+        };
+        for (k, n) in p.iter().enumerate() {
+            replace.insert(Net::Cell(id, k as u32), *n);
+        }
+    }
+    d.map_all_nets(|n| *replace.get(&n).unwrap_or(&n));
+}
+
+/// 広い方・狭い方の入力の切れ端の幅（MULTALU27X18 の A・B の符号なしの幅）。
+const LIMB5A: (usize, usize) = (26, 17);
+
+/// `left`: 残りのタイル。`halves`: 使った MULT12X12 の数（2 個で 1 タイル）。
+fn dsp5a_mul(
+    d: &mut Design,
+    a: &Value,
+    b: &Value,
+    opts: &SynthOptions,
+    left: &mut usize,
+    halves: &mut usize,
+    n: usize,
+) -> Option<Vec<Net>> {
+    let w = a.width();
+    if w == 0 {
+        return None;
+    }
+    let (na, sa) = operand_shape(a);
+    let (nb, sb) = operand_shape(b);
+    if na == 0 || nb == 0 || na.max(nb) < opts.dsp_min_width {
+        return None;
+    }
+    let few = |v: &Value| v.is_const() && nonzero_bits(v) <= 2;
+    if few(a) || few(b) {
+        return None;
+    }
+    // 広い方を x（26 ビットずつ）、狭い方を y（17 ビットずつ）に
+    let ((x, nx, sx), (y, ny, sy)) = if na >= nb { ((a, na, sa), (b, nb, sb)) } else { ((b, nb, sb), (a, na, sa)) };
+    // 符号付きの入力の最上位の切れ端は 1 ビット広くてよい（27・18 ビットの符号付き）
+    let split = |v: &Value, nv: usize, s: bool, l: usize| -> Vec<(Value, bool)> {
+        let k = (nv - usize::from(s)).div_ceil(l).max(1);
+        (0..k).map(|i| (Value((i * l..if i + 1 == k { nv } else { (i + 1) * l }).map(|j| v.bit(j)).collect()), s && i + 1 == k)).collect()
+    };
+    let lx = split(x, nx, sx, LIMB5A.0);
+    let ly = split(y, ny, sy, LIMB5A.1);
+    let mut pairs = Vec::new();
+    for (i, (vx, rx)) in lx.iter().enumerate() {
+        for (j, (vy, ry)) in ly.iter().enumerate() {
+            let off = LIMB5A.0 * i + LIMB5A.1 * j;
+            if off < w {
+                pairs.push((off, vx, *rx, vy, *ry));
+            }
+        }
+    }
+    // 符号付きとしての幅
+    let sw = |v: &Value, s: bool| v.width() + usize::from(!s);
+    let small = |p: &(usize, &Value, bool, &Value, bool)| sw(p.1, p.2) <= 12 && sw(p.3, p.4) <= 12;
+    let n12 = pairs.iter().filter(|p| small(p)).count();
+    let need = (pairs.len() - n12) + (*halves + n12).div_ceil(2) - halves.div_ceil(2);
+    if need > *left {
+        return None;
+    }
+    *left -= need;
+    *halves += n12;
+    let mut acc: Option<Vec<Net>> = None;
+    for (k, p) in pairs.iter().enumerate() {
+        let (off, vx, rx, vy, ry) = *p;
+        let name = if k == 0 { format!("$mul{n}") } else { format!("$mul{n}_{k}") };
+        let prod = dsp5a_prim(d, vx, rx, vy, ry, small(p), name);
+        // 符号なし同士の積は 0 以上で、DSP の出力の上位は 0
+        let fill = if rx || ry { prod[prod.len() - 1] } else { Net::Zero };
+        let pp: Vec<Net> = (0..w - off).map(|i| if i < prod.len() { prod[i] } else { fill }).collect();
+        acc = Some(match acc {
+            None => {
+                let mut v = vec![Net::Zero; off];
+                v.extend(pp);
+                v
+            }
+            Some(mut v) => {
+                let s = d.add_value(CellKind::Add(Value(v[off..].to_vec()), Value(pp)));
+                for i in off..w {
+                    v[i] = s.bit(i - off);
+                }
+                v
+            }
+        });
+    }
+    acc
+}
+
+/// GW5A の乗算器 1 個。`small` なら MULT12X12（積は 24 ビット）、そうでなければ MULTALU27X18（x を A、y を B。積は 48 ビット）。
+fn dsp5a_prim(d: &mut Design, x: &Value, sx: bool, y: &Value, sy: bool, small: bool, name: String) -> Vec<Net> {
+    let ext = |v: &Value, s: bool, k: usize| -> Value {
+        let w = v.width();
+        Value((0..k).map(|i| if i < w { v.bit(i) } else if s { v.bit(w - 1) } else { Net::Zero }).collect())
+    };
+    let ctl = |inputs: &mut Vec<(String, Value)>| {
+        for p in ["CLK", "CE", "RESET"] {
+            inputs.push((p.into(), Value::zero(2)));
+        }
+    };
+    let mut params = BTreeMap::new();
+    let (prim, inputs, wo) = if small {
+        let mut inputs = vec![("A".to_string(), ext(x, sx, 12)), ("B".into(), ext(y, sy, 12))];
+        ctl(&mut inputs);
+        ("MULT12X12", inputs, 24)
+    } else {
+        let mut inputs = vec![
+            ("A".to_string(), ext(x, sx, 27)),
+            ("B".into(), ext(y, sy, 18)),
+            ("C".into(), Value::zero(48)),
+            ("D".into(), Value::zero(26)),
+            ("SIA".into(), Value::zero(27)),
+            ("CASI".into(), Value::zero(48)),
+        ];
+        for p in ["PSEL", "ASEL", "CSEL", "CASISEL", "PADDSUB", "ACCSEL"] {
+            inputs.push((p.into(), Value::from(Net::Zero)));
+        }
+        inputs.push(("ADDSUB".into(), Value::zero(2)));
+        ctl(&mut inputs);
+        // 積だけ: C・CASI・前置加算器を使わず、ACC は PRE_LOAD（0）
+        for (k, v) in [("P_SEL", false), ("A_SEL", false), ("C_SEL", false), ("CASI_SEL", false), ("ACC_SEL", false), ("ADD_SUB_0", false), ("ADD_SUB_1", false), ("P_ADDSUB", false)] {
+            params.insert(k.into(), wir::Param::Bits(vec![v]));
+        }
+        params.insert("PRE_LOAD".into(), wir::Param::Bits(vec![false; 48]));
+        ("MULTALU27X18", inputs, 48)
+    };
+    let cell = d.add_named(
+        CellKind::Target { prim: prim.into(), params, inputs, outputs: vec![("DOUT".into(), wo)] },
+        format!("{name}${}", prim.to_lowercase()),
+    );
+    let dout = d.output(cell);
+    (0..wo).map(|i| dout.bit(i)).collect()
 }
 
 /// セルごとの出力のビットが参照される回数。
