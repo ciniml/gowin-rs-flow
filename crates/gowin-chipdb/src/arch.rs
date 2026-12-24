@@ -106,6 +106,8 @@ pub enum BelType {
     Iologic,
     /// HCLK の分周器（`CLKDIV_HCLK0_SECT0` など）。
     Clkdiv,
+    /// 内蔵発振器（GW5A 系の `OSCA`。BEL の名前は種類と同じ）。
+    Osc,
 }
 
 #[derive(Clone, Debug)]
@@ -609,6 +611,15 @@ impl Arch {
                     && (*gx as usize, *gy as usize) == (x, y)
                 {
                     b.bel(x, y, "GSR", BelType::Gsr, &[("GSRI", w.clone())]);
+                }
+                // 内蔵発振器（gowin_arch_gen の extra_func の 'osc'。ピンはタイルの BEL のもの）
+                if let Some((oy, ox, t)) = &dev.osc
+                    && (*ox as usize, *oy as usize) == (x, y)
+                    && let Some(bel) = tile.bels.get(t)
+                {
+                    let mut pins: Vec<(&str, String)> = bel.portmap.iter().map(|(k, w)| (k.as_str(), w.clone())).collect();
+                    pins.sort();
+                    b.bel(x, y, t, BelType::Osc, &pins);
                 }
                 if let Some(j) = &dev.jtag
                     && (j.col as usize, j.row as usize) == (x, y)

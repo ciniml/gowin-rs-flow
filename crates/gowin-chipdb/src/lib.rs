@@ -107,6 +107,8 @@ pub struct Device {
     pub plla: Vec<Plla>,
     /// GW5A 系の CLKDIV（`extra_func[(row, col)]['clkdiv']`）。(row, col, 番号) の順に並べる。
     pub clkdiv5a: Vec<Clkdiv5a>,
+    /// 内蔵発振器の BEL (row, col, 種類)（`extra_func[(row, col)]['osc']['type']`。GW5A 系は `OSCA`）。
+    pub osc: Option<(u32, u32, String)>,
     /// GW5A 系の IO の位置 (row, col) → その IO ロジックの FCLK に届く HCLK の番号（`io2hclk`）。
     pub io2hclk: HashMap<(u32, u32), u8>,
     /// 角のタイルをどの辺の IO として扱うか。

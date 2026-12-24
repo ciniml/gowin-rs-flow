@@ -308,6 +308,28 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         fixed.push(Fixed { cell: c, x, y });
     }
 
+    // 内蔵発振器（GW5A 系の OSCA。場所は 1 か所）。OSCEN がなければ VCC（止めない）
+    let mut n_osc = 0;
+    for c in 0..d.cells.len() {
+        if d.cells[c].typ != "OSCA" {
+            continue;
+        }
+        let (row, col, t) = dev.osc.as_ref().ok_or_else(|| anyhow!("このデバイスには OSCA がない"))?;
+        if t != "OSCA" {
+            bail!("このデバイスの内蔵発振器は {t}（OSCA ではない）");
+        }
+        n_osc += 1;
+        if n_osc > 1 {
+            bail!("OSCA は 1 個しか置けない");
+        }
+        if d.cells[c].port("OSCEN").is_none() {
+            d.connect(c, "OSCEN", Dir::In, vcc);
+        }
+        let (x, y) = (*col as usize, *row as usize);
+        d.cells[c].bel = Some((x, y, "OSCA".into()));
+        fixed.push(Fixed { cell: c, x, y });
+    }
+
     // GW_JTAG（場所は 1 か所）
     let mut n_jtag = 0;
     for c in 0..d.cells.len() {

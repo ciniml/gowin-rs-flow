@@ -18,7 +18,7 @@ BSRAM・SSRAM・DSP・JTAG・シリアライザ・双方向の IO があると�
 gold でつながっている入力ピンを出力ポート bsrami_R{行}C{列}_{ピン} として切り出し、入力側の配線も比べる。
 SSRAM（RAM16SDP4）も同じく ssram_*・ssrami_* で切り出す。読み出しの番地は記憶の LUT ごと（LUT0 は RAM のピン RAD、
 LUT1〜3 は配置で作った LUT のセルの I0〜I3）に、ビットストリームの A{k}〜D{k} と比べる。初期値（INIT_0〜3）も比べる。
-DSP・GW_JTAG・CLKDIV も dsp_*・dspi_* で切り出す
+DSP・GW_JTAG・CLKDIV・OSCA も dsp_*・dspi_* で切り出す
 （gowin_unpack はこれらを読み戻さないので、gate ではピンのワイヤを Apicula の portmap と nodes で探す。中のレジスタや
 モードの設定は調べない。共有のクロック入力 CLK0〜3 は FF のクロックと同じく比べない。DSP どうしの専用線
 （CASI・SIA など）もワイヤがないので比べない）。IO のシリアライザ（OSER10 など）も同じ名前で切り出す（こちらは
@@ -51,7 +51,7 @@ BSRAM_TYPES = ('SP', 'SDP', 'DP', 'ROM')
 SSRAM_TYPES = ('RAM16SDP4', 'RAM16SDP2', 'RAM16SDP1')
 DSP_TYPES = ('MULT9X9', 'MULT18X18', 'MULT36X36', 'MULTALU18X18', 'MULTALU36X18', 'MULTADDALU18X18',
              'PADD9', 'PADD18', 'ALU54D', 'MULT12X12', 'MULTALU27X18', 'MULTADDALU12X12')
-CUT_TYPES = DSP_TYPES + ('GW_JTAG', 'CLKDIV', 'CLKDIV2')
+CUT_TYPES = DSP_TYPES + ('GW_JTAG', 'CLKDIV', 'CLKDIV2', 'OSCA')
 IOLOGIC_TYPES = ('ODDR', 'ODDRC', 'OSER4', 'OVIDEO', 'OSER8', 'OSER10',
                  'IDDR', 'IDDRC', 'IDES4', 'IVIDEO', 'IDES8', 'IDES10')
 TRI_TYPES = ('TBUF', 'IOBUF')

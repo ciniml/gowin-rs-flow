@@ -196,6 +196,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     let mut pll_slots = HashMap::new();
     let mut plla = Vec::new();
     let mut clkdiv5a = Vec::new();
+    let mut osc = None;
     for (k, f) in map(get(top, "extra_func")?)? {
         let k = arr(k)?;
         let Value::Map(fm) = f else { continue };
@@ -232,6 +233,11 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
                 Ok(v)
             };
             plla.push(Plla { row: int(&k[0])? as u32, col: int(&k[1])? as u32, inputs: ports("inputs")?, outputs: ports("outputs")? });
+        }
+        if let Ok(Value::Map(om)) = get(fm, "osc")
+            && let Ok(t) = get(om, "type")
+        {
+            osc = Some((int(&k[0])? as u32, int(&k[1])? as u32, str(t)?.to_string()));
         }
         if let Ok(g) = get(fm, "gsr") {
             gsr_wire = Some(((int(&k[0])? as u32, int(&k[1])? as u32), str(get(map(g)?, "wire")?)?.to_string()));
@@ -299,6 +305,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
             clkdiv5a.sort_by_key(|c: &Clkdiv5a| (c.row, c.col, c.idx));
             clkdiv5a
         },
+        osc,
         io2hclk,
         corner_tiles_io,
         nodes,

@@ -1,0 +1,15 @@
+/// Gowin の内蔵発振器 OSCA のラッパー（GW5A 系）。veryl-gowin はプリミティブのセルとして扱う。
+/// OSCOUT = 210 MHz / FREQ_DIV（FREQ_DIV は 2〜126 の偶数）。OSCEN = 0 のあいだ OSCOUT は 1 のまま。
+pub module OSCA #(
+    param FREQ_DIV: u32 = 100,
+) (
+    OSCEN : input  logic,
+    OSCOUT: output clock,
+) {
+    inst u_prim: $sv::OSCA #(
+        FREQ_DIV,
+    ) (
+        OSCOUT,
+        OSCEN ,
+    );
+}

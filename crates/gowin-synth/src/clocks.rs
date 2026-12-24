@@ -1,6 +1,6 @@
 //! SDC のクロックの周期を、合成中の設計のクロックのネットに対応づける。
 //!
-//! 周期は制約のあるポートから、IBUF・BUFG と、rPLL・CLKDIV の分周比をたどって決める（STA の `PnrTiming::period` と同じ考え方）。
+//! 周期は制約のあるポートから、IBUF・BUFG と、rPLL・PLLA・CLKDIV の分周比をたどって決める（内蔵発振器 OSCA は制約がなくても決まる）（STA の `PnrTiming::period` と同じ考え方）。
 //! たどれないもの（論理で作ったクロックなど）は制約なしとする。
 
 use std::collections::HashMap;
@@ -35,6 +35,8 @@ fn walk(d: &Design, clocks: &HashMap<String, i64>, n: Net, depth: usize) -> Opti
     })?;
     match prim.as_str() {
         "IBUF" | "BUFG" => input("I"),
+        // GW5A 系の内蔵発振器。OSCOUT = 210 MHz / FREQ_DIV
+        "OSCA" => Some(1e6 / 210.0 * num(params, "FREQ_DIV", 100.0)?),
         "CLKDIV" => Some(input("HCLKIN")? * num(params, "DIV_MODE", 2.0)?),
         "rPLL" => {
             // 分周比を動かす使い方やバイパスは扱わない
@@ -112,5 +114,18 @@ mod tests {
         assert_eq!(p(pll(1)), Some(29630));
         assert_eq!(p(div), Some(74074));
         assert_eq!(p(gated), None);
+    }
+
+    #[test]
+    fn osca() {
+        // 制約がなくても 210 MHz / FREQ_DIV
+        let mut d = Design::new("t");
+        let id = d.add(CellKind::Target {
+            prim: "OSCA".into(),
+            params: [("FREQ_DIV".to_string(), Param::Int(10))].into(),
+            inputs: vec![("OSCEN".into(), Value::from(Net::One))],
+            outputs: vec![("OSCOUT".into(), 1)],
+        });
+        assert_eq!(period(&d, &HashMap::new(), Net::Cell(id, 0)).map(|x| x.round() as i64), Some(47619));
     }
 }

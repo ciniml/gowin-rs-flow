@@ -229,6 +229,17 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
                 }
             }
         }
+        if typ == "OSCA" {
+            // GW5A 系の内蔵発振器。OSCOUT = 210 MHz / FREQ_DIV（gowin_pack と同じく既定は 100）
+            let div = match &c["parameters"]["FREQ_DIV"] {
+                Value::String(s) => i64::from_str_radix(s.trim(), 2).unwrap_or(100),
+                Value::Number(n) => n.as_i64().unwrap_or(100),
+                _ => 100,
+            };
+            if let Some(o) = ports.iter().find(|x| x.0 == "OSCOUT").map(|x| x.2) {
+                derived.insert(o, Derived { clkin: None, fclkin_mhz: 210.0, mul: 1, div: div.max(1) });
+            }
+        }
         if typ == "CLKDIV" {
             // 出力 = 入力（HCLKIN）の 1/DIV_MODE
             let find = |p: &str| ports.iter().find(|x| x.0 == p).map(|x| x.2);
