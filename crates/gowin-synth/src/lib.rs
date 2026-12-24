@@ -210,6 +210,9 @@ pub fn synthesize(design: &mut Design, opts: &SynthOptions) -> Result<bool, Stri
     mul::map_mul(design, opts, used);
     if opts.dsp_regs {
         dspreg::absorb_dsp_regs(design);
+        if opts.dsp5a_tiles > 0 {
+            dspreg::absorb_dsp5a_regs(design, opts.dsp5a_tiles);
+        }
         wir::clean::clean(design);
     }
     arith::share_sub_lt(design);

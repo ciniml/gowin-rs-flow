@@ -251,6 +251,155 @@ pub fn absorb_dsp_regs(d: &mut Design) {
     }
 }
 
+/// GW5A 系: 合成で作った乗算器（[`crate::mul`] の MULT12X12・MULTALU27X18）の前後の FF を、乗算器の中のレジスタに取り込む。
+/// 出力の側は OREG、続けて PREG（積の段。MULTALU27X18 の ALU は 0 を足すだけなので、どちらも 1 段の遅れ）、入力の側は
+/// AREG・BREG。取り込める FF の条件は GW1N と同じ（[`ff_ctl`]。Gowin の prim_sim.v の GW5A のモデルも、RESET が CE より
+/// 優先で 0、GSR で 0）。1 つの乗算器の段はすべて同じ制御にし、CLK0・CE0・RESET0 の線を使う。
+/// 1 つのタイルの 2 個の MULT12X12 は CLK・CE・RESET を共有するので、MULT12X12 の制御を変えるとタイルが増えることがある。
+/// `tiles`（DSP のタイルの数）を超えるなら、その MULT12X12 には取り込まない。
+pub fn absorb_dsp5a_regs(d: &mut Design, tiles: usize) {
+    let cells: Vec<usize> = (0..d.cells.len())
+        .filter(|&i| {
+            matches!(&d.cells[i].kind, CellKind::Target { prim, .. } if prim == "MULT12X12" || prim == "MULTALU27X18")
+                && d.cells[i].name.as_deref().is_some_and(|n| n.starts_with("$mul"))
+        })
+        .collect();
+    // 負論理のリセットの反転（同じリセットの乗算器が同じネットを使い、組になれるように）
+    let mut inv: HashMap<Net, Net> = HashMap::new();
+    for m in cells {
+        let id = CellId(m as u32);
+        let small = prim_of(&d.cells[m].kind) == "MULT12X12";
+        // 最初に取り込める段の制御（下の順に試すのと同じ）
+        let first = out_stage(d, id, None).map(|x| x.0).or_else(|| {
+            ["A", "B"].iter().find_map(|p| in_stage(d, &d.cells[m].kind, p, None).map(|x| x.0))
+        });
+        let Some(c) = first else { continue };
+        let lines = ctl_lines(d, &mut inv, c);
+        if small {
+            let old = d.cells[m].kind.clone();
+            set_lines(&mut d.cells[m].kind, lines, c);
+            let over = dsp5a_tiles_used(d) > tiles;
+            d.cells[m].kind = old;
+            if over {
+                continue;
+            }
+        }
+        let mut used = false;
+        for reg in ["OREG", "PREG"] {
+            let Some((_, repl)) = out_stage(d, id, Some(c)) else { break };
+            set_stage(&mut d.cells[m].kind, reg);
+            d.map_all_nets(|n| *repl.get(&n).unwrap_or(&n));
+            used = true;
+        }
+        for (port, reg) in [("A", "AREG"), ("B", "BREG")] {
+            let Some((_, v)) = in_stage(d, &d.cells[m].kind, port, Some(c)) else { continue };
+            set_input(&mut d.cells[m].kind, port, v);
+            set_stage(&mut d.cells[m].kind, reg);
+            used = true;
+        }
+        assert!(used);
+        set_lines(&mut d.cells[m].kind, lines, c);
+    }
+}
+
+/// 出力の段: DOUT のどのビットも、使い道が制御 `c`（None ならどれでも、ただしすべて同じ）の FF の D だけなら、その制御と、
+/// FF の Q を DOUT に付け替える表。
+fn out_stage(d: &Design, id: CellId, c: Option<Ctl>) -> Option<(Ctl, HashMap<Net, Net>)> {
+    let u = uses(d);
+    let w = d.cells[id.index()].output_width(d);
+    let mut repl = HashMap::new();
+    let mut c0 = c;
+    for i in 0..w {
+        let q = Net::Cell(id, i as u32);
+        for x in u.get(&q).map(|v| v.as_slice()).unwrap_or(&[]) {
+            let Use::FfD(f, j) = *x else { return None };
+            let CellKind::Dff(ff) = &d.cells[f.index()].kind else { unreachable!() };
+            let k = ff_ctl(ff, j)?;
+            if c0.is_some_and(|c| c != k) {
+                return None;
+            }
+            c0 = Some(k);
+            repl.insert(Net::Cell(f, j as u32), q);
+        }
+    }
+    if repl.is_empty() { None } else { Some((c0?, repl)) }
+}
+
+/// 入力の段: ポートのビットがすべて定数 0 か制御 `c` の FF の Q なら、その制御と、FF の D に付け替えた入力。
+fn in_stage(d: &Design, k: &CellKind, port: &str, c: Option<Ctl>) -> Option<(Ctl, Value)> {
+    let v = input(k, port);
+    let mut nv = Vec::with_capacity(v.width());
+    let mut c0 = c;
+    let mut any = false;
+    for n in v.iter() {
+        match *n {
+            Net::Zero => nv.push(Net::Zero),
+            Net::Cell(f, j) => {
+                let CellKind::Dff(ff) = &d.cells[f.index()].kind else { return None };
+                let k = ff_ctl(ff, j as usize)?;
+                if c0.is_some_and(|c| c != k) {
+                    return None;
+                }
+                c0 = Some(k);
+                nv.push(ff.d.bit(j as usize));
+                any = true;
+            }
+            _ => return None,
+        }
+    }
+    if any { Some((c0?, Value(nv))) } else { None }
+}
+
+/// 制御を乗算器の CLK0・CE0・RESET0 の線にしたもの（CE がなければ 1、負論理のリセットは反転して）。
+fn ctl_lines(d: &mut Design, inv: &mut HashMap<Net, Net>, c: Ctl) -> [Net; 3] {
+    let rst = match c.reset {
+        None => Net::Zero,
+        Some((n, true, _)) => n,
+        Some((n, false, _)) => *inv.entry(n).or_insert_with(|| d.add_value(CellKind::Not(n.into())).bit(0)),
+    };
+    [c.clk, c.ce.unwrap_or(Net::One), rst]
+}
+
+fn set_lines(k: &mut CellKind, l: [Net; 3], c: Ctl) {
+    set_input(k, "CLK", Value(vec![l[0], Net::Zero]));
+    set_input(k, "CE", Value(vec![l[1], Net::Zero]));
+    set_input(k, "RESET", Value(vec![l[2], Net::Zero]));
+    if let CellKind::Target { params, .. } = k {
+        let a = c.reset.is_some_and(|r| r.2);
+        params.insert("MULT_RESET_MODE".into(), Param::Str(if a { "ASYNC" } else { "SYNC" }.into()));
+    }
+}
+
+/// GW5A の段のレジスタを CLK0・CE0・RESET0 で使う。
+fn set_stage(k: &mut CellKind, reg: &str) {
+    if let CellKind::Target { params, .. } = k {
+        for (s, v) in [("CLK", "CLK0"), ("CE", "CE0"), ("RESET", "RESET0")] {
+            params.insert(format!("{reg}_{s}"), Param::Str(v.into()));
+        }
+    }
+}
+
+/// GW5A の DSP のタイルの使用数: MULTALU27X18 などは 1 個で 1 タイル、MULT12X12 は CLK・CE・RESET が同じものが 2 個で 1 タイル
+/// （配置の `gowin-place` の dsp5a.rs と同じ）。
+pub(crate) fn dsp5a_tiles_used(d: &Design) -> usize {
+    let mut full = 0usize;
+    let mut groups: HashMap<Vec<Net>, usize> = HashMap::new();
+    for c in &d.cells {
+        if let CellKind::Target { prim, inputs, .. } = &c.kind {
+            match prim.as_str() {
+                "MULT12X12" => {
+                    let key: Vec<Net> =
+                        inputs.iter().filter(|(p, _)| matches!(p.as_str(), "CLK" | "CE" | "RESET")).flat_map(|(_, v)| v.0.clone()).collect();
+                    *groups.entry(key).or_default() += 1;
+                }
+                "MULTALU27X18" | "MULTADDALU12X12" | "MULT27X36" => full += 1,
+                _ => {}
+            }
+        }
+    }
+    full + groups.values().map(|n| n.div_ceil(2)).sum::<usize>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +440,52 @@ mod tests {
             assert!(!param_set(k, "OUT_REG"));
             assert_eq!(param_set(k, "AREG"), in_reg);
             assert_eq!(input(k, "CE").bit(0), if in_reg { ce_in } else { Net::Zero });
+        }
+    }
+
+    /// GW5A: クロックの違う FF を受ける 2 個の MULT12X12 は、タイルが 1 つしかなければどちらも取り込まない（片方だけでも
+    /// 制御が分かれて 2 タイルになる）。タイルが 2 つなら両方が取り込む。
+    #[test]
+    fn dsp5a_tile_limit() {
+        for tiles in [1, 2] {
+            let mut d = Design::new("t");
+            let mut src = |w: usize| {
+                let id = d.add(CellKind::Target {
+                    prim: "SRC".into(),
+                    params: Default::default(),
+                    inputs: vec![],
+                    outputs: [("O".to_string(), w)].into_iter().collect(),
+                });
+                move |k: usize| Net::Cell(id, k as u32)
+            };
+            let (clk0, clk1, a) = (src(1)(0), src(1)(0), src(12));
+            let mut ms = Vec::new();
+            for (i, clk) in [clk0, clk1].into_iter().enumerate() {
+                let q = d.add_value(CellKind::Dff(FlipFlop {
+                    clk,
+                    posedge: true,
+                    d: Value((0..12).map(a).collect()),
+                    ce: None,
+                    reset: None,
+                    init: None,
+                }));
+                let z = |p: &str| (p.to_string(), Value(vec![Net::Zero; 2]));
+                let m = d.add_named(
+                    CellKind::Target {
+                        prim: "MULT12X12".into(),
+                        params: Default::default(),
+                        inputs: vec![("A".into(), q.clone()), ("B".into(), q), z("CLK"), z("CE"), z("RESET")],
+                        outputs: [("DOUT".to_string(), 24)].into_iter().collect(),
+                    },
+                    format!("$mul{i}$mult12x12"),
+                );
+                d.outputs.insert(i, Net::Cell(m, 0).into());
+                ms.push(m);
+            }
+            absorb_dsp5a_regs(&mut d, tiles);
+            let reg = |m: CellId| matches!(&d.cells[m.index()].kind, CellKind::Target { params, .. } if params.contains_key("AREG_CLK"));
+            assert_eq!((reg(ms[0]), reg(ms[1])), (tiles == 2, tiles == 2));
+            assert!(dsp5a_tiles_used(&d) <= tiles);
         }
     }
 }

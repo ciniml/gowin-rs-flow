@@ -170,24 +170,10 @@ fn dsp_mul(d: &mut Design, a: &Value, b: &Value, opts: &SynthOptions, slots: &mu
 /// 広い入力は、広い方を 26 ビット、狭い方を 17 ビットずつの切れ端に分け（下位の切れ端は符号なし、最上位だけ入力の符号に
 /// 従う）、切れ端の組ごとの積をずらして `Add` で足す（GW1N の [`dsp_mul`] と同じ）。両方の切れ端が符号付きで 12 ビットに
 /// 収まる組は MULT12X12、それ以外は MULTALU27X18。タイルが足りなければ部分積の加算にする。
-/// 前後の FF の取り込み、積和、MULT27X36 はまだ使わない。
+/// 前後の FF は後の [`crate::dspreg::absorb_dsp5a_regs`] で取り込む。積和、前置加算器、MULT27X36 はまだ使わない。
 fn map_mul5a(d: &mut Design, opts: &SynthOptions) {
-    // インスタンスした DSP の分を除く。MULT12X12 は CLK・CE・RESET が同じものが 2 個で 1 タイル（配置の dsp5a.rs と同じ）
-    let mut full = 0usize;
-    let mut groups: HashMap<Vec<Net>, usize> = HashMap::new();
-    for c in &d.cells {
-        if let CellKind::Target { prim, inputs, .. } = &c.kind {
-            match prim.as_str() {
-                "MULT12X12" => {
-                    let key: Vec<Net> = inputs.iter().filter(|(p, _)| matches!(p.as_str(), "CLK" | "CE" | "RESET")).flat_map(|(_, v)| v.0.clone()).collect();
-                    *groups.entry(key).or_default() += 1;
-                }
-                "MULTALU27X18" | "MULTADDALU12X12" | "MULT27X36" => full += 1,
-                _ => {}
-            }
-        }
-    }
-    full += groups.values().map(|n| n.div_ceil(2)).sum::<usize>();
+    // インスタンスした DSP の分を除く
+    let full = crate::dspreg::dsp5a_tiles_used(d);
     let mut left = if opts.dsp { opts.dsp5a_tiles.saturating_sub(full) } else { 0 };
     // 推論した MULT12X12 の数（CLK・CE・RESET がすべて 0 なので、同士で組になる）
     let mut halves = 0usize;
