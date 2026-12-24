@@ -483,8 +483,8 @@ impl Arch {
                     }
                     TileClass::Other => {
                         let t = dev.ttyp(x, y);
+                        // Apicula の DB で使えないことになっている場所も、INS_LOC で指せば使うので BEL を作る
                         if has("P", t)
-                            && !dev.disabled_pll.contains(&(y as u32, x as u32))
                             && let Some(bel) = tile.bels.get("RPLLA")
                         {
                             let mut pins: Vec<(&str, String)> = bel.portmap.iter().map(|(k, w)| (k.as_str(), w.clone())).collect();

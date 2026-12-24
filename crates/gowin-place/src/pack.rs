@@ -238,26 +238,50 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
     }
     crate::iologic::absorb_inverters(d);
 
-    // PLL: 空いている PLL の BEL に順に置く。つながっていない入力は GND にする
-    let mut pll_sites: Vec<(usize, usize)> = Vec::new();
+    // PLL: CST の INS_LOC で場所を決めたものを先に置き、残りは空いている PLL の BEL に順に置く。
+    // Apicula の DB で使えないことになっている場所（GW2A-18C の上の 2 つ）は、INS_LOC で指したときだけ使う
+    // （公式ツールはそこにも置く）。つながっていない入力は GND にする
+    let mut all_sites: Vec<(usize, usize)> = Vec::new();
     for x in 0..dev.cols() {
         for y in 0..dev.rows() {
             let t = dev.ttyp(x, y);
-            if dev.tile_types.get("P").is_some_and(|v| v.contains(&t))
-                && !dev.disabled_pll.contains(&(y as u32, x as u32))
-                && dev.tile(x, y).bels.contains_key("RPLLA")
-            {
-                pll_sites.push((x, y));
+            if dev.tile_types.get("P").is_some_and(|v| v.contains(&t)) && dev.tile(x, y).bels.contains_key("RPLLA") {
+                all_sites.push((x, y));
             }
         }
     }
-    let mut next_pll = 0;
-    for c in 0..d.cells.len() {
-        if d.cells[c].typ != "rPLL" {
+    let disabled = |&(x, y): &(usize, usize)| dev.disabled_pll.contains(&(y as u32, x as u32));
+    let plls: Vec<CellId> = (0..d.cells.len()).filter(|&c| d.cells[c].typ == "rPLL").collect();
+    let base = |n: &str| n.split('$').next().unwrap_or(n).to_string();
+    let mut pll_at: HashMap<CellId, (usize, usize)> = HashMap::new();
+    for (pat, loc) in &cst.ins_loc {
+        let hits: Vec<CellId> = plls.iter().copied().filter(|&c| crate::cst::glob(pat.as_bytes(), base(&d.cells[c].name).as_bytes())).collect();
+        if hits.is_empty() {
+            log::warn!("CST の INS_LOC \"{pat}\" に合う PLL がない（INS_LOC は PLL だけに効く）");
             continue;
         }
-        let &(x, y) = pll_sites.get(next_pll).ok_or_else(|| anyhow!("PLL が足りない（{} 個）", pll_sites.len()))?;
-        next_pll += 1;
+        let site = crate::cst::parse_rect(loc).filter(|&(x0, x1, y0, y1)| x0 == x1 && y0 == y1).map(|(x, _, y, _)| (x, y));
+        let Some(site) = site.filter(|s| all_sites.contains(s)) else {
+            let names: Vec<String> = all_sites.iter().map(|&(x, y)| format!("R{}C{}", y + 1, x + 1)).collect();
+            bail!("CST の INS_LOC \"{pat}\" {loc} は PLL の場所ではない（{}）", names.join("・"));
+        };
+        if disabled(&site) {
+            log::warn!("PLL {} を、Apicula の DB では使えないことになっている {loc} に置く（INS_LOC）", base(&d.cells[hits[0]].name));
+        }
+        for c in hits {
+            if let Some((&o, _)) = pll_at.iter().find(|&(&o, &s)| s == site && o != c) {
+                bail!("PLL {} と {} を同じ場所 {loc} に置けない", d.cells[o].name, d.cells[c].name);
+            }
+            pll_at.insert(c, site);
+        }
+    }
+    let mut free: Vec<(usize, usize)> = all_sites.iter().copied().filter(|s| !disabled(s) && !pll_at.values().any(|v| v == s)).collect();
+    free.reverse();
+    for &c in &plls {
+        let (x, y) = match pll_at.get(&c) {
+            Some(&s) => s,
+            None => free.pop().ok_or_else(|| anyhow!("PLL が足りない（{} 個）", all_sites.iter().filter(|s| !disabled(s)).count()))?,
+        };
         for p in PLL_INPUTS.iter() {
             if d.cells[c].port(p).is_none() {
                 d.connect(c, p, Dir::In, gnd);

@@ -1,5 +1,6 @@
 //! 物理制約ファイル（.cst）。`IO_LOC "名前" ピン;`・`IO_PORT "名前" 属性=値 ...;` と、配置の領域の制約
-//! `GROUP 名前 = { "パターン" ... };`・`GRP_LOC 名前 R[a:b]C[c:d] ... [exclusive];` を扱う。ほかの文は警告を出して読み飛ばす。
+//! `GROUP 名前 = { "パターン" ... };`・`GRP_LOC 名前 R[a:b]C[c:d] ... [exclusive];`、PLL の場所 `INS_LOC "インスタンス" R10C56;`
+//! を扱う。ほかの文は警告を出して読み飛ばす。
 
 use std::collections::BTreeMap;
 
@@ -13,6 +14,8 @@ pub struct Cst {
     pub attrs: BTreeMap<String, Vec<(String, String)>>,
     /// 配置の領域（GRP_LOC のある GROUP）。
     pub regions: Vec<Region>,
+    /// INS_LOC: インスタンスのパターン → 場所（`R10C56` など）。
+    pub ins_loc: Vec<(String, String)>,
 }
 
 /// 配置の領域の制約。パターンに合うセルを矩形のどれかの中に置く。`exclusive` なら、ほかのセルを矩形の中に置かない。
@@ -38,7 +41,7 @@ impl Region {
 }
 
 /// `*` だけのワイルドカード（`/` と `.` は同じとみなす）。
-fn glob(p: &[u8], s: &[u8]) -> bool {
+pub fn glob(p: &[u8], s: &[u8]) -> bool {
     let eq = |a: u8, b: u8| a == b || (matches!(a, b'/' | b'.') && matches!(b, b'/' | b'.'));
     let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
     while si < s.len() {
@@ -64,7 +67,7 @@ fn glob(p: &[u8], s: &[u8]) -> bool {
 }
 
 /// `R[2:18]C[40:55]`・`R5C7`・`R[3]C[4:6]` → (x0, x1, y0, y1)。
-fn parse_rect(s: &str) -> Option<(usize, usize, usize, usize)> {
+pub fn parse_rect(s: &str) -> Option<(usize, usize, usize, usize)> {
     let s = s.strip_prefix('R')?;
     let (r, c) = s.split_once('C')?;
     let range = |t: &str| -> Option<(usize, usize)> {
@@ -123,7 +126,7 @@ impl Cst {
                     locs.push(r);
                     continue;
                 }
-                "IO_LOC" | "IO_PORT" => {}
+                "IO_LOC" | "IO_PORT" | "INS_LOC" => {}
                 _ => {
                     log::warn!("CST の {kw} にはまだ対応していないので読み飛ばす: {stmt}");
                     continue;
@@ -138,6 +141,7 @@ impl Cst {
                     let pin = args.split(',').next().unwrap_or("").trim().to_string();
                     cst.loc.insert(name.to_string(), pin);
                 }
+                "INS_LOC" => cst.ins_loc.push((name.to_string(), args.to_string())),
                 "IO_PORT" => {
                     let e = cst.attrs.entry(name.to_string()).or_default();
                     for kv in args.split_whitespace() {
@@ -180,5 +184,6 @@ mod tests {
         assert!(r.matches("u_top.u_trace_tx.u_fifo.wptr[3]"));
         assert!(!r.matches("u_trace_tx.enc_ent[0]"));
         assert!(r.contains(40, 2) && !r.contains(38, 2));
+        assert_eq!(c.ins_loc, vec![("x".to_string(), "R1C1".to_string())]);
     }
 }

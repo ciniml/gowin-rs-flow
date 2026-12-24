@@ -35,6 +35,9 @@ gowin = { path = "<path to this repository>/lib/gowin" }
   (FF outputs are named registers). An unnamed cell joins a region when all the cells it drives are in it. BSRAM,
   DSP and IO are not constrained. An ALU chain longer than the region is wide may overhang it if it spans the
   region's whole row.
+- **PLL sites** (CST): `INS_LOC "u_pll" R10C56;` puts the rPLL instance `u_pll` (`*` allowed) at the PLL site of
+  that tile. Without it, PLLs take the free sites in order. On GW2A-18C, Apicula's DB marks the two top sites
+  (R10C1, R10C56) unusable, so they are used only through `INS_LOC`; Gowin EDA does place PLLs there.
 - **SDC**: `create_clock` is read (`-period`, `-name`, `-waveform` with a 50% duty cycle, `[get_ports …]`
   and `[get_nets …]`). `set_clock_groups` is accepted: STA never checks paths between different clocks (it lists
   them), so it changes nothing. `report_*` commands are skipped. Other commands, such as `set_false_path`, produce a
