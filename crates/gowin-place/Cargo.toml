@@ -12,3 +12,4 @@ gowin-chipdb.workspace = true
 gowin-sta.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+log.workspace = true

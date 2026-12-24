@@ -27,9 +27,17 @@ gowin = { path = "<path to this repository>/lib/gowin" }
 ## Constraints
 
 - **CST**: `IO_LOC` (pin) and `IO_PORT` (IO standard, pull mode, drive strength, and so on). A statement can end
-  with `;` or with the end of the line. Other statements are ignored.
-- **SDC**: only `create_clock` is read (`-period`, `-name`, `-waveform` with a 50% duty cycle, `[get_ports …]`
-  and `[get_nets …]`). `report_*` commands are skipped. Other commands, such as `set_false_path`, produce a
+  with `;` or with the end of the line. Other statements produce a warning and are skipped.
+- **Placement regions** (CST): `GROUP g = { "*u_trace_tx/u_*" };` with `GRP_LOC g R[2:18]C[40:55];` keeps the
+  matching logic (LUTs, FFs, ALUs, MUX2_LUTs, SSRAM) inside the rectangles (several allowed). `exclusive` after the
+  rectangles keeps other logic out. Patterns use `*`; `/` and `.` both separate hierarchy levels. Synthesis drops
+  the names of logic cells, so a cell matches by its own name (primitives) or the name of the signal it drives
+  (FF outputs are named registers). An unnamed cell joins a region when all the cells it drives are in it. BSRAM,
+  DSP and IO are not constrained. An ALU chain longer than the region is wide may overhang it if it spans the
+  region's whole row.
+- **SDC**: `create_clock` is read (`-period`, `-name`, `-waveform` with a 50% duty cycle, `[get_ports …]`
+  and `[get_nets …]`). `set_clock_groups` is accepted: STA never checks paths between different clocks (it lists
+  them), so it changes nothing. `report_*` commands are skipped. Other commands, such as `set_false_path`, produce a
   warning and are ignored.
 
 The clock constraints also steer synthesis. When every clock has enough slack, synthesis favors area;
@@ -91,4 +99,4 @@ The other subcommands (`front`, `synth`, `pnr`, `sta`, `pack`, `check-route`) ru
 ## Known limitations
 
 - Families: GW1N-9C, GW2A-18/18C and GW1NS-4, and no PLLVR (GW1NS-4). GW5A-25A: `build` for LUTs, FFs, ALUs, IO, BSRAM, PLLA, IO logic and CLKDIV, and instantiated DSP blocks, without DSP inference, FFs in the IO or OSCA (and GW5A has no GW_JTAG), and STA does not time the IO logic or DSP (no data in the DB); `pack` also takes a netlist routed by nextpnr. Its input-only banks get the BANK_VCCIO of their IO standard as on the other families, where gowin_pack uses 1.2 V.
-- SDC: only `create_clock`.
+- SDC: only `create_clock` (and `set_clock_groups`, which changes nothing). Paths between different clocks are never checked, even between related clocks such as two outputs of one PLL.

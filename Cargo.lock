@@ -728,6 +728,7 @@ dependencies = [
  "anyhow",
  "gowin-chipdb",
  "gowin-sta",
+ "log",
  "serde_json",
 ]
 

@@ -11,6 +11,7 @@ use gowin_chipdb::arch::{Arch, TileClass};
 
 use crate::design::{CellId, Design, NetId};
 use crate::pack::{Packed, ff_key};
+use crate::region;
 use crate::timing::{DelayTable, build_graph};
 use gowin_sta::delay::{Delay, DelayModel};
 use gowin_sta::graph::TimingGraph;
@@ -200,6 +201,15 @@ struct Placer<'a> {
     dsp_conns: Vec<Vec<usize>>,
     /// 動かせる組（セルがあり、サイトをまたぐ鎖がない）。
     dsp_movable: Vec<usize>,
+    /// 単位 → 配置の領域（[`region::NONE`] なら制約なし）。
+    lc_reg: Vec<u16>,
+    chain_reg: Vec<u16>,
+    wide_reg: Vec<u16>,
+    ssram_reg: Vec<u16>,
+    /// excl[y][x]: そのタイルを占める exclusive の領域（ほかの単位は置けない）。
+    excl: Vec<Vec<u16>>,
+    /// 領域の幅（列の数。矩形のうち最も広いもの）。
+    reg_width: Vec<usize>,
 }
 
 /// 単位の多いネット（リセット・CE など）は、動かすたびに全部の単位の位置を見直すと遅い。
@@ -825,6 +835,34 @@ impl Placer<'_> {
             && z0 % w.step() == 0
             && (0..w.tiles()).all(|t| self.logic[y][x + t])
             && w.ffs.iter().enumerate().all(|(k, f)| f.is_none() || (z0 + k) % 8 < 6)
+            && (0..w.tiles()).all(|t| self.reg_ok(self.wide_reg[i], x + t, y))
+    }
+
+    /// 領域 r の単位（NONE なら制約なし）をタイル (x, y) に置けるか。
+    fn reg_ok(&self, r: u16, x: usize, y: usize) -> bool {
+        let e = self.excl[y][x];
+        if r == region::NONE { e == region::NONE } else { (e == region::NONE || e == r) && self.p.regions[r as usize].contains(x, y) }
+    }
+
+    fn lc_reg_ok(&self, i: usize, x: usize, y: usize) -> bool {
+        self.reg_ok(self.lc_reg[i], x, y)
+    }
+
+    /// チェーンの全部のタイルを置けるか。領域の幅より長いチェーンは、その行の領域を端から端まで覆えば、はみ出してよい
+    /// （ほかの exclusive の領域にははみ出さない）。
+    fn chain_reg_ok(&self, i: usize, x: usize, y: usize) -> bool {
+        let (r, t) = (self.chain_reg[i], self.p.chains[i].tiles());
+        if x + t > self.cols {
+            return false;
+        }
+        if r == region::NONE || t <= self.reg_width[r as usize] {
+            return (x..x + t).all(|tx| self.reg_ok(r, tx, y));
+        }
+        let reg = &self.p.regions[r as usize];
+        let row = (0..self.cols).filter(|&tx| reg.contains(tx, y)).count();
+        row > 0
+            && (x..x + t).filter(|&tx| reg.contains(tx, y)).count() == row
+            && (x..x + t).all(|tx| self.excl[y][tx] == region::NONE || self.excl[y][tx] == r)
     }
 
     fn lc_can_go(&self, i: usize, z: usize) -> bool {
@@ -834,7 +872,7 @@ impl Placer<'_> {
     fn chain_fits(&self, i: usize, x: usize, y: usize) -> bool {
         let ch = &self.p.chains[i];
         let n = ch.alus.len();
-        if x + ch.tiles() > self.cols {
+        if x + ch.tiles() > self.cols || !self.chain_reg_ok(i, x, y) {
             return false;
         }
         for k in 0..n {
@@ -1031,6 +1069,76 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
     let lc_key = p.lcs.iter().map(|lc| key_of(lc.ff)).collect();
     let wide_key = p.wides.iter().map(|w| w.ffs.iter().map(|&f| key_of(f)).collect()).collect();
 
+    // 配置の領域: 単位の領域は、中のセルの領域（違う領域のセルが混ざれば最初のもの）
+    let creg = region::cell_regions(d, &p.regions);
+    let unit_reg = |cells: &mut dyn Iterator<Item = CellId>| -> u16 { cells.map(|c| creg[c]).find(|&r| r != region::NONE).unwrap_or(region::NONE) };
+    let lc_reg: Vec<u16> = p.lcs.iter().map(|l| unit_reg(&mut std::iter::once(l.lut).chain(l.ff))).collect();
+    let chain_reg: Vec<u16> = p.chains.iter().map(|c| unit_reg(&mut c.alus.iter().copied().chain(c.ffs.iter().flatten().copied()))).collect();
+    let wide_reg: Vec<u16> = p
+        .wides
+        .iter()
+        .map(|w| unit_reg(&mut w.luts.iter().copied().chain(w.ffs.iter().flatten().copied()).chain(w.muxes.iter().map(|m| m.2))))
+        .collect();
+    let ssram_reg: Vec<u16> = p.ssrams.iter().map(|r| unit_reg(&mut std::iter::once(r.ram).chain(r.luts))).collect();
+    let mut excl = vec![vec![region::NONE; cols]; rows];
+    let mut in_units = vec![false; d.cells.len()];
+    for l in &p.lcs {
+        for c in std::iter::once(l.lut).chain(l.ff) {
+            in_units[c] = true;
+        }
+    }
+    for c in &p.chains {
+        for &a in c.alus.iter().chain(c.ffs.iter().flatten()) {
+            in_units[a] = true;
+        }
+    }
+    for w in &p.wides {
+        for &a in w.luts.iter().chain(w.ffs.iter().flatten()).chain(w.muxes.iter().map(|m| &m.2)) {
+            in_units[a] = true;
+        }
+    }
+    for sr in &p.ssrams {
+        for &a in std::iter::once(&sr.ram).chain(&sr.luts) {
+            in_units[a] = true;
+        }
+    }
+    for (r, reg) in p.regions.iter().enumerate() {
+        let fixed = (0..d.cells.len()).filter(|&c| creg[c] == r as u16 && !in_units[c] && !d.cells[c].dead).count();
+        let count = |v: &[u16]| v.iter().filter(|&&x| x == r as u16).count();
+        // シードを並行に試すので、1 回だけ出す
+        static SHOWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let first = {
+            let mut shown = SHOWN.lock().unwrap();
+            let f = !shown.contains(&reg.name);
+            if f {
+                shown.push(reg.name.clone());
+            }
+            f
+        };
+        if first {
+            eprintln!(
+                "配置の領域 {}: LC {}、ALU チェーン {}、MUX2_LUT の組 {}、SSRAM {}{}",
+                reg.name,
+                count(&lc_reg),
+                count(&chain_reg),
+                count(&wide_reg),
+                count(&ssram_reg),
+                if fixed > 0 { format!("（ほかの {fixed} セル（BSRAM・DSP・IO など）には効かない）") } else { String::new() }
+            );
+        }
+        if reg.exclusive {
+            for (y, row) in excl.iter_mut().enumerate() {
+                for (x, e) in row.iter_mut().enumerate() {
+                    if reg.contains(x, y) {
+                        if *e != region::NONE {
+                            bail!("配置の領域 {} と {} が重なっている（exclusive）", p.regions[*e as usize].name, reg.name);
+                        }
+                        *e = r as u16;
+                    }
+                }
+            }
+        }
+    }
     let mut pl = Placer {
         evals: 0,
         median: 0.0,
@@ -1093,6 +1201,12 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         dsp_nets,
         dsp_conns: vec![Vec::new(); p.dsp.cells.len()],
         dsp_movable,
+        lc_reg,
+        chain_reg,
+        wide_reg,
+        ssram_reg,
+        excl,
+        reg_width: p.regions.iter().map(|r| r.rects.iter().map(|&(x0, x1, _, _)| x1 - x0 + 1).max().unwrap_or(0)).collect(),
     };
     // タイミングの対象の接続（クロック・定数・キャリー・同じ単位の中の LUT → FF を除く）
     let (graph, ids) = build_graph(pl.d, dm);
@@ -1170,19 +1284,27 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
     let mut tiles: Vec<(usize, usize)> = (0..rows).flat_map(|y| (0..cols).map(move |x| (x, y))).filter(|&(x, y)| pl.logic[y][x]).collect();
     tiles.sort_by_key(|&(x, y)| (x as i64 - cx as i64).abs() + (y as i64 - cy as i64).abs());
     for i in 0..p.ssrams.len() {
-        let Some(&(x, y)) = tiles.iter().find(|&&(x, y)| pl.mtile[y][x] && pl.occ[y][x] == [Occ::Free; 8]) else {
+        let Some(&(x, y)) = tiles.iter().find(|&&(x, y)| pl.mtile[y][x] && pl.occ[y][x] == [Occ::Free; 8] && pl.reg_ok(pl.ssram_reg[i], x, y)) else {
             bail!("SSRAM を置ける M タイルが足りない（{} 個目）", i + 1)
         };
         pl.occ[y][x] = [Occ::Ssram(i); 8];
         pl.ssram_loc[i] = (x, y);
     }
-    for i in 0..p.chains.len() {
-        let Some(&(x, y)) = tiles.iter().find(|&&(x, y)| pl.chain_fits(i, x, y)) else { bail!("ALU チェーン {i} を置ける場所がない") };
+    // 領域の単位を先に置く（領域がほかの単位で埋まらないように）
+    let mut corder: Vec<usize> = (0..p.chains.len()).collect();
+    corder.sort_by_key(|&i| pl.chain_reg[i] == region::NONE);
+    for i in corder {
+        let Some(&(x, y)) = tiles.iter().find(|&&(x, y)| pl.chain_fits(i, x, y)) else {
+            if pl.chain_reg[i] != region::NONE {
+                bail!("ALU チェーン {i}（{} タイル）を配置の領域 {} に置ける場所がない", p.chains[i].tiles(), p.regions[pl.chain_reg[i] as usize].name)
+            }
+            bail!("ALU チェーン {i} を置ける場所がない")
+        };
         pl.set_chain(i, x, y, Occ::Chain(i));
         pl.chain_loc[i] = (x, y);
     }
     let mut order: Vec<usize> = (0..p.wides.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(p.wides[i].luts.len()));
+    order.sort_by_key(|&i| (pl.wide_reg[i] == region::NONE, std::cmp::Reverse(p.wides[i].luts.len())));
     'wide: for i in order {
         for &(x, y) in &tiles {
             for z0 in (0..8).step_by(p.wides[i].step()) {
@@ -1199,13 +1321,25 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
                 }
             }
         }
+        if pl.wide_reg[i] != region::NONE {
+            bail!("MUX2_LUT の組を配置の領域 {} に置ける場所がない", p.regions[pl.wide_reg[i] as usize].name)
+        }
         bail!("MUX2_LUT の組を置ける場所がない");
     }
-    if !place_lcs(&mut pl, &tiles, (0..p.lcs.len()).collect()) {
+    let mut lorder: Vec<usize> = (0..p.lcs.len()).collect();
+    lorder.sort_by_key(|&i| pl.lc_reg[i] == region::NONE);
+    if !place_lcs(&mut pl, &tiles, lorder) {
         // ほとんど埋まる設計: FF は各タイルの 6 か所に、制御信号の組がそろうようにしか置けないので、先に組ごとにまとめて置く
         let mut order: Vec<usize> = (0..p.lcs.len()).collect();
-        order.sort_by_key(|&i| (p.lcs[i].ff.is_none(), pl.lc_key[i]));
+        order.sort_by_key(|&i| (pl.lc_reg[i] == region::NONE, p.lcs[i].ff.is_none(), pl.lc_key[i]));
         if !place_lcs(&mut pl, &tiles, order) {
+            for (r, reg) in p.regions.iter().enumerate() {
+                let need = (0..p.lcs.len()).filter(|&i| pl.lc_reg[i] == r as u16).count();
+                let lc_tiles = (0..rows).flat_map(|y| (0..cols).map(move |x| (x, y))).filter(|&(x, y)| pl.logic[y][x] && reg.contains(x, y)).count();
+                if need > 0 {
+                    eprintln!("配置の領域 {}: LC {need} 個、領域の論理のタイル {lc_tiles}（{} LC）", reg.name, lc_tiles * 8);
+                }
+            }
             let free = pl.occ.iter().flatten().flatten().filter(|o| matches!(o, Occ::Free | Occ::Lc(_))).count();
             let usable = free - (cols * rows - tiles.len()) * 8;
             let pass = p.lcs.iter().filter(|l| pl.d.cells[l.lut].name.ends_with(crate::pack::PASSTHROUGH_SUFFIX)).count();
@@ -1360,7 +1494,7 @@ fn place_lcs(pl: &mut Placer, tiles: &[(usize, usize)], order: Vec<usize>) -> bo
     'lc: for i in order {
         for &(x, y) in tiles {
             for z in 0..8 {
-                if pl.occ[y][x][z] == Occ::Free && pl.lc_can_go(i, z) {
+                if pl.occ[y][x][z] == Occ::Free && pl.lc_can_go(i, z) && pl.lc_reg_ok(i, x, y) {
                     pl.occ[y][x][z] = Occ::Lc(i);
                     if pl.slice_ok(x, y, z) {
                         pl.lc_loc[i] = (x, y, z);
@@ -1406,14 +1540,14 @@ fn try_move(pl: &mut Placer, rng: &mut Rng, rlim: f64, t: f64) -> Option<f64> {
             return None;
         }
         let nz = rng.below(8);
-        if (nx, ny, nz) == (x, y, z) || !pl.lc_can_go(i, nz) {
+        if (nx, ny, nz) == (x, y, z) || !pl.lc_can_go(i, nz) || !pl.lc_reg_ok(i, nx, ny) {
             return None;
         }
         let other = pl.occ[ny][nx][nz];
         let j = match other {
             Occ::Chain(_) | Occ::Wide(_) | Occ::Ssram(_) => return None,
             Occ::Lc(j) => {
-                if !pl.lc_can_go(j, z) {
+                if !pl.lc_can_go(j, z) || !pl.lc_reg_ok(j, x, y) {
                     return None;
                 }
                 Some(j)
@@ -1477,7 +1611,7 @@ fn try_move(pl: &mut Placer, rng: &mut Rng, rlim: f64, t: f64) -> Option<f64> {
         for (k, &(x, y, z)) in ns.iter().enumerate() {
             match pl.occ[y][x][z] {
                 Occ::Free => {}
-                Occ::Lc(j) if pl.lc_can_go(j, os[k].2) => moved.push((j, k)),
+                Occ::Lc(j) if pl.lc_can_go(j, os[k].2) && pl.lc_reg_ok(j, os[k].0, os[k].1) => moved.push((j, k)),
                 _ => return None,
             }
         }
@@ -1525,7 +1659,7 @@ fn move_chain(pl: &mut Placer, rng: &mut Rng, i: usize, (nx, ny): (usize, usize)
     let (x, y) = pl.chain_loc[i];
     let ch = &pl.p.chains[i];
     let (n, tiles) = (ch.alus.len(), ch.tiles());
-    if nx + tiles > pl.cols || !(nx..nx + tiles).all(|tx| pl.logic[ny][tx]) {
+    if nx + tiles > pl.cols || !(nx..nx + tiles).all(|tx| pl.logic[ny][tx]) || !pl.chain_reg_ok(i, nx, ny) {
         return None;
     }
     let mut lcs: Vec<usize> = Vec::new();
@@ -1533,12 +1667,13 @@ fn move_chain(pl: &mut Placer, rng: &mut Rng, i: usize, (nx, ny): (usize, usize)
     for k in 0..n {
         match pl.occ[ny][nx + k / 6][k % 6] {
             Occ::Free => {}
-            Occ::Lc(j) => lcs.push(j),
+            Occ::Lc(j) if pl.lc_reg_ok(j, x + k / 6, y) => lcs.push(j),
+            Occ::Lc(_) => return None,
             Occ::Chain(j) if j == i || chains.last() == Some(&j) => {}
             Occ::Chain(j) => {
                 // 行き先の範囲に丸ごと入っているものだけ
                 let jx = pl.chain_loc[j].0;
-                if jx < nx || (jx - nx) * 6 + pl.p.chains[j].alus.len() > n {
+                if jx < nx || (jx - nx) * 6 + pl.p.chains[j].alus.len() > n || !pl.chain_reg_ok(j, jx - nx + x, y) {
                     return None;
                 }
                 chains.push(j);
@@ -1626,6 +1761,20 @@ fn move_ssram(
     let (nx, ny) = (jitter(rng, cx, pl.cols), jitter(rng, cy, pl.rows));
     if (nx, ny) == (x, y) || !pl.mtile[ny][nx] {
         return None;
+    }
+    // タイルの中身を丸ごと入れ替えるので、両方のタイルの単位がそれぞれ相手のタイルに置けなければならない
+    for ((fx, fy), (tx, ty)) in [((x, y), (nx, ny)), ((nx, ny), (x, y))] {
+        for o in pl.occ[fy][fx] {
+            let r = match o {
+                Occ::Lc(j) => pl.lc_reg[j],
+                Occ::Ssram(j) => pl.ssram_reg[j],
+                Occ::Free => continue,
+                _ => return None,
+            };
+            if !pl.reg_ok(r, tx, ty) {
+                return None;
+            }
+        }
     }
     let dest = pl.occ[ny][nx];
     let mut other_ram = None;

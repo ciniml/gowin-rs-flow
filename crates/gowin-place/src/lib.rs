@@ -13,6 +13,7 @@ pub mod design;
 pub mod pack;
 pub mod lutpins;
 pub mod place;
+pub mod region;
 pub mod timing;
 
 use anyhow::Result;

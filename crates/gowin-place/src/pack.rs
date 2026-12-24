@@ -105,6 +105,8 @@ pub struct Packed {
     /// 固定の配置のセル（DSP も含む。DSP は焼きなましで `dsp` に従って動かす）。
     pub fixed: Vec<Fixed>,
     pub dsp: crate::dsp::DspPlan,
+    /// 配置の領域の制約（.cst の GRP_LOC）。
+    pub regions: Vec<crate::cst::Region>,
 }
 
 /// FF の制御信号の組。同じスライスに置けるのはこれが等しい FF どうし。
@@ -555,7 +557,7 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
             lcs.push(Lc { lut, ff: Some(ff) });
         }
     }
-    Ok(Packed { ssrams, chains, lcs, wides, fixed, dsp })
+    Ok(Packed { ssrams, chains, lcs, wides, fixed, dsp, regions: cst.regions.clone() })
 }
 
 /// SSRAM の記憶の LUT（ピンの入れ替えをしない）。
