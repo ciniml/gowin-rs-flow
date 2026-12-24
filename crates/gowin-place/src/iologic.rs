@@ -264,7 +264,55 @@ pub fn pack(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> 
             fixed.push(Fixed { cell: aux, x, y });
         }
     }
-    place_clkdiv(d, dev, fixed)
+    if dev.clkdiv5a.is_empty() { place_clkdiv(d, dev, fixed) } else { place_clkdiv_5a(d, dev, fixed) }
+}
+
+/// GW5A 系の CLKDIV を置く。CLKDIV は辺ごとの HCLK（`io2hclk` の番号）に 4 個ずつあり、`CLKDIV_i` の入力は HCLK の線 i から入る。
+/// 同じネットを FCLK に使う IO ロジックが最も多い辺（なければ HCLKIN を駆動する IO の辺、それもなければ番号 0）の CLKDIV に置く。
+/// nextpnr と同じく、`CLKDIV_0` と `CLKDIV_1`、`CLKDIV_2` と `CLKDIV_3` は片方しか使わない。FCLK の HCLK の線は配線で決める
+fn place_clkdiv_5a(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> {
+    let side_of = |d: &Design, c: CellId| -> Option<u8> {
+        let (x, y, _) = d.cells[c].bel.clone()?;
+        dev.io2hclk.get(&(y as u32, x as u32)).copied()
+    };
+    let (drivers, _) = d.net_users();
+    let mut taken: HashSet<(u32, u32, u8)> = HashSet::new();
+    for c in 0..d.cells.len() {
+        if d.cells[c].dead || d.cells[c].typ != "CLKDIV" {
+            continue;
+        }
+        let name = d.cells[c].name.clone();
+        let hin = d.cells[c].port("HCLKIN").ok_or_else(|| anyhow!("{name} の HCLKIN がつながっていない"))?;
+        let mut count: BTreeMap<u8, usize> = BTreeMap::new();
+        for u in 0..d.cells.len() {
+            if !d.cells[u].dead
+                && (is_out(&d.cells[u].typ) || is_in(&d.cells[u].typ))
+                && d.cells[u].port("FCLK") == Some(hin)
+                && let Some(h) = side_of(d, u)
+            {
+                *count.entry(h).or_default() += 1;
+            }
+        }
+        let side = count
+            .iter()
+            .max_by_key(|(h, n)| (**n, std::cmp::Reverse(**h)))
+            .map(|(h, _)| *h)
+            .or_else(|| drivers[hin].as_ref().and_then(|(dc, _)| side_of(d, *dc)))
+            .unwrap_or(0);
+        let Some(b) = dev
+            .clkdiv5a
+            .iter()
+            .filter(|b| b.hclk == side)
+            .find(|b| !taken.contains(&(b.row, b.col, b.idx)) && !taken.contains(&(b.row, b.col, b.idx ^ 1)))
+        else {
+            bail!("{name} を置く CLKDIV が HCLK {side} に空いていない");
+        };
+        taken.insert((b.row, b.col, b.idx));
+        let (x, y) = (b.col as usize, b.row as usize);
+        d.cells[c].bel = Some((x, y, format!("CLKDIV_{}", b.idx)));
+        fixed.push(Fixed { cell: c, x, y });
+    }
+    Ok(())
 }
 
 /// IO の中に入れた FF の種別の前に付ける名前（`OREG_DFFRE` など）。スライスの FF の処理と混ざらないように種別を変える。

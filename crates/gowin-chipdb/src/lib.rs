@@ -105,6 +105,10 @@ pub struct Device {
     pub pll_slots: HashMap<(u32, u32), u8>,
     /// GW5A 系の PLLA の場所とピン（`extra_func[(row, col)]['pll']` の inputs・outputs）。(row, col) の順に並べる。
     pub plla: Vec<Plla>,
+    /// GW5A 系の CLKDIV（`extra_func[(row, col)]['clkdiv']`）。(row, col, 番号) の順に並べる。
+    pub clkdiv5a: Vec<Clkdiv5a>,
+    /// GW5A 系の IO の位置 (row, col) → その IO ロジックの FCLK に届く HCLK の番号（`io2hclk`）。
+    pub io2hclk: HashMap<(u32, u32), u8>,
     /// 角のタイルをどの辺の IO として扱うか。
     pub corner_tiles_io: HashMap<(u32, u32), String>,
     /// 常につながっているワイヤの組（グローバルクロックなど）。(名前, [(row, col, wire)])
@@ -135,6 +139,18 @@ pub struct Device {
     /// タイル列・行の先頭のビット位置（`fuse_bitmap` の配置）。
     pub row_offset: Vec<usize>,
     pub col_offset: Vec<usize>,
+}
+
+/// GW5A 系の CLKDIV の BEL（`CLKDIV_{idx}`）。入力 HCLKIN は HCLK の線 `HCLK_MUX_ALPHA{hclk}{idx}` からだけ入る。
+#[derive(Clone, Debug)]
+pub struct Clkdiv5a {
+    pub row: u32,
+    pub col: u32,
+    /// HCLK の番号（辺ごと）。
+    pub hclk: u8,
+    pub idx: u8,
+    /// ピン → タイルのワイヤ名（HCLKIN・RESETN・CALIB・CLKOUT）。
+    pub pins: Vec<(String, String)>,
 }
 
 /// GW5A 系の PLLA の BEL。

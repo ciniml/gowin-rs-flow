@@ -569,9 +569,13 @@ def fix_defines(path):
     付けないので展開されず、IOBB の入力が駆動元なしになる。別名を元の名前に置き換える。"""
     src = open(path).read()
     defs = dict(re.findall(r'^`define\s+(\S+)\s+(\S+)\s*$', src, re.M))
+    # rPLL のピンの名前は残す（cut_plls が名前の接頭辞から PLL の位置を知り、`define も自分で扱う）
+    for m in re.finditer(r'^(?:rPLL|PLLVR)\s+\w+\s*\((.*?)\);', src, re.M | re.S):
+        for w in re.findall(r'\.\w+\((\S+?)\)', m[1]):
+            defs.pop(w, None)
     if not defs:
         return
-    src = re.sub(r'^`define\s+\S+\s+\S+\s*\n', '', src, flags=re.M)
+    src = re.sub(r'^`define\s+(\S+)\s+\S+\s*\n', lambda m: m[0] if m[1] not in defs else '', src, flags=re.M)
     src = re.sub(r'^wire\s+(\S+);\n', lambda m: '' if m[1] in defs else m[0], src, flags=re.M)
     src = re.sub(r'`?\b(R\d+C\d+_\w+)\b', lambda m: defs.get(m[1], m[0]), src)
     open(path, 'w').write(src)
@@ -590,6 +594,24 @@ def fix_dff67(path):
         body = re.sub(r'\.(SET|RESET|PRESET|CLEAR)\([^)]*\)', lambda p: f'.{p[1]}({rc}_LSR2)', body)
         return f'{m[1]} {m[2]} ({body});'
     src = re.sub(r'^(DFF\w*)\s+((R\d+C\d+)_DFF\w*_([67]))\s*\((.*?)\);', repl, src, flags=re.M | re.S)
+    open(path, 'w').write(src)
+
+def fix_gw5a_iol_outs(path):
+    """gate（GW5A）: gowin_unpack は出力の IO ロジックの Q0（Q）を IOLOGIC の D0 のワイヤ、Q1 を TX0 のワイヤの名前に
+    `_IOL` を付けて出し、IOB の I・OEN は IOB のワイヤの名前に `_IOL` を付けて出す。GW1N では同じ名前になるが、GW5A では
+    違うので、IOB の側の名前を IO ロジックの側にそろえる。"""
+    src = open(path).read()
+    oser = ('ODDR', 'ODDRC', 'OSER4', 'OVIDEO', 'OSER8', 'OSER10', 'OSER16')
+    for m in re.finditer(r'^(%s)\s+(R\d+C\d+)_\w+_([AB])\s*\((.*?)\);' % '|'.join(oser), src, re.M | re.S):
+        rc, ab = m[2], m[3]
+        cn = dict(re.findall(r'\.(\w+)\((\S+?)\)', m[4]))
+        r, c = map(int, re.fullmatch(r'R(\d+)C(\d+)', rc).groups())
+        pm = load_db()[r - 1, c - 1].bels[f'IOB{ab}'].portmap
+        for iol_pin, iob_pin in (('Q0', 'I'), ('Q', 'I'), ('Q1', 'OE')):
+            if iol_pin in cn and iob_pin in pm:
+                old_w, new_w = f'{rc}_{pm[iob_pin]}_IOL', cn[iol_pin]
+                if old_w != new_w:
+                    src = re.sub(r'\b%s\b' % re.escape(old_w), new_w, src)
     open(path, 'w').write(src)
 
 def fix_gw5a_alus(path):
@@ -829,6 +851,10 @@ def cut_dsps(path):
         if bel == 'GW_JTAG':
             j = next((v['jtag'] for v in db.extra_func.values() if 'jtag' in v), None)
             pm = {**j['inputs'], **j['outputs']} if j else JTAG_9C
+        elif re.fullmatch(r'CLKDIV_\d', bel):
+            # GW5A 系の CLKDIV（extra_func の 'clkdiv'）
+            b = db.extra_func[(y, x)]['clkdiv']['bels'][int(bel[-1])]
+            pm = {**b['inputs'], **b['outputs']}
         else:
             bels = db[y, x].bels
             pm = dict(bels[bel].portmap)
@@ -918,7 +944,11 @@ def cut_ios(path):
             elif d == 'output':
                 out.append(f'wire dsp_{pre}_{pin};\nassign {cn[pin]} = dsp_{pre}_{pin};')
             else:
-                out.append(f'wire dspi_{pre}_{pin};\nassign dspi_{pre}_{pin} = {cn[pin]};')
+                # 入力のワイヤが隣のタイルのワイヤと同じノードのとき（GW5A の OSER10 の D8・D9 など）、駆動されている名前を使う
+                w = cn[pin]
+                if w not in driven:
+                    w = next((n for n in node_aliases().get(w, []) if n in driven), w)
+                out.append(f'wire dspi_{pre}_{pin};\nassign dspi_{pre}_{pin} = {w};')
         if m:
             src = src[:m.start()] + '\n'.join(out) + src[m.end():]
         else:
@@ -1203,10 +1233,15 @@ def fix_undriven(path):
     driven = set(re.findall(r'^assign\s+(\S+)\s*=', src, re.M))
     driven |= set(re.findall(r'\.(?:F|Q|O|SUM|COUT|OF)\((\S+?)\)', src))
     driven |= set(re.findall(r'^input\s+(\S+);', src, re.M))
+    al = node_aliases()
     def repl(m):
         port, net = m[1], m[2]
         if net in driven:
             return m[0]
+        # 隣のタイルのワイヤと同じノード（GW5A の IO ロジックの B の側の RESET = IOLOGICLSR0 など）で、そちらが駆動されている
+        alias = next((n for n in al.get(net, []) if n in driven), None)
+        if alias:
+            return f'.{port}({alias})'
         return f'.{port}({"1\'b1" if port == "CE" else "1\'b0"})'
     src = re.sub(r'\.(CE|SET|RESET|CLEAR|PRESET)\((\S+?)\)', repl, src)
     open(path, 'w').write(src)
@@ -1221,6 +1256,8 @@ with tempfile.TemporaryDirectory() as td:
     fix_defines(uv)
     fix_dff67(uv)
     fix_gw5a_alus(uv)
+    if a.family.startswith('GW5A'):
+        fix_gw5a_iol_outs(uv)
     drop_pad_only(uv)
     fix_diff_ios(uv)
     add_io_ffs(uv)

@@ -612,6 +612,11 @@ impl Arch {
                         b.bel(x, y, name, BelType::Clkdiv, &pins);
                     }
                 }
+                // GW5A 系の CLKDIV（extra_func の 'clkdiv'。BEL の名前は nextpnr と同じ CLKDIV_{番号}）
+                for c in dev.clkdiv5a.iter().filter(|c| (c.col as usize, c.row as usize) == (x, y)) {
+                    let pins: Vec<(&str, String)> = c.pins.iter().map(|(k, w)| (k.as_str(), w.clone())).collect();
+                    b.bel(x, y, &format!("CLKDIV_{}", c.idx), BelType::Clkdiv, &pins);
+                }
                 // GW5A 系の PLLA（gowin_arch_gen の extra_func の 'pll'。BEL の名前は nextpnr と同じ PLL）
                 if let Some(p) = dev.plla.iter().find(|p| (p.col as usize, p.row as usize) == (x, y)) {
                     let pins: Vec<(&str, String)> = p.inputs.iter().chain(&p.outputs).map(|(k, w)| (k.as_str(), w.clone())).collect();

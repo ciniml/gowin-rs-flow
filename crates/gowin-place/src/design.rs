@@ -246,6 +246,12 @@ impl Design {
                 dirs.insert(p.name.clone(), json!(dir));
                 conns.insert(p.name.clone(), json!([bit(n)]));
             }
+            // GW5A 系: IO ロジックに入る IBUF の O（専用の配線なのでパッキングで外す）も、nextpnr と同じくポートは残す
+            // （gowin_pack は GW5A の IBUF の O を必ず読む）
+            if family.starts_with("GW5A") && c.typ == "IBUF" && !conns.contains_key("O") {
+                dirs.insert("O".into(), json!("output"));
+                conns.insert("O".into(), json!([]));
+            }
             // 整数のパラメータは Yosys と同じく 32 ビットの 2 進文字列にする（gowin_pack は文字列を前提にしている）
             let params: Map<String, Value> = c
                 .params

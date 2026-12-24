@@ -88,5 +88,5 @@ gowin = { path = "<このリポジトリの場所>/lib/gowin" }
 
 ## 制限
 
-- ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA なら `build` が通ります（DSP の推論、IO の中の FF、OSCA・IO ロジック・CLKDIV はまだです。GW5A には GW_JTAG がありません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。
+- ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA・IO ロジック・CLKDIV なら `build` が通ります（DSP の推論、IO の中の FF、OSCA はまだです。GW5A には GW_JTAG がありません。DB に遅延がないので、STA は IO ロジックを調べません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。
 - SDC: `create_clock` だけです。

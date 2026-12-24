@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use rmpv::Value;
 
-use crate::{AloneTable, Bel, Coord, Device, FeatureTable, Jtag, PipTable, Plla, Tile};
+use crate::{AloneTable, Bel, Coord, Device, FeatureTable, Clkdiv5a, Jtag, PipTable, Plla, Tile};
 
 pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     let f = std::fs::File::open(path)?;
@@ -195,6 +195,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     let mut disabled_pll = Vec::new();
     let mut pll_slots = HashMap::new();
     let mut plla = Vec::new();
+    let mut clkdiv5a = Vec::new();
     for (k, f) in map(get(top, "extra_func")?)? {
         let k = arr(k)?;
         let Value::Map(fm) = f else { continue };
@@ -202,6 +203,21 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
             && d.iter().any(|(n, _)| str(n).is_ok_and(|n| n == "PLL"))
         {
             disabled_pll.push((int(&k[0])? as u32, int(&k[1])? as u32));
+        }
+        if let Ok(Value::Map(cm)) = get(fm, "clkdiv")
+            && let (Ok(h), Ok(Value::Map(bels))) = (get(cm, "hclk_idx"), get(cm, "bels"))
+        {
+            for (i, b) in bels {
+                let Value::Map(b) = b else { continue };
+                let mut pins = Vec::new();
+                for dir in ["inputs", "outputs"] {
+                    for (p, w) in map(get(b, dir)?)? {
+                        pins.push((str(p)?.to_string(), str(w)?.to_string()));
+                    }
+                }
+                pins.sort();
+                clkdiv5a.push(Clkdiv5a { row: int(&k[0])? as u32, col: int(&k[1])? as u32, hclk: int(h)? as u8, idx: int(i)? as u8, pins });
+            }
         }
         if let Ok(Value::Map(pm)) = get(fm, "pll")
             && let Ok(i) = get(pm, "slot_idx")
@@ -243,6 +259,16 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
         }
     }
 
+    let mut io2hclk = HashMap::new();
+    if let Ok(Value::Map(m)) = get(top, "io2hclk") {
+        for (h, ios) in m {
+            for rc in arr(ios)? {
+                let rc = arr(rc)?;
+                io2hclk.insert((int(&rc[0])? as u32, int(&rc[1])? as u32), int(h)? as u8);
+            }
+        }
+    }
+
     let mut simplio_rows: Vec<usize> = match get(top, "simplio_rows") {
         Ok(v) => arr(v)?.iter().map(|x| Ok(int(x)? as usize)).collect::<Result<_>>()?,
         Err(_) => Vec::new(),
@@ -269,6 +295,11 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
             plla.sort_by_key(|p: &Plla| (p.row, p.col));
             plla
         },
+        clkdiv5a: {
+            clkdiv5a.sort_by_key(|c: &Clkdiv5a| (c.row, c.col, c.idx));
+            clkdiv5a
+        },
+        io2hclk,
         corner_tiles_io,
         nodes,
         tile_types,

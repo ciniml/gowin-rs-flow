@@ -151,4 +151,25 @@ pub fn write_routing(arch: &Arch, json: &mut Value, nets: &[RouteNet], routes: &
             a.insert("ROUTING".into(), Value::String(s));
         }
     }
+    // GW5A 系: IO ロジックの FCLK がどの HCLK の線（HCLK{辺}{j}）から来たかを IOLOGIC_FCLK = HCLK_OUT{j} に書く
+    // （nextpnr の postRoute と同じ。ほかのファミリでは配置で決めてある）
+    let up: HashMap<NodeId, &str> = routes
+        .iter()
+        .flat_map(|r| &r.pips)
+        .map(|&p| (arch.pips[p as usize].to, arch.strs.name(arch.pips[p as usize].src)))
+        .collect();
+    for (_, c) in m["cells"].as_object_mut().unwrap().iter_mut() {
+        let typ = c["type"].as_str().unwrap_or("").to_string();
+        if !crate::is_iologic(&typ) || c["connections"].get("FCLK").is_none() || c["attributes"].get("IOLOGIC_FCLK").is_some() {
+            continue;
+        }
+        let Some((x, y, b)) = bel_of(c) else { continue };
+        let Some(node) = arch.bel(x, y, &b).and_then(|ab| ab.pin(crate::bel_pin(&typ, "FCLK")?)) else { continue };
+        if let Some(src) = up.get(&node)
+            && let Some(j) = src.strip_prefix("HCLK").filter(|r| r.len() == 2 && r.bytes().all(|b| b.is_ascii_digit()))
+            && let Some(a) = c["attributes"].as_object_mut()
+        {
+            a.insert("IOLOGIC_FCLK".into(), Value::String(format!("HCLK_OUT{}", &j[1..])));
+        }
+    }
 }
