@@ -259,6 +259,7 @@ pub fn absorb_dsp_regs(d: &mut Design) {
 /// `tiles`（DSP のタイルの数）を超えるなら、その MULT12X12 には取り込まない。
 /// 積和（[`crate::muladd`] の `$muladd`）は、出力の側は OREG だけ（PREG は積だけを遅らせ C を遅らせない）で、累算のものは
 /// OREG をすでに使っているので取り込まない（入力の FF は、その制御に合うものだけ）。入力の側は C も C_IREG に取り込む。
+/// 前置加算器の D は DREG に取り込む。
 pub fn absorb_dsp5a_regs(d: &mut Design, tiles: usize) {
     let cells: Vec<usize> = (0..d.cells.len())
         .filter(|&i| {
@@ -280,7 +281,13 @@ pub fn absorb_dsp5a_regs(d: &mut Design, tiles: usize) {
         } else {
             &["OREG", "PREG"]
         };
-        let ins: &[(&str, &str)] = if muladd { &[("A", "AREG"), ("B", "BREG"), ("C", "C_IREG")] } else { &[("A", "AREG"), ("B", "BREG")] };
+        let ins: &[(&str, &str)] = if muladd {
+            &[("A", "AREG"), ("B", "BREG"), ("D", "DREG"), ("C", "C_IREG")]
+        } else if small {
+            &[("A", "AREG"), ("B", "BREG")]
+        } else {
+            &[("A", "AREG"), ("B", "BREG"), ("D", "DREG")]
+        };
         // 最初に取り込める段の制御（下の順に試すのと同じ）
         let first = have.or_else(|| {
             (!outs.is_empty()).then(|| out_stage(d, id, None).map(|x| x.0)).flatten().or_else(|| {

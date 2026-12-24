@@ -67,9 +67,10 @@ bodies, and the tool turns them into Gowin cells.
   LUTs.
 - **Multipliers**: `*` becomes MULT9X9, MULT18X18 or MULT36X36, including pre-adders and registers when the
   design allows. On GW5A it becomes MULT12X12 or MULTALU27X18 (wider products are split into 26 x 17 bit
-  pieces and added in ALUs), taking FFs before and after into AREG/BREG and PREG/OREG. A sum with one product that
-  fits MULTALU27X18 (`a * b ± c`, `acc += a * b`, also with a clear) uses its C input and accumulator; pre-adders,
-  two-product sums (MULTADDALU12X12), operator chains and MULT27X36 are not used there yet.
+  pieces and added in ALUs), taking FFs before and after into AREG/BREG/DREG and PREG/OREG. `(p ± q) * z` with
+  p and q up to 26 bits signed and z up to 18 bits signed uses the pre-adder. A sum with one product that fits
+  MULTALU27X18 (`a * b ± c`, `acc += a * b`, also with a clear) uses its C input and accumulator. Two-product sums
+  (MULTADDALU12X12), operator chains and MULT27X36 are not used there yet.
 - **Memories**: arrays written in `always_ff` become BSRAM (SP, SDPB; read-address and output registers are
   absorbed), SSRAM (RAM16SDP4) or FFs, depending on size and read style. Memories up to 512 bits prefer SSRAM.
   Devices without SSRAM tiles (GW1NS-4) use FFs instead.

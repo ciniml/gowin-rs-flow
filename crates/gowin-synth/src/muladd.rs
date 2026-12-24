@@ -26,7 +26,7 @@ use wir::{CellId, CellKind, Design, FlipFlop, Net, Param, Value};
 
 use crate::SynthOptions;
 use crate::dspreg::{Ctl, ff_ctl};
-use crate::mul::{nonzero_bits, operand_shape};
+use crate::mul::{Ops5a, nonzero_bits, operand_shape, preadd5a, shape5a};
 
 /// DSP の積和の結果の幅。
 const MAX_W: usize = 54;
@@ -106,12 +106,15 @@ fn product(d: &Design, c: CellId, opts: &SynthOptions) -> Option<(Value, bool, V
     Some((ext(a, na, sa), sa, ext(b, nb, sb), sb))
 }
 
-/// GW5A: 積を MULTALU27X18 に入れられるか（符号付きとして、片方が 27 ビット、もう片方が 18 ビット以下）。
-/// (A（27 ビットに拡張）, B（18 ビットに拡張）)
-fn product5a(d: &Design, c: CellId, opts: &SynthOptions) -> Option<(Value, Value)> {
+/// GW5A: 積を MULTALU27X18 に入れられるか。前置加算器で作れる `(p ± q) * z` か（[`preadd5a`]）、符号付きとして片方が
+/// 27 ビット、もう片方が 18 ビット以下のもの。
+fn product5a(d: &Design, refs: &HashMap<CellId, usize>, c: CellId, opts: &SynthOptions) -> Option<Ops5a> {
     let CellKind::Mul(a, b) = &d.cells[c.index()].kind else { return None };
-    let (na, sa) = operand_shape(a);
-    let (nb, sb) = operand_shape(b);
+    if let Some(ops) = preadd5a(d, refs, a, b, opts) {
+        return Some(ops);
+    }
+    let (na, sa) = shape5a(a, a.width());
+    let (nb, sb) = shape5a(b, b.width());
     if na == 0 || nb == 0 || na.max(nb) < opts.dsp_min_width {
         return None;
     }
@@ -130,12 +133,12 @@ fn product5a(d: &Design, c: CellId, opts: &SynthOptions) -> Option<(Value, Value
     let ext = |v: &Value, n: usize, s: bool, k: usize| -> Value {
         Value((0..k).map(|i| if i < n { v.bit(i) } else if s { v.bit(n - 1) } else { Net::Zero }).collect())
     };
-    Some((ext(x, nx, sx, 27), ext(y, ny, sy, 18)))
+    Some(Ops5a { a: ext(x, nx, sx, 27), b: ext(y, ny, sy, 18), pre: None })
 }
 
 /// 積を積和に入れられるか（GW5A なら [`product5a`]、ほかは [`product`]）。
-fn is_prod(d: &Design, c: CellId, opts: &SynthOptions) -> bool {
-    if opts.dsp5a_tiles > 0 { product5a(d, c, opts).is_some() } else { product(d, c, opts).is_some() }
+fn is_prod(d: &Design, refs: &HashMap<CellId, usize>, c: CellId, opts: &SynthOptions) -> bool {
+    if opts.dsp5a_tiles > 0 { product5a(d, refs, c, opts).is_some() } else { product(d, c, opts).is_some() }
 }
 
 /// 2 つの乗算が同じ入力か（順番は問わない）。
@@ -166,7 +169,7 @@ fn flatten(d: &Design, refs: &HashMap<CellId, usize>, v: &Value, neg: bool, opts
                 flatten(d, refs, y, !neg, opts, out);
                 return;
             }
-            CellKind::Mul(..) if is_prod(d, c, opts) => {
+            CellKind::Mul(..) if is_prod(d, refs, c, opts) => {
                 out.push((neg, Term::Prod(c)));
                 return;
             }
@@ -228,7 +231,7 @@ fn factor_mux(d: &mut Design, opts: &SynthOptions) {
         // (和の側, 積の側, 和が t 側か)
         for (s_v, p_v, s_is_t) in [(&t, &f, true), (&f, &t, false)] {
             let (Some(s), Some(p)) = (sole(d, &refs, s_v), whole(d, p_v)) else { continue };
-            if !is_prod(d, p, opts) {
+            if !is_prod(d, &refs, p, opts) {
                 continue;
             }
             let CellKind::Add(x, y) = d.cells[s.index()].kind.clone() else { continue };
@@ -379,7 +382,7 @@ pub fn map_muladd(d: &mut Design, opts: &SynthOptions, slots: usize) -> usize {
             continue;
         }
         if g5 {
-            build5a(d, opts, i, w, root, prods[0], others, acc, &mut replace);
+            build5a(d, &refs, opts, i, w, root, prods[0], others, acc, &mut replace);
             used += 1;
             continue;
         }
@@ -480,6 +483,7 @@ const MAX_W5A: usize = 48;
 #[allow(clippy::too_many_arguments)]
 fn build5a(
     d: &mut Design,
+    refs: &HashMap<CellId, usize>,
     opts: &SynthOptions,
     i: usize,
     w: usize,
@@ -493,10 +497,14 @@ fn build5a(
     let (c_val, c_sub) = combine(d, &others, w);
     let c48 = Value((0..MAX_W5A).map(|k| if k < w { c_val.bit(k) } else { Net::Zero }).collect());
     let (neg, m) = prod;
-    let (a, b) = product5a(d, m, opts).unwrap();
+    let ops = product5a(d, refs, m, opts).unwrap();
+    let (dv, psel, psub) = match ops.pre {
+        Some((v, sub)) => (v, true, sub),
+        None => (Value::zero(26), false, false),
+    };
     let bit = |b: bool| Param::Bits(vec![b]);
     let mut params: BTreeMap<String, Param> = BTreeMap::new();
-    for (k, v) in [("P_SEL", false), ("A_SEL", false), ("CASI_SEL", false), ("P_ADDSUB", false)] {
+    for (k, v) in [("P_SEL", psel), ("A_SEL", false), ("CASI_SEL", false), ("P_ADDSUB", psub)] {
         params.insert(k.into(), bit(v));
     }
     params.insert("C_SEL".into(), bit(!others.is_empty()));
@@ -524,10 +532,10 @@ fn build5a(
     };
     params.insert("MULT_RESET_MODE".into(), Param::Str(if asynchronous { "ASYNC" } else { "SYNC" }.into()));
     let mut inputs = vec![
-        ("A".to_string(), a),
-        ("B".into(), b),
+        ("A".to_string(), ops.a),
+        ("B".into(), ops.b),
         ("C".into(), c48),
-        ("D".into(), Value::zero(26)),
+        ("D".into(), dv),
         ("SIA".into(), Value::zero(27)),
         ("CASI".into(), Value::zero(MAX_W5A)),
     ];
