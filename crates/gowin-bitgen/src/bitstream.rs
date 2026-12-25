@@ -21,6 +21,52 @@ fn bits(out: &mut String, bytes: &[u8]) {
     }
 }
 
+/// SerDes の CSR（`upar_write_driver(アドレス, 値)` の行）をヘッダーの行にする。公式ツールと同じく、0x36 の行の後に
+/// 書き込み 1 つにつき 16 バイトの行（`3E 000000 <値 32 ビット> 39 000000 00 <アドレス 24 ビット>`）を CSR の順に並べ、
+/// ヘッダーの 0x12 の行の前に入れる。CSR が空なら何も足さない。
+pub fn insert_serdes_csr(hdr: &mut Vec<Vec<u8>>, csr: &[(u32, u32)]) -> anyhow::Result<()> {
+    if csr.is_empty() {
+        return Ok(());
+    }
+    let at = hdr.iter().position(|l| l.first() == Some(&0x12)).ok_or_else(|| anyhow::anyhow!("ヘッダーに 0x12 の行がない"))?;
+    let mut lines = vec![[&[0x36u8, 0, 0, 0][..], &[0xff; 8]].concat()];
+    for &(a, d) in csr {
+        if a >> 24 != 0 {
+            anyhow::bail!("CSR のアドレス 0x{a:x} が 24 ビットに入らない");
+        }
+        let mut l = vec![0x3e, 0, 0, 0];
+        l.extend_from_slice(&d.to_be_bytes());
+        l.extend_from_slice(&[0x39, 0, 0, 0]);
+        l.extend_from_slice(&a.to_be_bytes());
+        lines.push(l);
+    }
+    hdr.splice(at..at, lines);
+    Ok(())
+}
+
+/// CSR ファイル（公式ツールの SerDes の IP が出す `.csr`。`upar_write_driver(0x8081a4,0x0000000C)` の行）を読む。
+pub fn parse_serdes_csr(text: &str) -> anyhow::Result<Vec<(u32, u32)>> {
+    let mut v = Vec::new();
+    for (n, l) in text.lines().enumerate() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with("//") || l.starts_with('#') {
+            continue;
+        }
+        let inner = l
+            .strip_prefix("upar_write_driver(")
+            .and_then(|r| r.split(')').next())
+            .ok_or_else(|| anyhow::anyhow!("CSR の {} 行目が upar_write_driver(アドレス,値) でない: {l}", n + 1))?;
+        let num = |x: &str| -> anyhow::Result<u32> {
+            let x = x.trim();
+            let h = x.strip_prefix("0x").or_else(|| x.strip_prefix("0X")).ok_or_else(|| anyhow::anyhow!("CSR の {} 行目の数が 16 進でない: {x}", n + 1))?;
+            Ok(u32::from_str_radix(h, 16)?)
+        };
+        let (a, d) = inner.split_once(',').ok_or_else(|| anyhow::anyhow!("CSR の {} 行目にコンマがない: {l}", n + 1))?;
+        v.push((num(a)?, num(d)?));
+    }
+    Ok(v)
+}
+
 /// `bitmap[row][col]`（0/1、行数 = デバイスの高さ、列数 = 幅）を `.fs` の文字列にする。
 /// `bsram_init`（BSRAM の初期値、同じ列数）はその後ろのフレームとして書く。チェックサムは `bitmap` だけで計算する。
 pub fn write_fs(bitmap: &[Vec<u8>], bsram_init: &[Vec<u8>], hdr: &[Vec<u8>], ftr: &[Vec<u8>], multiboot_addr: u32) -> String {
@@ -188,7 +234,8 @@ fn write_fs_impl(
     let mut preamble: i32 = 3;
     for ba in &hdr {
         if preamble == 0 && ba[0] != 0xd2 {
-            crcdat.extend_from_slice(ba);
+            // SerDes の CSR の前の 0x36 の行は、後ろの 8 バイト（0xff）を CRC に入れない
+            crcdat.extend_from_slice(if ba[0] == 0x36 { &ba[..4] } else { ba });
         }
         preamble = (preamble - 1).max(0);
         bits(&mut out, ba);
@@ -279,5 +326,43 @@ mod tests {
         // チェックサムは詰め物なしで全行を連続に並べたビット列: 0001 1110 → 0x1E が偶数番目 → 0x1E00
         assert_eq!(lines[0], "//CheckSum: 0x1E00");
         assert_eq!(lines[lines.len() - 1], format!("{:064b}", (0x0Au64 << 56) | 0x1E00));
+    }
+
+    #[test]
+    fn serdes_csr_lines() {
+        // 公式ツールの出力（GW5AT-60B、CSR の 1 行目 upar_write_driver(0x8081a4,0x0000000C)）と同じ行
+        let csr = parse_serdes_csr("upar_write_driver(0x8081a4,0x0000000C)\n\nupar_write_driver(0x8081a8,0x04F00000)\n").unwrap();
+        assert_eq!(csr, vec![(0x8081a4, 0xc), (0x8081a8, 0x04f0_0000)]);
+        let mut hdr = vec![
+            vec![0xff; 4],
+            vec![0xa5, 0xc3],
+            vec![0x06, 0, 0, 0],
+            vec![0x10, 0, 0, 0],
+            vec![0xd2, 0, 0xff, 0xff, 0, 0, 0, 0],
+            vec![0x12, 0, 0, 0],
+            vec![0x3b, 0x80, 0, 0],
+        ];
+        insert_serdes_csr(&mut hdr, &csr).unwrap();
+        let hex: Vec<String> = hdr.iter().map(|l| l.iter().map(|b| format!("{b:02x}")).collect()).collect();
+        assert_eq!(hex[5], "36000000ffffffffffffffff");
+        assert_eq!(hex[6], "3e0000000000000c39000000008081a4");
+        assert_eq!(hex[7], "3e00000004f0000039000000008081a8");
+        assert_eq!(hex[8], "12000000");
+        // CRC は IDCODE の行から（D2 の行を除く）。0x36 の行は頭の 4 バイトだけが入る（後ろの 0xff 8 バイトは入らない）
+        let bm = vec![vec![1, 0, 0, 0]];
+        let ftr = vec![vec![0x68, 0, 0, 0], vec![0; 8]];
+        let fs = write_fs(&bm, &[], &hdr, &ftr, 0);
+        let frame = fs.lines().find(|l| l.len() == 8 + 16 + 48).unwrap();
+        let mut d: Vec<u8> = Vec::new();
+        for l in hdr[3..].iter().filter(|l| l[0] != 0xd2) {
+            d.extend_from_slice(if l[0] == 0x36 { &l[..4] } else { l });
+        }
+        // 最後のヘッダー行はフレーム数に書き換わる
+        let n = d.len();
+        d[n - 2..].copy_from_slice(&1u16.to_be_bytes());
+        d.push(0xf1);
+        let crc = crc16_arc(&d);
+        assert_eq!(&frame[8..24], format!("{:08b}{:08b}", crc & 0xff, crc >> 8));
+        assert!(parse_serdes_csr("upar_write_driver(0x8081a4)").is_err());
     }
 }

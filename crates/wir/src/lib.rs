@@ -451,6 +451,9 @@ impl CellKind {
             // IO ロジック（入出力ともクロックで取り込む）と CLKDIV
             || matches!(self, CellKind::Target { prim, .. } if matches!(prim.as_str(),
                 "OSER4" | "OSER8" | "OSER10" | "ODDR" | "ODDRC" | "IDES4" | "IDES8" | "IDES10" | "IDDR" | "IDDRC" | "CLKDIV"))
+            // SerDes のハードブロック（出力はクロックで取り込んだ値か、ブロックの中で作るクロック。life クロックを CK_AHB_I に
+            // 戻すのが決まりの使い方）
+            || matches!(self, CellKind::Target { prim, .. } if matches!(prim.as_str(), "GTR12_QUADA" | "GTR12_UPARA"))
             // BSRAM（読み出しはいつもクロックで取り込む。書く値が読んだ値に依存してもループではない）
             || matches!(self, CellKind::Target { prim, .. } if matches!(prim.as_str(),
                 "SP" | "SPX9" | "SDPB" | "SDPX9B" | "DPB" | "DPX9B" | "pROM" | "pROMX9" | "ROM"))

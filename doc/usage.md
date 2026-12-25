@@ -15,6 +15,7 @@ family = "GW2A-18C"                           # Apicula's family name
 constraints = ["constraints/pins.cst", "constraints/timing.sdc"]
 sv_sources = ["ip/crc8.v"]                    # optional: SystemVerilog IP synthesized with Yosys
 gpio_pins = ["SSPI", "READY", "DONE"]         # optional: dual-purpose pins used as ordinary IO
+serdes_csr = "ip/serdes.csr"                  # optional: CSR file of the SerDes (GW5AT-60B; see SerDes below)
 ```
 
 To use the Gowin primitives, add the wrapper library as a dependency:
@@ -89,6 +90,23 @@ bodies, and the tool turns them into Gowin cells.
 | Memory | `SDPB`, `pROM` (inferred memories need no wrapper; see below) |
 | DSP | `MULTALU18X18`, `MULTADDALU18X18` (multiplications are inferred); GW5A: `MULT12X12`, `MULTALU27X18`, `MULTADDALU12X12`, `MULT27X36` (operator chains CASO → CASI, and MULTALU27X18 shift chains of the A input SOA → SIA, are placed in adjacent DSP tiles; multiplications are inferred) |
 | JTAG | `GW_JTAG`, `JtagDr` (a data register reachable through the user JTAG instructions) |
+
+### SerDes (GW5AT-60B)
+
+The SerDes quad is used through `GTR12_QUADA` and `GTR12_UPARA`, the same primitives as in Gowin EDA, instantiated
+from SystemVerilog (a SystemVerilog project, or `sv_sources` with a Veryl wrapper as in `examples/sv_ip`; there is
+no Veryl wrapper for them, since Veryl would need every one of their several hundred ports connected).
+
+- Connect them as Gowin EDA requires: `FABRIC_CM_LIFE_CLK_O` of the quad drives its `CK_AHB_I` and `UPAR_CLK` of
+  `GTR12_UPARA`, and `AHB_RSTN` / `AHB_RSTN_O` and `TEST_DEC_EN` / `QUAD_CFG_TEST_DEC_EN` are joined. These two pairs
+  are wired inside the chip and are not routed. Unconnected inputs are tied to 0, as Gowin EDA does.
+- The quad's static configuration is the CSR file that Gowin EDA's SerDes IP writes (`serdes.csr`, lines
+  `upar_write_driver(address,value)`). Give it as `serdes_csr`; the writes go into the bitstream in the same form
+  and place as Gowin EDA puts them. Without it the bitstream has no CSR writes, and the design can write the
+  registers itself through `GTR12_UPARA`.
+- Not supported: `GTR12_PMACA` and the other GTR12 variants; driving `CLK_VIQ_I`, `QUAD_PCIE_CLK`, `PCIE_DIV2_REG`,
+  `PCIE_DIV4_REG` or `PMAC_LN_RSTN` from logic (they can only be tied to a constant); and the outputs `AHB_CLK_O`,
+  `CKP_MIPI_*` and `CKN_MIPI_*`. Gowin EDA's encrypted SerDes IP (such as its UPAR arbiter) cannot be used.
 
 ## What is inferred
 
@@ -168,5 +186,5 @@ multiplexers faster (up to 1.7 times), because their wires get longer in placeme
 
 ## Known limitations
 
-- Families: GW1N-9C, GW2A-18/18C and GW1NS-4, and no PLLVR (GW1NS-4). GW5A-25A: `build` for LUTs, FFs, ALUs, IO, BSRAM, PLLA, OSCA, IO logic and CLKDIV, and DSP blocks (instantiated, or inferred from `*` only), with FFs next to pads put into the IO blocks as on the other families (GW5A has no GW_JTAG), and STA does not time the IO logic or DSP (no data in the DB); `pack` also takes a netlist routed by nextpnr. Its input-only banks get the BANK_VCCIO of their IO standard as on the other families, where gowin_pack uses 1.2 V. GW5AT-60B: `build` for LUTs, FFs, ALUs, IO, BSRAM, SSRAM, PLLA, OSCA and DSP blocks (as on GW5A-25A; Apicula's database lists no DSP tile type for it, so the tiles with DSP BELs are used) and FFs in the IO blocks; CLKDIV and IO logic that needs HCLK, from this tool's own HCLK data (Apicula's database has none for it), with the fast clock from a GCLK pin on the same side (not from the fabric or another side's HCLK); the input-only banks are handled as on GW5A-25A.
+- Families: GW1N-9C, GW2A-18/18C and GW1NS-4, and no PLLVR (GW1NS-4). GW5A-25A: `build` for LUTs, FFs, ALUs, IO, BSRAM, PLLA, OSCA, IO logic and CLKDIV, and DSP blocks (instantiated, or inferred from `*` only), with FFs next to pads put into the IO blocks as on the other families (GW5A has no GW_JTAG), and STA does not time the IO logic or DSP (no data in the DB); `pack` also takes a netlist routed by nextpnr. Its input-only banks get the BANK_VCCIO of their IO standard as on the other families, where gowin_pack uses 1.2 V. GW5AT-60B: `build` for LUTs, FFs, ALUs, IO, BSRAM, SSRAM, PLLA, OSCA and DSP blocks (as on GW5A-25A; Apicula's database lists no DSP tile type for it, so the tiles with DSP BELs are used) and FFs in the IO blocks; CLKDIV and IO logic that needs HCLK, from this tool's own HCLK data (Apicula's database has none for it), with the fast clock from a GCLK pin on the same side (not from the fabric or another side's HCLK); the SerDes quad (`GTR12_QUADA`, `GTR12_UPARA`) from this tool's own data, untested on hardware; the input-only banks are handled as on GW5A-25A.
 - SDC: only `create_clock` (and `set_clock_groups`, which changes nothing). Paths between different clocks are never checked, even between related clocks such as two outputs of one PLL.

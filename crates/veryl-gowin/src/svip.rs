@@ -70,10 +70,26 @@ fn synth_ip(
     keep_mem: bool,
 ) -> Result<J> {
     let tag = format!("{prim}_{:016x}{}", hash(params), if keep_mem { "" } else { "_ff" });
+    // Yosys の cells_sim.v ではポートのない箱になっているプリミティブ（SerDes の GTR12）は、本ツールの宣言を箱として読ませる
+    let extra = crate::svfront::extra_prims(files, work)?;
     let out = work.join(format!("{tag}.json"));
     let base = format!("synth_gowin -family {family} -top {prim} -noiopads -nobram -nolutram");
+    // GTR12 を使う IP: synth_gowin の begin（cells_sim.v・cells_xtra の読み込み）を -nooverwrite にして自分で行う。
+    // cells_xtra の GTR12 はポートのない箱で、先に読ませた本ツールの宣言を上書きしてしまう
+    let (begin, from) = if extra.is_some() {
+        (
+            format!(
+                "read_verilog -specify -lib -nooverwrite +/gowin/cells_sim.v; read_verilog -specify -lib -nooverwrite +/gowin/cells_xtra_{family}.v; hierarchy -check -top {prim}; "
+            ),
+            "coarse",
+        )
+    } else {
+        (String::new(), "begin")
+    };
     let synth = if keep_mem {
-        format!("{base} -run begin:map_ram; {base} -run map_gates: -json {}", out.display())
+        format!("{begin}{base} -run {from}:map_ram; {base} -run map_gates: -json {}", out.display())
+    } else if extra.is_some() {
+        format!("{begin}{base} -run {from}: -json {}", out.display())
     } else {
         format!("{base} -json {}", out.display())
     };
@@ -84,6 +100,12 @@ fn synth_ip(
     let mut tries = Vec::new();
     if !params.values().any(|v| matches!(v, Param::Str(_))) {
         let mut sc = format!("plugin -i slang; read_slang --top {prim} ");
+        if let Some((f, names)) = &extra {
+            for n in names {
+                sc.push_str(&format!("--blackboxed-module {n} "));
+            }
+            sc.push_str(&format!("{} ", f.display()));
+        }
         for (k, v) in params {
             sc.push_str(&format!("-G {k}={} ", chparam_value(v)));
         }
@@ -91,6 +113,9 @@ fn synth_ip(
         tries.push(("slang", sc));
     }
     let mut sc = String::new();
+    if let Some((f, _)) = &extra {
+        sc.push_str(&format!("read_verilog -lib {}; ", f.display()));
+    }
     for f in &files_str {
         sc.push_str(&format!("read_verilog -sv {f}; "));
     }

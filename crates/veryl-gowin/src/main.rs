@@ -891,7 +891,17 @@ fn main() -> Result<()> {
                 res = place(&d, full, fast);
                 lap("配置配線（小ささ優先）", &mut laps);
             }
-            let (routed, t, a) = res?;
+            let (mut routed, t, a) = res?;
+            // SerDes の CSR は上位モジュールの属性にして、ビットストリームの生成（bits のサブコマンドも）に渡す
+            if let Some(f) = &cfg.serdes_csr {
+                let txt = std::fs::read_to_string(dir.join(f)).map_err(|e| anyhow::anyhow!("serdes_csr を読めない（{f}）: {e}"))?;
+                gowin_bitgen::parse_serdes_csr(&txt)?;
+                if let Some(m) = routed["modules"].as_object_mut().and_then(|m| m.values_mut().find(|m| m["attributes"]["top"].is_string() || m["attributes"]["top"].is_number())) {
+                    m["attributes"]["GOWIN_SERDES_CSR"] = serde_json::Value::String(txt);
+                } else {
+                    anyhow::bail!("pnr.json に上位モジュールがない");
+                }
+            }
             std::fs::write(out_dir.join("pnr.json"), serde_json::to_string(&routed)?)?;
             let rep = t.report(&a);
             std::fs::write(out_dir.join("timing.rpt"), &rep)?;

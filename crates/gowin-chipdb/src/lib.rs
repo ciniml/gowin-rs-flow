@@ -151,6 +151,23 @@ pub struct Device {
     pub empty_cell_col: Option<usize>,
     /// 空き領域の下端の行（`empty_cell_row`）。
     pub empty_cell_row: Option<usize>,
+    /// SerDes の GTR12 のセル（GW5AT-60B の `GTR12_QUADA`・`GTR12_UPARA`。本ツールの補助データ）。
+    pub gtr: Vec<Gtr>,
+}
+
+/// SerDes のハードブロックのセル（`GTR12_QUADA`・`GTR12_UPARA`）。場所は 1 か所で、ピンは周りのタイルのワイヤにつながる。
+#[derive(Clone, Debug)]
+pub struct Gtr {
+    /// セルの種類（BEL の名前も同じ）。
+    pub typ: String,
+    /// BEL を置くタイル（ピンはほかのタイルにもある）。
+    pub row: u32,
+    pub col: u32,
+    /// ピン名（バスは `PORT[i]`）→ (row, col, wire)。
+    pub inputs: Vec<(String, (u32, u32, String))>,
+    pub outputs: Vec<(String, (u32, u32, String))>,
+    /// 中でじかにつながっていて配線しないピン（相手のセルの同じネットのピンと組で使う）。
+    pub internal: Vec<String>,
 }
 
 /// GW5A 系の CLKDIV の BEL（`CLKDIV_{idx}`）。入力 HCLKIN は HCLK の線 `HCLK_MUX_ALPHA{hclk}{idx}` からだけ入る。

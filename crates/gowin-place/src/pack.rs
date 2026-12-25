@@ -329,6 +329,62 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         fixed.push(Fixed { cell: c, x, y });
     }
 
+    // SerDes の GTR12_QUADA・GTR12_UPARA（場所は 1 か所。GW5AT-60B の補助データ）。つないでいない入力は GND（公式ツールと同じ）。
+    // 中でつながっているピン（GTR12_QUADA の AHB_RSTN と GTR12_UPARA の AHB_RSTN_O など）は配線しないので、ポートを外す。
+    // 組のピンが同じネットでないといけないのは公式ツールの決まり（PR1112）
+    let mut gtr_cells: HashMap<String, usize> = HashMap::new();
+    for c in 0..d.cells.len() {
+        let Some(g) = dev.gtr.iter().find(|g| g.typ == d.cells[c].typ) else {
+            if d.cells[c].typ.starts_with("GTR12_") {
+                bail!("{} は使えない（GW5AT-60B の GTR12_QUADA・GTR12_UPARA だけ）", d.cells[c].typ);
+            }
+            continue;
+        };
+        if gtr_cells.insert(g.typ.clone(), c).is_some() {
+            bail!("{} は 1 個しか置けない", g.typ);
+        }
+        let known: std::collections::HashSet<&str> =
+            g.inputs.iter().chain(&g.outputs).map(|(p, _)| p.as_str()).chain(g.internal.iter().map(|p| p.as_str())).collect();
+        for p in &d.cells[c].ports {
+            if p.net.is_some() && !known.contains(p.name.as_str()) {
+                let consts = ["CLK_VIQ_I", "QUAD_PCIE_CLK", "PCIE_DIV2_REG", "PCIE_DIV4_REG", "PMAC_LN_RSTN"];
+                let base = p.name.split('[').next().unwrap_or(&p.name);
+                // 定数にしかできないもの（ファブリックからのつながりを測っていない）は、定数なら外す
+                let net = p.net.unwrap();
+                if consts.contains(&base) && (net == gnd || net == vcc) {
+                    continue;
+                }
+                bail!("{} のピン {} はファブリックにつなげない（補助データにない）", g.typ, p.name);
+            }
+        }
+        for (pin, _) in &g.inputs {
+            if d.cells[c].port(pin).is_none() {
+                d.connect(c, pin, Dir::In, gnd);
+            }
+        }
+        let (x, y) = (g.col as usize, g.row as usize);
+        d.cells[c].bel = Some((x, y, g.typ.clone()));
+        fixed.push(Fixed { cell: c, x, y });
+    }
+    if let (Some(&q), Some(&u)) = (gtr_cells.get("GTR12_QUADA"), gtr_cells.get("GTR12_UPARA")) {
+        for (a, b) in [("CK_AHB_I", "UPAR_CLK"), ("AHB_RSTN", "AHB_RSTN_O"), ("TEST_DEC_EN", "QUAD_CFG_TEST_DEC_EN")] {
+            let (na, nb) = (d.cells[q].port(a), d.cells[u].port(b));
+            if na.is_none() || na != nb {
+                bail!("GTR12_QUADA の {a} と GTR12_UPARA の {b} は同じネットにつなぐ");
+            }
+        }
+    } else if !gtr_cells.is_empty() {
+        bail!("GTR12_QUADA と GTR12_UPARA は組で使う");
+    }
+    for &c in gtr_cells.values() {
+        let g = dev.gtr.iter().find(|g| g.typ == d.cells[c].typ).unwrap();
+        let consts = ["CLK_VIQ_I", "QUAD_PCIE_CLK", "PCIE_DIV2_REG", "PCIE_DIV4_REG", "PMAC_LN_RSTN"];
+        d.cells[c].ports.retain(|p| {
+            let base = p.name.split('[').next().unwrap_or(&p.name);
+            !g.internal.contains(&p.name) && !consts.contains(&base)
+        });
+    }
+
     // GW_JTAG（場所は 1 か所）
     let mut n_jtag = 0;
     for c in 0..d.cells.len() {

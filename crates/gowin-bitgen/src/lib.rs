@@ -6,6 +6,7 @@
 //! 出力は gowin_pack とビット単位で一致させる（`scripts/cmp_bitgen.sh` で確認）。
 
 mod bitstream;
+pub use bitstream::parse_serdes_csr;
 mod bsram;
 mod dsp;
 mod dsp5;
@@ -810,6 +811,8 @@ impl Packer<'_> {
             "GSR" => self.gsr()?,
             "GW_JTAG" => self.jtag(c)?,
             "BUFG" => {}
+            // SerDes のハードブロック。設定は CSR（ヘッダーの行）だけで、タイルのビットはない（配線だけ）
+            "GTR12_QUADA" | "GTR12_UPARA" => {}
             // nextpnr の GW5A の出力にある設定ピンの指定（gowin_pack も、オプションとの食い違いを調べるだけ）
             "PINCFG" => {}
             // GW5A 系の内蔵発振器（`GW5A.get_OSCA_fuses`）
@@ -1494,7 +1497,12 @@ pub fn generate(db: &ChipDb, pnr_json: &serde_json::Value) -> Result<String> {
     if Series::of(&db.dev.family)? == Series::Gw5a {
         // GW5A 系は転置したビットマップを書く（`Bitstream_GW5A.write`）
         let t: Vec<Vec<u8>> = (0..f.bits[0].len()).map(|c| f.bits.iter().map(|r| r[c]).collect()).collect();
-        return Ok(bitstream::write_fs_gw5a(&t, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0, &f.slots, &f.bsram_init, &f.bsram_cols));
+        // SerDes の CSR（上位モジュールの属性 GOWIN_SERDES_CSR に CSR ファイルの中身）
+        let mut hdr = db.dev.cmd_hdr.clone();
+        if let Some(csr) = pnr_json["modules"].as_object().into_iter().flat_map(|m| m.values()).find_map(|m| m["attributes"]["GOWIN_SERDES_CSR"].as_str()) {
+            bitstream::insert_serdes_csr(&mut hdr, &bitstream::parse_serdes_csr(csr)?)?;
+        }
+        return Ok(bitstream::write_fs_gw5a(&t, &hdr, &db.dev.cmd_ftr, 0, &f.slots, &f.bsram_init, &f.bsram_cols));
     }
     Ok(write_fs(&f.bits, &f.bsram_init, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0))
 }

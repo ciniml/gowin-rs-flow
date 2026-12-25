@@ -115,6 +115,27 @@ fn run_yosys(files: &[PathBuf], top: &str, family: &str, yosys: &Path, work: &Pa
     Ok((m, h["modules"].clone()))
 }
 
+/// Yosys の cells_xtra_<ファミリー>.v ではポートのない箱になっているプリミティブ（SerDes の GTR12）の、本ツールの宣言の
+/// ファイルとモジュールの名前。SV の IP を synth_gowin で合成するときに先に読ませる。IP がそれを使わなければ None。
+pub(crate) fn extra_prims(files: &[PathBuf], work: &Path) -> Result<Option<(PathBuf, Vec<String>)>> {
+    let ours = include_str!("gowin_prims.v");
+    let src: String = files.iter().filter_map(|f| std::fs::read_to_string(f).ok()).collect();
+    let (mut text, mut names) = (String::new(), Vec::new());
+    for (n, block) in module_blocks(ours) {
+        if n.starts_with("GTR12_") && src.contains(n.as_str()) {
+            text.push_str(block);
+            text.push('\n');
+            names.push(n);
+        }
+    }
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let path = work.join("gowin_prims_extra.v");
+    std::fs::write(&path, text)?;
+    Ok(Some((path, names)))
+}
+
 /// slang に渡すプリミティブの宣言のファイル（本ツールの宣言と Yosys の cells_sim.v など）と、そのモジュールの名前。
 fn slang_prims(yosys: &Path, fam: &str, work: &Path) -> Result<(PathBuf, Vec<String>)> {
     let ours = include_str!("gowin_prims.v");

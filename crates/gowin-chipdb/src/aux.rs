@@ -3,13 +3,16 @@
 //! - GW5AT-60B の HCLK と CLKDIV（`data/gw5at60b_hclk.json`、`scripts/gw5at60b_hclk.py` で作る）。HCLK のブロックの
 //!   PIP（`hclk_pips`）、HCLK の線のノード、CLKDIV の BEL、IO ロジックがどの HCLK を使うか（`io2hclk`）。
 //!   ベンダーの fse の HCLK の表と、ベンダーのビットストリームとの差分で測った値から作る。
+//! - GW5AT-60B の SerDes の GTR12_QUADA・GTR12_UPARA のピン（`data/gw5at60b_gtr.json`、`scripts/gw5at60b_gtr.py` で作る）。
+//!   ベンダーのツールに、ポートのビットごとに 0・1 を割り振った試験の回路を通し、配線をたどって測った値。
 
-use crate::{Clkdiv5a, Device};
+use crate::{Clkdiv5a, Device, Gtr};
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 use std::collections::HashMap;
 
 const GW5AT60B_HCLK: &str = include_str!("../data/gw5at60b_hclk.json");
+const GW5AT60B_GTR: &str = include_str!("../data/gw5at60b_gtr.json");
 
 fn u(v: &Value) -> Result<u32> {
     v.as_u64().map(|x| x as u32).ok_or_else(|| anyhow!("数でない: {v}"))
@@ -76,6 +79,31 @@ pub fn merge_gw5at60b_hclk(dev: &mut Device) -> Result<()> {
     for e in a(&top["io2hclk"])? {
         let e = a(e)?;
         dev.io2hclk.insert((u(&e[0])?, u(&e[1])?), u(&e[2])? as u8);
+    }
+    Ok(())
+}
+
+/// SerDes の GTR12 のセルを足す。
+pub fn merge_gw5at60b_gtr(dev: &mut Device) -> Result<()> {
+    let top: Value = serde_json::from_str(GW5AT60B_GTR)?;
+    let pins = |v: &Value| -> Result<Vec<(String, (u32, u32, String))>> {
+        o(v)?
+            .iter()
+            .map(|(k, w)| {
+                let w = a(w)?;
+                Ok((k.clone(), (u(&w[0])?, u(&w[1])?, s(&w[2])?)))
+            })
+            .collect()
+    };
+    for c in a(&top["cells"])? {
+        dev.gtr.push(Gtr {
+            typ: s(&c["type"])?,
+            row: u(&c["row"])?,
+            col: u(&c["col"])?,
+            inputs: pins(&c["inputs"])?,
+            outputs: pins(&c["outputs"])?,
+            internal: a(&c["internal"])?.iter().map(s).collect::<Result<_>>()?,
+        });
     }
     Ok(())
 }

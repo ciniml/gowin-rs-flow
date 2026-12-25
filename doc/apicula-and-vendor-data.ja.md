@@ -51,6 +51,16 @@ IO がどの HCLK を使うかです。
 - `scripts/gw5at60b_hclk.py` で、GOWIN EDA（`--ide` か `GOWIN_IDE`）と Apicula から作り直せます。`.fse` の読み方は
   Apicula の `fse_parser` に沿っています。
 
+SerDes のブロック（`GTR12_QUADA`・`GTR12_UPARA`）も Apicula の DB にありません。ポートがファブリックにつながる場所
+（ポートのビットごとに、使うタイルとワイヤ）を `crates/gowin-chipdb/data/gw5at60b_gtr.json` に持ち、同じように
+プログラムに組み込んで、読み込むときに足します。
+
+- ベンダーのツールに普通の試験の回路を通して測りました。10 個の回路で、入力のビットをそれぞれ自分の番号の 1 ビット
+  に従って 0 か 1 にし、さらに 20 個の回路で、出力のビットを同じやり方で FF で受けるか受けないかにしました（確かめの
+  ために反転したものも）。ベンダーの配線を Apicula の DB で読み、ワイヤからドライバまでたどりました。ベンダーの
+  バイナリや暗号化された IP は読んでいません。
+- `scripts/gw5at60b_gtr.py` で、試験の回路を作り、GOWIN EDA に通して、ファイルを作り直せます。
+
 ## 利用者への注意
 
 - このツールを使うのに要るのは Apicula で、GOWIN EDA は要りません。Apicula は、GOWIN EDA のデータファイルから

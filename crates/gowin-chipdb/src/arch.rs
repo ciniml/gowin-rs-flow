@@ -108,6 +108,8 @@ pub enum BelType {
     Clkdiv,
     /// 内蔵発振器（GW5A 系の `OSCA`。BEL の名前は種類と同じ）。
     Osc,
+    /// SerDes のハードブロック（GW5AT-60B の `GTR12_QUADA`・`GTR12_UPARA`。BEL の名前は種類と同じ。ピンは周りのタイル）。
+    Gtr,
 }
 
 #[derive(Clone, Debug)]
@@ -781,6 +783,15 @@ impl Arch {
                     let mut pins: Vec<(&str, String)> = bel.portmap.iter().map(|(k, w)| (k.as_str(), w.clone())).collect();
                     pins.sort();
                     b.bel(x, y, t, BelType::Osc, &pins);
+                }
+                for g in dev.gtr.iter().filter(|g| (g.col as usize, g.row as usize) == (x, y)) {
+                    let ext: Vec<(&str, (usize, usize, String))> = g
+                        .inputs
+                        .iter()
+                        .chain(&g.outputs)
+                        .map(|(p, (r, c, w))| (p.as_str(), (*c as usize, *r as usize, w.clone())))
+                        .collect();
+                    b.bel_ext(x, y, &g.typ, BelType::Gtr, &[], &ext);
                 }
                 if let Some(j) = &dev.jtag
                     && (j.col as usize, j.row as usize) == (x, y)

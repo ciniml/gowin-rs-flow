@@ -52,6 +52,16 @@ GCLK pins, the IO logic and the global clock, the CLKDIV sites and which HCLK ea
 - `scripts/gw5at60b_hclk.py` writes the file again from a GOWIN EDA installation (`--ide` or `GOWIN_IDE`) and
   Apicula. Its reader of the `.fse` file follows Apicula's `fse_parser`.
 
+The SerDes blocks (`GTR12_QUADA`, `GTR12_UPARA`) are not in Apicula's database either. Where their ports meet the
+fabric is in `crates/gowin-chipdb/data/gw5at60b_gtr.json`, built in and merged in the same way: for each port bit,
+the tile and the wire it uses.
+
+- It was measured with the vendor tools on plain test designs. In 10 designs every input bit is tied to 0 or 1
+  following one bit of its number; in 20 more, each output bit is captured by an FF or not, in the same way (with
+  the complement as a check). The vendor's routing was then decoded with Apicula's database and followed back from
+  each wire to its driver. No vendor binary or encrypted IP was read.
+- `scripts/gw5at60b_gtr.py` makes the test designs, runs them through GOWIN EDA and writes the file again.
+
 
 
 - To use this tool you need Apicula, not GOWIN EDA. Apicula builds its databases from GOWIN EDA's data files;

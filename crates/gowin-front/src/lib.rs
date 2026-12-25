@@ -22,6 +22,9 @@ pub struct GowinConfig {
     pub sv_sources: Vec<String>,
     /// 普通の IO に使う兼用ピンの種類（`gpio_pins = ["SSPI", "READY", "DONE"]`。公式ツールの use_sspi_as_gpio など）。
     pub gpio_pins: Vec<String>,
+    /// SerDes の CSR ファイル（`serdes_csr = "serdes.csr"`。公式ツールの SerDes の IP が出す `.csr`。プロジェクトからの相対パス）。
+    /// ビットストリームに CSR の書き込みとして入れる。
+    pub serdes_csr: Option<String>,
 }
 
 impl GowinConfig {
@@ -62,6 +65,7 @@ impl GowinConfig {
             c.top = s("top");
             c.device = s("device");
             c.family = s("family");
+            c.serdes_csr = s("serdes_csr");
             if let Some(a) = t.get("constraints").and_then(|v| v.as_array()) {
                 c.constraints = a.iter().filter_map(|v| v.as_str().map(String::from)).collect();
             }
