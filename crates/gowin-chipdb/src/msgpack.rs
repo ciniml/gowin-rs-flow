@@ -343,6 +343,14 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     dev.empty_cell_row = nonneg("empty_cell_row");
     dev.row_offset = ro;
     dev.col_offset = co;
+    // GW5AT-60B: Apicula は DSP のタイルの種類（D5A）を空にしているが、タイルには DSP の BEL と portmap、
+    // ヒューズの表（shortval の 5A_DSP）がある。MULT12X12 の BEL があるタイルの種類を D5A とする
+    if family == "GW5AT-60B" && dev.tile_types.get("D5A").is_none_or(|v| v.is_empty()) {
+        let mut d5a: Vec<u32> =
+            dev.tiles.iter().filter(|(_, t)| t.bels.contains_key("MULT12X1200")).map(|(k, _)| *k).collect();
+        d5a.sort();
+        dev.tile_types.insert("D5A".to_string(), d5a);
+    }
     Ok(dev)
 }
 

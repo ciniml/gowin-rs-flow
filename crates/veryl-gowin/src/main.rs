@@ -391,9 +391,7 @@ impl PnrModel {
             let h = s.spawn(|| gowin_route::router::RouteModel::new(&arch, Some(&pip)));
             (gowin_place::timing::DelayTable::build(&arch, &pip), h.join().expect("配線の表の計算が止まった"))
         });
-        // GW5AT-60B: gowin_pack に IO の中の FF（IREG・OREG）がなく、ヒューズを確かめられないので入れない
-        let io_ff = db.dev.family != "GW5AT-60B";
-        Ok(PnrModel { db, arch, dm, place_delay, route, io_ff, gpio_pins: Vec::new() })
+        Ok(PnrModel { db, arch, dm, place_delay, route, io_ff: true, gpio_pins: Vec::new() })
     }
 }
 
