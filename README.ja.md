@@ -22,8 +22,9 @@
   IO ロジック（OSER・IDES・IODELAY）、PLL（rPLL）、差動 IO、JTAG にも対応しています。
 - **静的タイミング解析**: Apicula のタイミングの表から作った遅延モデルで、クロックごとの最大周波数を出します。
 - **ビットストリーム生成**: `openFPGALoader` で書き込める `.fs` を出します。
-- **SystemVerilog の IP（任意）**: `sv_sources` に並べたモジュールを Yosys で合成して取り込みます
-  （yosys-slang があれば先にそれで読みます）。
+- **SystemVerilog（任意）**: `sv_sources` に並べたモジュールを Yosys で合成して取り込みます
+  （yosys-slang があれば先にそれで読みます）。すべて SystemVerilog で書いた設計も、`gowin.toml` から作れます
+  （[使い方](doc/usage.ja.md#systemverilog-のプロジェクト)）。
 
 ## 対応デバイス
 
@@ -43,7 +44,7 @@ GW5A-25A（Tang Primer 25K）は対応の途中で、実機ではまだ試して
   `OSS_CAD_SUITE`、`~/opt/oss-cad-suite*`、`PATH` の `python3` の順です。Apicula 0.36（OSS CAD Suite 2026-11-21 に
   入っているもの、または `pip install apycula==0.36`）で確かめています。
 - 任意:
-  - **Yosys**（OSS CAD Suite のもの）: SystemVerilog の IP（`sv_sources`）と検証用のスクリプトに使います。
+  - **Yosys**（OSS CAD Suite のもの）: SystemVerilog（`sv_sources` と SystemVerilog のプロジェクト）と検証用のスクリプトに使います。
   - `openFPGALoader`: ビットストリームの書き込みに使います。
 
 ## ビルドと使い方

@@ -253,8 +253,15 @@ fn dff<'a>(
 }
 
 /// ビット列の定数（LSB 先頭）を Yosys の定数の文字列（MSB 先頭）にする。
+fn rep(c: &str, n: usize) -> String {
+    bitstr(c.repeat(n).chars())
+}
+
+/// 幅 0（書き込みポートのない ROM の `WR_*` など）は、Yosys の `write_json` と同じく `"0"`（`""` は文字列と読まれ、
+/// Yosys がセルの検査で弾く）。
 fn bitstr(b: impl DoubleEndedIterator<Item = char>) -> String {
-    b.rev().collect()
+    let s: String = b.rev().collect();
+    if s.is_empty() { "0".into() } else { s }
 }
 
 /// メモリを `$mem_v2` にする（Yosys の `kernel/mem.cc` の `Mem::emit` と同じパラメータとポート）。
@@ -284,9 +291,9 @@ fn mem<'a>(
         m.writes.iter().map(move |wp| if r.clk.is_some() && r.transparent && Some(wp.clk) == r.clk { '1' } else { '0' })
     });
     params.insert("RD_TRANSPARENCY_MASK".into(), json!(bitstr(tr.collect::<Vec<_>>().into_iter())));
-    params.insert("RD_COLLISION_X_MASK".into(), json!("0".repeat(nr * nw)));
-    params.insert("RD_WIDE_CONTINUATION".into(), json!("0".repeat(nr)));
-    params.insert("RD_CE_OVER_SRST".into(), json!("0".repeat(nr)));
+    params.insert("RD_COLLISION_X_MASK".into(), json!(rep("0", nr * nw)));
+    params.insert("RD_WIDE_CONTINUATION".into(), json!(rep("0", nr)));
+    params.insert("RD_CE_OVER_SRST".into(), json!(rep("0", nr)));
     let rv = |asy: bool| -> String {
         let b: Vec<char> = m
             .reads
@@ -300,14 +307,14 @@ fn mem<'a>(
     };
     params.insert("RD_ARST_VALUE".into(), json!(rv(true)));
     params.insert("RD_SRST_VALUE".into(), json!(rv(false)));
-    params.insert("RD_INIT_VALUE".into(), json!("x".repeat(nr * w)));
+    params.insert("RD_INIT_VALUE".into(), json!(rep("x", nr * w)));
     params.insert("WR_PORTS".into(), json!(nw));
-    params.insert("WR_CLK_ENABLE".into(), json!("1".repeat(nw)));
+    params.insert("WR_CLK_ENABLE".into(), json!(rep("1", nw)));
     params.insert("WR_CLK_POLARITY".into(), json!(bitstr(m.writes.iter().map(|x| if x.posedge { '1' } else { '0' }))));
     // ポート i はそれより前のポート j より優先（ビット i * nw + j）
     let pr = (0..nw).flat_map(|i| (0..nw).map(move |j| if j < i { '1' } else { '0' }));
     params.insert("WR_PRIORITY_MASK".into(), json!(bitstr(pr.collect::<Vec<_>>().into_iter())));
-    params.insert("WR_WIDE_CONTINUATION".into(), json!("0".repeat(nw)));
+    params.insert("WR_WIDE_CONTINUATION".into(), json!(rep("0", nw)));
     let rd_clk = Value(m.reads.iter().map(|r| r.clk.unwrap_or(Net::Zero)).collect());
     conns.push(("RD_CLK", bits(&rd_clk), "input"));
     conns.push(("RD_EN", bits(&Value(m.reads.iter().map(|r| r.en).collect())), "input"));

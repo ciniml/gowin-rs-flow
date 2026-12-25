@@ -90,6 +90,66 @@ fn sole(d: &Design, refs: &HashMap<CellId, usize>, v: &Value) -> Option<CellId> 
     (refs.get(&c).copied().unwrap_or(0) == v.width()).then_some(c)
 }
 
+/// v が積 c（幅 k）の出力を上にゼロ拡張か符号拡張したもので、積の本当の値が k ビットに収まり、c の使い道がここだけなら
+/// (c, 符号拡張か)。
+fn ext_prod(d: &Design, refs: &HashMap<CellId, usize>, v: &Value) -> Option<(CellId, bool)> {
+    let Net::Cell(c, 0) = v.bit(0) else { return None };
+    let CellKind::Mul(a, b) = &d.cells[c.index()].kind else { return None };
+    let k = a.width();
+    if k == 0 || k >= v.width() || !(0..k).all(|i| v.bit(i) == Net::Cell(c, i as u32)) {
+        return None;
+    }
+    let uses = v.iter().filter(|n| matches!(n, Net::Cell(x, _) if *x == c)).count();
+    if refs.get(&c).copied().unwrap_or(0) != uses {
+        return None;
+    }
+    let (na, sa) = operand_shape(a);
+    let (nb, sb) = operand_shape(b);
+    if na + nb > k {
+        return None;
+    }
+    let hi = &v.0[k..];
+    let signed = match (sa, sb) {
+        (false, false) if hi.iter().all(|n| *n == Net::Zero) => false,
+        (true, true) if hi.iter().all(|n| *n == v.bit(k - 1)) => true,
+        _ => return None,
+    };
+    Some((c, signed))
+}
+
+/// 加算・減算の入力が、狭い積の出力を拡張したもの（[`ext_prod`]）なら、入力の幅の積に作り直す。SV を slang で読むと、
+/// 文脈の幅より狭い積を作って上を埋める（Veryl からは入力と同じ幅の積）。和の木（[`flatten`]）は同じ幅の積しか見ない。
+/// 合成の初め（[`crate::narrow`] が上が 0 の和を狭くする前）に動かす。
+pub(crate) fn widen_ext_muls(d: &mut Design) {
+    let refs = ref_counts(d);
+    let mut any = false;
+    for i in 0..d.cells.len() {
+        let (CellKind::Add(x, y) | CellKind::Sub(x, y)) = &d.cells[i].kind else { continue };
+        let mut ops = [x.clone(), y.clone()];
+        let mut changed = false;
+        for v in ops.iter_mut() {
+            let Some((c, signed)) = ext_prod(d, &refs, v) else { continue };
+            let CellKind::Mul(a, b) = d.cells[c.index()].kind.clone() else { unreachable!() };
+            let w = v.width();
+            *v = d.add_value(CellKind::Mul(a.resize(w, signed), b.resize(w, signed)));
+            // 古い積はもう使わない（後の乗算の割り当てで DSP を使わないように消しておく）
+            d.cells[c.index()].kind = CellKind::Buf(Value::zero(a.width()));
+            changed = true;
+        }
+        if changed {
+            any = true;
+            let [x, y] = ops;
+            d.cells[i].kind = match d.cells[i].kind {
+                CellKind::Add(..) => CellKind::Add(x, y),
+                _ => CellKind::Sub(x, y),
+            };
+        }
+    }
+    if any {
+        wir::clean::clean(d);
+    }
+}
+
 /// 積を DSP の積和に入れられるか（両方の入力が 18 ビット以下）。(A, 符号付きか, B, 符号付きか)
 fn product(d: &Design, c: CellId, opts: &SynthOptions) -> Option<(Value, bool, Value, bool)> {
     let CellKind::Mul(a, b) = &d.cells[c.index()].kind else { return None };

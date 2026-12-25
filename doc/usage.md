@@ -24,6 +24,35 @@ To use the Gowin primitives, add the wrapper library as a dependency:
 gowin = { path = "<path to this repository>/lib/gowin" }
 ```
 
+### SystemVerilog projects
+
+A design written in SystemVerilog (or Verilog) needs no Veryl project. Put a `gowin.toml` in the project directory,
+with the same keys at the top level and no `Veryl.toml` next to it, and list every source file in `sv_sources`:
+
+```toml
+top = "top"
+device = "GW1NR-LV9QN88PC6/I5"
+family = "GW1N-9C"
+sv_sources = ["rtl/top.sv", "rtl/uart.sv"]
+constraints = ["top.cst", "top.sdc"]
+```
+
+`build`, `synth`, `front` and `estimate` then read the sources with Yosys (yosys-slang if it is available, otherwise
+`read_verilog -sv`) and stop after `proc`, `flatten` and `memory -nomap`. The word-level netlist goes through the
+same synthesis as a Veryl design, so ALUs, DSPs, BSRAM and SSRAM are inferred in the same way. A memory whose shape
+cannot be imported (wide ports, as Yosys makes from a shift register written as an array, and similar) is built from
+flip-flops by Yosys; only that memory, the others are still inferred. `estimate --sv <file>`
+(repeatable) does the same without any project file.
+
+Gowin primitives (rPLL, OSER10, IOBUF, the DSP blocks and so on) can be instantiated directly, with the parameters
+and ports of the `lib/gowin` wrappers and of Yosys's Gowin cell library. The wrappers themselves also work, as the
+SystemVerilog that `veryl build` writes for them.
+
+On the examples, the SystemVerilog that `veryl build` writes was checked to be equivalent to the netlist from the
+Veryl front end, and its synthesized size was within a few percent of it in most cases. Not supported: latches,
+flip-flops with a set and a reset per bit, asynchronous loads of a non-constant value, and `$divfloor`/`$modfloor`
+or `**` with non-constant operands.
+
 ## Constraints
 
 - **CST**: `IO_LOC` (pin) and `IO_PORT` (IO standard, pull mode, drive strength, and so on). A statement can end
@@ -112,6 +141,7 @@ needs to be in Apicula's database; GW5AT-60B works here although `build` cannot 
 | Option | Meaning |
 |---|---|
 | `--top <name>` | Module to synthesize |
+| `--sv <file>` | Read these SystemVerilog files (repeatable) instead of the project in `dir` ([SystemVerilog projects](#systemverilog-projects)) |
 | `-d <family>`, `--device <part>` | Device and part number (speed grade) instead of `[metadata.gowin]` |
 | `--mhz <f>` | Frequency of the clocks that the SDC does not constrain; synthesis also targets it |
 | `--paths <n>` | Number of slow paths to list (default 10; one per end signal) |
@@ -132,7 +162,7 @@ multiplexers faster (up to 1.7 times), because their wires get longer in placeme
 |---|---|
 | `APYCULA_DIR` | Directory of the installed `apycula` package |
 | `OSS_CAD_SUITE` | OSS CAD Suite directory (used to find Apicula and Yosys) |
-| `YOSYS` | Yosys executable (for `sv_sources`) |
+| `YOSYS` | Yosys executable (for `sv_sources` and SystemVerilog projects) |
 | `GOWIN_LOG` | Print informational messages (any value; `debug` also prints debug messages) |
 | `GOWIN_SYNTH_OPTS`, `GOWIN_PLACE_OPTS`, `GOWIN_ROUTE_OPTS` | Tuning knobs for experiments, e.g. `GOWIN_SYNTH_OPTS="ssram=0,dsp=0"` |
 

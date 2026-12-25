@@ -23,8 +23,9 @@ in Rust, with no vendor tools and no Yosys or nextpnr on the main path.
   network, and IO logic (OSER/IDES/IODELAY), PLL (rPLL), differential IO and JTAG.
 - **Static timing analysis.** Delay models built from Apicula's timing tables. It reports fmax per clock.
 - **Bitstream generation.** Writes `.fs` files that `openFPGALoader` can load.
-- **SystemVerilog IP, optional.** Modules listed in `sv_sources` are synthesized with Yosys (yosys-slang if
-  it is available) and imported.
+- **SystemVerilog, optional.** Modules listed in `sv_sources` are synthesized with Yosys (yosys-slang if
+  it is available) and imported. A design written entirely in SystemVerilog can also be built, from a
+  `gowin.toml` ([usage](doc/usage.md#systemverilog-projects)).
 
 ## Supported devices
 
@@ -44,7 +45,7 @@ GW5A-25A (Tang Primer 25K) is in progress, and nothing has been tried on hardwar
   `OSS_CAD_SUITE`, then `~/opt/oss-cad-suite*`, then the `python3` on `PATH`. It is tested with Apicula 0.36:
   the version shipped in OSS CAD Suite 2026-11-21, or `pip install apycula==0.36`.
 - Optional:
-  - **Yosys** (from OSS CAD Suite) for SystemVerilog IP (`sv_sources`) and for the verification scripts.
+  - **Yosys** (from OSS CAD Suite) for SystemVerilog (`sv_sources` and SystemVerilog projects) and for the verification scripts.
   - `openFPGALoader` to load bitstreams.
 
 ## Build and use

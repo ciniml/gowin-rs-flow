@@ -47,7 +47,7 @@ fn chparam_value(p: &Param) -> String {
 }
 
 /// Yosys JSON のパラメータの値を WIR の Param にする。
-fn param_of(v: &J) -> Param {
+pub(crate) fn param_of(v: &J) -> Param {
     match v {
         J::Number(n) => Param::Int(n.as_i64().unwrap_or(0)),
         J::String(s) if !s.is_empty() && s.chars().all(|c| matches!(c, '0' | '1' | 'x' | 'z')) => {
@@ -130,7 +130,7 @@ fn hash(params: &BTreeMap<String, Param>) -> u64 {
 }
 
 /// Yosys のファミリー名（synth_gowin -family）。
-fn yosys_family(family: &str) -> &'static str {
+pub(crate) fn yosys_family(family: &str) -> &'static str {
     if family.starts_with("GW5A") {
         "gw5a"
     } else if family.starts_with("GW2A") {
@@ -328,7 +328,7 @@ fn import_module(d: &mut Design, m: &J, inst: &str, inputs: &[(String, Value)], 
 }
 
 /// Yosys JSON の整数のパラメータ（数か 2 進の文字列）。
-fn pint(v: &J) -> i64 {
+pub(crate) fn pint(v: &J) -> i64 {
     match v {
         J::Number(n) => n.as_i64().unwrap_or(0),
         J::String(s) => i64::from_str_radix(s.trim(), 2).unwrap_or(0),
@@ -337,7 +337,7 @@ fn pint(v: &J) -> i64 {
 }
 
 /// 2 進の文字列のパラメータをビット列（LSB 先頭、x は None）にする。数なら `n` ビットに広げる。
-fn pbits(v: &J, n: usize) -> Vec<Option<bool>> {
+pub(crate) fn pbits(v: &J, n: usize) -> Vec<Option<bool>> {
     match v {
         J::String(s) => {
             let mut b: Vec<Option<bool>> = s.trim().chars().rev().map(|c| match c {
@@ -354,33 +354,49 @@ fn pbits(v: &J, n: usize) -> Vec<Option<bool>> {
 }
 
 /// WIR で表せない `$mem_v2` があれば、その理由。
-fn unsupported_mem(m: &J) -> Option<String> {
-    let cells = m["cells"].as_object()?;
+pub(crate) fn unsupported_mem(m: &J) -> Option<String> {
+    unsupported_mems(m).into_iter().next().map(|(cname, why)| format!("{cname}: {why}"))
+}
+
+/// 取り込めない `$mem_v2` ごとの（MEMID、理由）。
+pub(crate) fn unsupported_mems(m: &J) -> Vec<(String, String)> {
+    let Some(cells) = m["cells"].as_object() else { return Vec::new() };
+    let mut out = Vec::new();
     for (cname, c) in cells {
         if c["type"].as_str() != Some("$mem_v2") {
             continue;
         }
+        if let Some(why) = mem_unsupported(c) {
+            let id = c["parameters"]["MEMID"].as_str().unwrap_or(cname).to_string();
+            out.push((id, why));
+        }
+    }
+    out
+}
+
+fn mem_unsupported(c: &J) -> Option<String> {
+    {
         let p = &c["parameters"];
         let (nr, nw) = (pint(&p["RD_PORTS"]) as usize, pint(&p["WR_PORTS"]) as usize);
         let width = pint(&p["WIDTH"]) as usize;
         let con = |k: &str| c["connections"][k].as_array().cloned().unwrap_or_default();
         if pint(&p["OFFSET"]) != 0 {
-            return Some(format!("{cname}: OFFSET が 0 でない"));
+            return Some("OFFSET が 0 でない".into());
         }
         if pbits(&p["RD_WIDE_CONTINUATION"], nr).iter().any(|b| *b != Some(false))
             || pbits(&p["WR_WIDE_CONTINUATION"], nw).iter().any(|b| *b != Some(false))
         {
-            return Some(format!("{cname}: ワイドポート"));
+            return Some("ワイドポート".into());
         }
         if pbits(&p["WR_CLK_ENABLE"], nw).iter().any(|b| *b != Some(true)) {
-            return Some(format!("{cname}: クロックのない書き込みポート"));
+            return Some("クロックのない書き込みポート".into());
         }
         // 書き込みの優先順位: 前のポートが後のポートより優先、は表せない
         let pr = pbits(&p["WR_PRIORITY_MASK"], nw * nw);
         for i in 0..nw {
             for j in i + 1..nw {
                 if pr[i * nw + j] == Some(true) {
-                    return Some(format!("{cname}: 書き込みポートの優先順位"));
+                    return Some("書き込みポートの優先順位".into());
                 }
             }
         }
@@ -398,23 +414,23 @@ fn unsupported_mem(m: &J) -> Option<String> {
             // 透過は、同じクロックの書き込みポートすべてについて同じであること
             let same: Vec<bool> = (0..nw).filter(|w| wr_clk.get(*w) == rd_clk.get(r)).map(|w| tr[r * nw + w] == Some(true)).collect();
             if same.iter().any(|x| *x) && !same.iter().all(|x| *x) {
-                return Some(format!("{cname}: 書き込みポートの一部にだけ透過"));
+                return Some("書き込みポートの一部にだけ透過".into());
             }
             let en_const = rd_en.get(r).is_some_and(|b| b.as_str() == Some("1"));
             let srst_used = srst.get(r).is_some_and(|b| b.as_str() != Some("0"));
             if ce_over[r] == Some(true) && srst_used && !en_const {
-                return Some(format!("{cname}: 許可が同期リセットより優先"));
+                return Some("許可が同期リセットより優先".into());
             }
         }
         if pbits(&p["RD_INIT_VALUE"], nr * width).iter().any(|b| *b == Some(true)) {
-            return Some(format!("{cname}: 読み出しの出力の初期値"));
+            return Some("読み出しの出力の初期値".into());
         }
     }
     None
 }
 
 /// `$mem_v2` のパラメータとポートから WIR のメモリを作る（`unsupported_mem` で調べた後に呼ぶ）。
-fn mem_ports(c: &J, get: &dyn Fn(&str) -> Result<Value>) -> Result<Memory> {
+pub(crate) fn mem_ports(c: &J, get: &dyn Fn(&str) -> Result<Value>) -> Result<Memory> {
     let p = &c["parameters"];
     let (nr, nw) = (pint(&p["RD_PORTS"]) as usize, pint(&p["WR_PORTS"]) as usize);
     let width = pint(&p["WIDTH"]) as usize;

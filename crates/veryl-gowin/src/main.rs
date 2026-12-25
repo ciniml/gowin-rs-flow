@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use gowin_route::router::{Outrun, Race, Runner};
 
 mod estimate;
+mod svfront;
 mod svip;
 
 #[derive(Parser)]
@@ -50,6 +51,9 @@ enum Cmd {
         dir: PathBuf,
         #[arg(long)]
         top: Option<String>,
+        /// SystemVerilog のファイル（何度でも。渡すと dir の Veryl.toml は読まず、このファイルを Yosys で読む）
+        #[arg(long)]
+        sv: Vec<PathBuf>,
         /// デバイス（Apicula の名前。省略時は [metadata.gowin] family）
         #[arg(short = 'd', long)]
         family: Option<String>,
@@ -216,6 +220,43 @@ fn constraints(cfg: &gowin_front::GowinConfig, dir: &std::path::Path) -> Result<
         cst.push('\n');
     }
     Ok((cst, sdc))
+}
+
+/// プロジェクトを WIR に下ろす。`sv` を渡すか、Veryl.toml がなく gowin.toml があれば SV のプロジェクトとして
+/// Yosys で読む（[`svfront`]。`sv` を渡したときは gowin.toml の sv_sources の代わりにそのファイル）。
+/// `family` はデバイスの上書き（SV では読むときに Gowin のプリミティブの宣言を選ぶのに使う）。
+fn load(
+    dir: &std::path::Path,
+    top: Option<&str>,
+    sv: &[PathBuf],
+    family: Option<String>,
+) -> Result<(wir::Design, gowin_front::GowinConfig)> {
+    let sv_cfg = gowin_front::GowinConfig::read_sv_project(dir)?;
+    if sv.is_empty() && sv_cfg.is_none() {
+        let (d, mut cfg, _) = gowin_front::lower_project(dir, top)?;
+        if family.is_some() {
+            cfg.family = family;
+        }
+        return Ok((d, cfg));
+    }
+    let mut cfg = sv_cfg.unwrap_or_default();
+    if family.is_some() {
+        cfg.family = family;
+    }
+    let files: Vec<PathBuf> = if sv.is_empty() { cfg.sv_sources.iter().map(|f| dir.join(f)).collect() } else { sv.to_vec() };
+    if files.is_empty() {
+        anyhow::bail!("SV のファイルがない（gowin.toml の sv_sources か --sv）");
+    }
+    let top = top
+        .map(String::from)
+        .or_else(|| cfg.top.clone())
+        .ok_or_else(|| anyhow::anyhow!("トップモジュールを --top か gowin.toml の top で指定する"))?;
+    let family = cfg.family.clone().unwrap_or_else(|| "GW1N-9C".into());
+    let d = svfront::lower_sv(&files, &top, &family, &yosys_path(), &dir.join("build/gowin/sv"))?;
+    // SV はもう全部取り込んだ（合成の前に IP として取り込み直さない）
+    cfg.sv_sources.clear();
+    cfg.top = Some(top);
+    Ok((d, cfg))
 }
 
 /// 戻り値: 制約に余裕があり、小ささを優先したか。
@@ -681,7 +722,7 @@ fn main() -> Result<()> {
             print!("{}", a.ir);
         }
         Cmd::Front { dir, top, output } => {
-            let (d, _, _) = gowin_front::lower_project(&dir, top.as_deref())?;
+            let (d, _) = load(&dir, top.as_deref(), &[], None)?;
             check(&d)?;
             std::fs::write(&output, wir::yosys_json::to_string(&d))?;
             for (k, v) in d.stats() {
@@ -689,7 +730,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Synth { dir, top, output } => {
-            let (mut d, cfg, _) = gowin_front::lower_project(&dir, top.as_deref())?;
+            let (mut d, cfg) = load(&dir, top.as_deref(), &[], None)?;
             check(&d)?;
             synth_all(&mut d, &cfg, &dir, Goal::Auto, None)?;
             check(&d)?;
@@ -698,12 +739,9 @@ fn main() -> Result<()> {
                 eprintln!("{v:6} {k}");
             }
         }
-        Cmd::Estimate { dir, top, family, device, mhz, paths, area, speed, output } => {
+        Cmd::Estimate { dir, top, sv, family, device, mhz, paths, area, speed, output } => {
             let t0 = std::time::Instant::now();
-            let (mut d, mut cfg, _) = gowin_front::lower_project(&dir, top.as_deref())?;
-            if family.is_some() {
-                cfg.family = family;
-            }
+            let (mut d, mut cfg) = load(&dir, top.as_deref(), &sv, family)?;
             if device.is_some() {
                 cfg.device = device;
             }
@@ -782,7 +820,7 @@ fn main() -> Result<()> {
                 }
                 _ => None,
             };
-            let (mut d, cfg, _) = gowin_front::lower_project(&dir, top.as_deref())?;
+            let (mut d, cfg) = load(&dir, top.as_deref(), &[], None)?;
             check(&d)?;
             lap("フロント", &mut laps);
             let goal = match (area, speed) {

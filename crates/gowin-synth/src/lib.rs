@@ -197,6 +197,7 @@ impl SynthOptions {
 pub fn synthesize(design: &mut Design, opts: &SynthOptions) -> Result<bool, String> {
     iomap::insert_io_buffers(design);
     iomap::merge_diff_buffers(design)?;
+    muladd::widen_ext_muls(design);
     narrow::narrow_arith(design);
     ffopt::extract_srst(design);
     ffopt::extract_ce(design);

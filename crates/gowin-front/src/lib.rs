@@ -25,17 +25,39 @@ pub struct GowinConfig {
 }
 
 impl GowinConfig {
-    /// プロジェクトの Veryl.toml だけを読む。
+    /// プロジェクトの Veryl.toml だけを読む。Veryl.toml がなく gowin.toml があれば、そちら（SV だけのプロジェクト）。
     pub fn read(dir: &Path) -> anyhow::Result<Self> {
+        if let Some(c) = Self::read_sv_project(dir)? {
+            return Ok(c);
+        }
         let toml = veryl_metadata::Metadata::search_from(dir)
-            .with_context(|| format!("Veryl.toml が見つからない: {}", dir.display()))?;
+            .with_context(|| format!("Veryl.toml も gowin.toml も見つからない: {}", dir.display()))?;
         let m = veryl_metadata::Metadata::load(&toml).with_context(|| format!("読み込めない: {}", toml.display()))?;
         Ok(GowinConfig::from_metadata(&m))
     }
 
+    /// SV だけのプロジェクトの設定 `<dir>/gowin.toml`（キーは `[metadata.gowin]` と同じものを最上位に書く。
+    /// `sv_sources` はトップを含むすべての SV のファイル）。`dir` に Veryl.toml があるか gowin.toml がなければ None。
+    pub fn read_sv_project(dir: &Path) -> anyhow::Result<Option<Self>> {
+        let path = dir.join("gowin.toml");
+        if dir.join("Veryl.toml").exists() || !path.exists() {
+            return Ok(None);
+        }
+        let txt = std::fs::read_to_string(&path).with_context(|| format!("読み込めない: {}", path.display()))?;
+        let t: toml::Table = txt.parse().with_context(|| format!("TOML として読めない: {}", path.display()))?;
+        Ok(Some(Self::from_table(&t)))
+    }
+
     pub fn from_metadata(m: &veryl_metadata::Metadata) -> Self {
+        match m.metadata.get("gowin").and_then(|v| v.as_table()) {
+            Some(t) => Self::from_table(t),
+            None => GowinConfig::default(),
+        }
+    }
+
+    fn from_table(t: &toml::Table) -> Self {
         let mut c = GowinConfig::default();
-        if let Some(t) = m.metadata.get("gowin").and_then(|v| v.as_table()) {
+        {
             let s = |k: &str| t.get(k).and_then(|v| v.as_str()).map(String::from);
             c.top = s("top");
             c.device = s("device");

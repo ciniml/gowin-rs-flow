@@ -24,6 +24,34 @@ Gowin のプリミティブを使うときは、ラッパーのライブラリ�
 gowin = { path = "<このリポジトリの場所>/lib/gowin" }
 ```
 
+### SystemVerilog のプロジェクト
+
+SystemVerilog（または Verilog）で書いた設計には、Veryl のプロジェクトは要りません。プロジェクトのディレクトリに
+`gowin.toml` を置き（隣に `Veryl.toml` は置かない）、同じキーを最上位に書いて、`sv_sources` にすべてのソースを
+並べます:
+
+```toml
+top = "top"
+device = "GW1NR-LV9QN88PC6/I5"
+family = "GW1N-9C"
+sv_sources = ["rtl/top.sv", "rtl/uart.sv"]
+constraints = ["top.cst", "top.sdc"]
+```
+
+`build`・`synth`・`front`・`estimate` は、ソースを Yosys で読みます（yosys-slang があればそれで、なければ
+`read_verilog -sv`）。Yosys では `proc`・`flatten`・`memory -nomap` までにとどめ、語レベルのネットリストを Veryl の
+設計と同じ合成にかけるので、ALU・DSP・BSRAM・SSRAM の推論も同じです。取り込めない形のメモリ（配列で書いた
+シフトレジスタから Yosys が作るワイドポートなど）は、そのメモリだけを Yosys で FF にし、ほかのメモリは推論します。`estimate --sv <ファイル>`（何度でも）なら、
+プロジェクトのファイルなしで同じことをします。
+
+Gowin のプリミティブ（rPLL・OSER10・IOBUF・DSP など）は、そのままインスタンスできます。パラメータとポートは
+`lib/gowin` のラッパーと、Yosys の Gowin のセルのライブラリのものです。ラッパーも、`veryl build` が出した
+SystemVerilog として使えます。
+
+例では、`veryl build` が出した SystemVerilog が Veryl のフロントエンドのネットリストと等価なことを確かめました。
+合成した規模も、多くは数 % 以内でした。使えないもの: ラッチ、ビットごとにセットとリセットを持つ FF、定数でない値の
+非同期ロード、定数でない `$divfloor`・`$modfloor`・`**`。
+
 ## 制約
 
 - **CST**: `IO_LOC`（ピン）と `IO_PORT`（IO の規格、プルアップ・プルダウン、駆動の強さなど）を読みます。
@@ -110,6 +138,7 @@ Apicula の DB にあればよく、`build` がまだビットストリームを
 | オプション | 意味 |
 |---|---|
 | `--top <名前>` | 合成するモジュール |
+| `--sv <ファイル>` | dir のプロジェクトの代わりに、この SystemVerilog のファイルを読む（何度でも。[SystemVerilog のプロジェクト](#systemverilog-のプロジェクト)） |
 | `-d <ファミリ>`、`--device <型番>` | `[metadata.gowin]` の代わりのデバイスと型番（速度グレード） |
 | `--mhz <f>` | SDC で制約していないクロックの周波数。合成もこれを目標にする |
 | `--paths <n>` | 表示する遅い経路の数（既定 10。終点の信号ごとに 1 本） |
@@ -129,7 +158,7 @@ Apicula の DB にあればよく、`build` がまだビットストリームを
 |---|---|
 | `APYCULA_DIR` | インストールした `apycula` パッケージの場所 |
 | `OSS_CAD_SUITE` | OSS CAD Suite の場所（Apicula と Yosys を探すのに使う） |
-| `YOSYS` | Yosys の実行ファイル（`sv_sources` に使う） |
+| `YOSYS` | Yosys の実行ファイル（`sv_sources` と SystemVerilog のプロジェクトに使う） |
 | `GOWIN_LOG` | 情報のメッセージも出す（値は何でもよい。`debug` ならデバッグのメッセージも） |
 | `GOWIN_SYNTH_OPTS`、`GOWIN_PLACE_OPTS`、`GOWIN_ROUTE_OPTS` | 試験用の調整（例: `GOWIN_SYNTH_OPTS="ssram=0,dsp=0"`） |
 
