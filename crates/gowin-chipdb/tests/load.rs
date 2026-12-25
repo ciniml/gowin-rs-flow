@@ -32,3 +32,43 @@ fn ssram_tiles() {
         assert_eq!(n > 0, has, "{family}");
     }
 }
+
+/// GW5AT-60B のタイルをまたぐノードを、nextpnr の `create_nodes_with_empty_area` と同じ手順で作った表と比べる。
+/// 表（scripts/nodes60.py の出力）を GOWIN_NODES60 に置いたときだけ。
+#[test]
+fn gw5at60_nodes() {
+    let (Ok(dir), Ok(path)) = (find_apycula_dir(), std::env::var("GOWIN_NODES60")) else {
+        eprintln!("Apicula か GOWIN_NODES60 が無いので省略");
+        return;
+    };
+    let db = ChipDb::load(&dir, "GW5AT-60B").unwrap();
+    let arch = gowin_chipdb::arch::Arch::build(&db.dev);
+    let text = std::fs::read_to_string(path).unwrap();
+    let (mut split, mut missing, mut owner) = (0, 0, std::collections::HashMap::new());
+    let mut merged = 0;
+    for (li, line) in text.lines().enumerate() {
+        let t: Vec<&str> = line.split(' ').collect();
+        let ids: Vec<Option<u32>> =
+            t.chunks(3).map(|c| arch.node(c[0].parse().unwrap(), c[1].parse().unwrap(), c[2]).map(|n| n as u32)).collect();
+        // 行き先のタイルにワイヤがない（PIP がない）ものは、どちらのモデルでも使えないので比べない
+        let present: Vec<u32> = ids.iter().flatten().copied().collect();
+        if ids[0].is_none() {
+            missing += 1;
+            continue;
+        }
+        if present.iter().any(|&n| n != present[0]) {
+            if split < 5 {
+                eprintln!("分かれている: {line}");
+            }
+            split += 1;
+        }
+        if let Some(prev) = owner.insert(present[0], li) {
+            if merged < 5 {
+                eprintln!("ほかのノードとつながっている: {line} / {}", text.lines().nth(prev).unwrap());
+            }
+            merged += 1;
+        }
+    }
+    eprintln!("ノード {}、出元がない {missing}、分かれている {split}、ほかとつながる {merged}", text.lines().count());
+    assert_eq!((split, merged), (0, 0));
+}

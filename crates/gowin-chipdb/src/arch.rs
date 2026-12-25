@@ -283,6 +283,91 @@ impl Builder<'_> {
     }
 
     /// 端の外に出た方向つき配線を折り返す（`gowin_arch_gen.uturn`）。
+    /// 空き領域のある DB（GW5AT-60B）のタイルをまたぐノード（nextpnr の `create_nodes_with_empty_area`）。
+    /// 出元のタイルにワイヤがなければ作らない。空き領域の右の行（y = empty_y、x > empty_x）のタイルは飛ばす。
+    fn nodes_with_empty_area(&mut self, tile_class: &[Vec<TileClass>], (ex, ey): (usize, usize)) {
+        let dev = self.dev;
+        let (rows, cols) = (dev.rows(), dev.cols());
+        let e = (ex as i64, ey as i64);
+        let dirs = [('N', (0i64, -1i64)), ('S', (0, 1)), ('W', (-1, 0)), ('E', (1, 0))];
+        for x in 0..cols {
+            for y in 0..rows {
+                if y == ey && x > ex {
+                    continue;
+                }
+                let t = dev.tile(x, y);
+                let (xi, yi) = (x as i64, y as i64);
+                let s = (xi, yi);
+                for i in [1, 2] {
+                    if !tile_has_wire(t, &format!("SN{i}0")) {
+                        continue;
+                    }
+                    let n = vec![
+                        (x, y, format!("SN{i}0")),
+                        self.uturn_empty(e, s, (xi, yi - 1), &format!("N1{i}1")),
+                        self.uturn_empty(e, s, (xi, yi + 1), &format!("S1{i}1")),
+                    ];
+                    self.join(&n);
+                    if !tile_has_wire(t, &format!("EW{i}0")) {
+                        continue;
+                    }
+                    let n = vec![
+                        (x, y, format!("EW{i}0")),
+                        self.uturn_empty(e, s, (xi - 1, yi), &format!("W1{i}1")),
+                        self.uturn_empty(e, s, (xi + 1, yi), &format!("E1{i}1")),
+                    ];
+                    self.join(&n);
+                }
+                for (d, (ox, oy)) in dirs {
+                    let add = |b: &mut Self, src: String, hops: &[(i64, String)]| {
+                        if !tile_has_wire(t, &src) {
+                            return;
+                        }
+                        let mut n = vec![(x, y, src)];
+                        n.extend(hops.iter().map(|(k, w)| b.uturn_empty(e, s, (xi + ox * k, yi + oy * k), w)));
+                        b.join(&n);
+                    };
+                    for i in [0, 3] {
+                        add(self, format!("{d}1{i}0"), &[(1, format!("{d}1{i}1"))]);
+                    }
+                    for i in 0..8 {
+                        add(self, format!("{d}2{i}0"), &[(1, format!("{d}2{i}1")), (2, format!("{d}2{i}2"))]);
+                    }
+                    for i in 0..4 {
+                        add(self, format!("{d}8{i}0"), &[(4, format!("{d}8{i}4")), (8, format!("{d}8{i}8"))]);
+                    }
+                }
+                let logic = tile_class[y][x] == TileClass::Logic;
+                // MUX2_LUT8 の I0: 右の LOGIC のタイル（空き領域の列は飛ばす）
+                if x < cols - 1 && logic {
+                    let dx = if x + 1 == ex { x + 2 } else { x + 1 };
+                    if dx < cols && tile_class[y][dx] == TileClass::Logic {
+                        self.join(&[(x, y, "OF30".into()), (dx, y, "OF3".into())]);
+                    }
+                }
+                if logic {
+                    for i in 0..5 {
+                        self.join(&[(x, y, format!("COUT{i}")), (x, y, format!("CIN{}", i + 1))]);
+                    }
+                    // 列をまたぐ桁上げ。空き領域の列は飛ばす（空き領域の右では鎖が切れる）。nextpnr と同じく、
+                    // つなぐかどうかは x - 1 のタイルで決める
+                    if x > 1 {
+                        let mut dx = x - 1;
+                        if dx == ex {
+                            dx -= 1;
+                            if y < ey {
+                                continue;
+                            }
+                        }
+                        if tile_class[y][x - 1] == TileClass::Logic {
+                            self.join(&[(x, y, "CIN0".into()), (dx, y, "COUT5".into())]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn uturn(&self, x: i64, y: i64, wire: &str) -> (usize, usize, String) {
         let (mut x, mut y) = (x, y);
         let mut dir = wire.chars().next().unwrap();
@@ -313,6 +398,60 @@ impl Builder<'_> {
         }
         (x as usize, y as usize, format!("{dir}{rest}"))
     }
+
+    /// 空き領域のある DB（GW5AT-60B）の行き先（nextpnr の `create_nodes_with_empty_area` の `u_turn_N` など）。
+    /// 左上の空き領域と、その右の 1 行（y = empty_y、x > empty_x）・その下の 1 列（x = empty_x、y > empty_y）は、
+    /// 端と同じく折り返すか、飛び越す。`(sx, sy)` は線の出元のタイル。
+    fn uturn_empty(&self, (ex, ey): (i64, i64), (sx, sy): (i64, i64), (x, y): (i64, i64), wire: &str) -> (usize, usize, String) {
+        let (rows, cols) = (self.dev.rows() as i64, self.dev.cols() as i64);
+        let rest = &wire[1..];
+        let (mut x, mut y, mut d) = (x, y, wire.chars().next().unwrap());
+        match d {
+            'N' => {
+                if y < 0 {
+                    (y, d) = (-y - 1, 'S');
+                } else if x < ex && y < ey {
+                    (y, d) = (2 * ey - y - 1, 'S');
+                } else if x > ex && sy > ey && y <= ey {
+                    y -= 1;
+                }
+            }
+            'S' => {
+                if y > rows - 1 {
+                    (y, d) = (2 * rows - y - 1, 'N');
+                } else if x == ex && y >= ey {
+                    (y, d) = (2 * ey - y - 1, 'N');
+                } else if x > ex && sy < ey && y >= ey {
+                    y += 1;
+                }
+            }
+            'W' => {
+                if x < 0 {
+                    (x, d) = (-x - 1, 'E');
+                } else if x < ex && y < ey {
+                    (x, d) = (2 * ex - x - 1, 'E');
+                } else if x <= ex && sx > ex && y > ey {
+                    x -= 1;
+                }
+            }
+            _ => {
+                if x > cols - 1 {
+                    (x, d) = (2 * cols - x - 1, 'W');
+                } else if x >= ex && y == ey {
+                    (x, d) = (2 * ex - x - 1, 'W');
+                } else if x >= ex && sx < ex && y > ey {
+                    x += 1;
+                }
+            }
+        }
+        (x as usize, y as usize, format!("{d}{rest}"))
+    }
+}
+
+/// タイルにその名前のワイヤがあるか（PIP の行き先・元と BEL のピン）。nextpnr の `tt.has_wire`。
+fn tile_has_wire(t: &crate::Tile, w: &str) -> bool {
+    let in_table = |p: &crate::PipTable| p.contains_key(w) || p.values().any(|m| m.contains_key(w));
+    in_table(&t.pips) || in_table(&t.clock_pips) || t.bels.values().any(|b| b.portmap.values().any(|v| v == w))
 }
 
 impl Arch {
@@ -677,7 +816,11 @@ impl Arch {
 
         // タイルをまたぐノード（gowin_arch_gen.create_nodes）
         let dirs = [('N', (0i64, -1i64)), ('S', (0, 1)), ('W', (-1, 0)), ('E', (1, 0))];
-        for y in 0..rows {
+        let empty = dev.empty_cell_col.zip(dev.empty_cell_row);
+        if let Some((ex, ey)) = empty {
+            b.nodes_with_empty_area(&tile_class, (ex, ey));
+        }
+        for y in (0..rows).filter(|_| empty.is_none()) {
             for x in 0..cols {
                 let (xi, yi) = (x as i64, y as i64);
                 for i in [1, 2] {
@@ -722,8 +865,8 @@ impl Arch {
                 }
             }
         }
-        // 分割された縦の長配線と、そこから行に配る LB 配線
-        for seg in &dev.segments {
+        // 分割された縦の長配線と、そこから行に配る LB 配線（空き領域のある DB では nextpnr も作らない）
+        for seg in dev.segments.iter().filter(|_| empty.is_none()) {
             let mut lt = vec![(seg.x, seg.top_row, seg.top_wire.clone()), (seg.x, seg.bottom_row, seg.bottom_wire.clone())];
             for row in seg.min_y..=seg.max_y {
                 lt.push((seg.x, row, format!("LT0{}", 1 + (seg.idx / 4) * 3)));

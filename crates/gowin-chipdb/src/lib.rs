@@ -141,6 +141,15 @@ pub struct Device {
     /// タイル列・行の先頭のビット位置（`fuse_bitmap` の配置）。
     pub row_offset: Vec<usize>,
     pub col_offset: Vec<usize>,
+    /// タイルごとの先頭のビット位置（行, 列）、`[y][x]`。GW5AT-60B のように幅・高さ 0 のタイル（左上の空き領域）が
+    /// あると列ごと・行ごとの表では表せない（`fuse_bitmap_holes`）。
+    pub tile_origin: Vec<Vec<(usize, usize)>>,
+    /// ビットストリーム全体の（行数, 列数）。
+    pub bitmap_size: (usize, usize),
+    /// 空き領域の右端の列（GW5AT-60B の `empty_cell_col`）。
+    pub empty_cell_col: Option<usize>,
+    /// 空き領域の下端の行（`empty_cell_row`）。
+    pub empty_cell_row: Option<usize>,
 }
 
 /// GW5A 系の CLKDIV の BEL（`CLKDIV_{idx}`）。入力 HCLKIN は HCLK の線 `HCLK_MUX_ALPHA{hclk}{idx}` からだけ入る。
@@ -228,10 +237,10 @@ impl Device {
 
     /// ビットストリーム全体の行数・列数。
     pub fn height(&self) -> usize {
-        *self.row_offset.last().unwrap()
+        self.bitmap_size.0
     }
     pub fn width(&self) -> usize {
-        *self.col_offset.last().unwrap()
+        self.bitmap_size.1
     }
 
     /// バンク番号 → バンクのヒューズを持つタイルの (x, y)。`BANKn` という BEL を持つタイルを走査する

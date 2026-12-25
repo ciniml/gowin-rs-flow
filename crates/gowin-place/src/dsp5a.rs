@@ -76,6 +76,10 @@ pub fn pack(d: &mut Design, dev: &Device) -> Result<DspPlan> {
         v
     };
     let n = sites.len();
+    if n == 0 {
+        // GW5AT-60B: Apicula の DB に DSP のタイルの種類（D5A）がなく、gowin_pack も DSP のヒューズを持たない
+        bail!("{} の DSP は未対応（Apicula の DB に DSP のタイルの種類がない）: {}", dev.family, d.cells[cells[0]].name);
+    }
     let mut used = vec![false; n];
     let mut locked = vec![false; n];
     let take = |used: &mut Vec<bool>, what: &str| -> Result<usize> {

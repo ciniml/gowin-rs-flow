@@ -322,6 +322,10 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
         pin_funcs,
         row_offset: Vec::new(),
         col_offset: Vec::new(),
+        tile_origin: Vec::new(),
+        bitmap_size: (0, 0),
+        empty_cell_col: None,
+        empty_cell_row: None,
     };
     let mut ro = vec![0];
     for r in 0..dev.rows() {
@@ -331,9 +335,53 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     for c in 0..dev.cols() {
         co.push(co[c] + dev.tile(c, 0).width);
     }
+    // 空き領域がなければ -1
+    let nonneg = |k: &str| get(top, k).ok().and_then(|v| int(v).ok()).filter(|v| *v >= 0).map(|v| v as usize);
+    let empty_col = nonneg("empty_cell_col");
+    (dev.tile_origin, dev.bitmap_size) = tile_origins(&dev, &ro, &co, empty_col);
+    dev.empty_cell_col = empty_col;
+    dev.empty_cell_row = nonneg("empty_cell_row");
     dev.row_offset = ro;
     dev.col_offset = co;
     Ok(dev)
+}
+
+/// タイルごとの先頭のビット位置。すべてのタイルに幅と高さがあれば行・列の表どおり。幅・高さ 0 のタイルがあれば
+/// Apicula の `GW5AT_60B.get_tilemap_func` と `tile_bitmap_holes` と同じ: 空き領域の列（empty_cell_col とその左）は幅 0・
+/// 高さはその行の右端のタイル、それ以外の空きは 1 行目なら幅も高さも 0、ほかの行では幅は最下行のタイル・高さ 0。
+fn tile_origins(dev: &Device, ro: &[usize], co: &[usize], empty_col: Option<usize>) -> (Vec<Vec<(usize, usize)>>, (usize, usize)) {
+    let (rows, cols) = (dev.rows(), dev.cols());
+    let holes = (0..rows).any(|y| (0..cols).any(|x| dev.tile(x, y).width == 0 || dev.tile(x, y).height == 0));
+    if !holes {
+        let org = (0..rows).map(|y| (0..cols).map(|x| (ro[y], co[x])).collect()).collect();
+        return (org, (ro[rows], co[cols]));
+    }
+    let size = |x: usize, y: usize| -> (usize, usize) {
+        let t = dev.tile(x, y);
+        if t.width != 0 && t.height != 0 {
+            (t.width, t.height)
+        } else if empty_col.is_some_and(|e| x == e || x + 1 == e) {
+            (0, dev.tile(cols - 1, y).height)
+        } else if y == 0 {
+            (0, 0)
+        } else {
+            (dev.tile(x, rows - 1).width, 0)
+        }
+    };
+    let mut org = vec![vec![(0, 0); cols]; rows];
+    let (mut y0, mut width) = (0, 0);
+    for (y, row) in org.iter_mut().enumerate() {
+        let (mut x0, mut h) = (0, 0);
+        for (x, o) in row.iter_mut().enumerate() {
+            *o = (y0, x0);
+            let (w, hh) = size(x, y);
+            x0 += w;
+            h = hh;
+        }
+        width = width.max(x0);
+        y0 += h;
+    }
+    (org, (y0, width))
 }
 
 fn tile(v: &Value) -> Result<Tile> {

@@ -391,7 +391,9 @@ impl PnrModel {
             let h = s.spawn(|| gowin_route::router::RouteModel::new(&arch, Some(&pip)));
             (gowin_place::timing::DelayTable::build(&arch, &pip), h.join().expect("配線の表の計算が止まった"))
         });
-        Ok(PnrModel { db, arch, dm, place_delay, route, io_ff: true, gpio_pins: Vec::new() })
+        // GW5AT-60B: gowin_pack に IO の中の FF（IREG・OREG）がなく、ヒューズを確かめられないので入れない
+        let io_ff = db.dev.family != "GW5AT-60B";
+        Ok(PnrModel { db, arch, dm, place_delay, route, io_ff, gpio_pins: Vec::new() })
     }
 }
 
@@ -839,7 +841,7 @@ fn main() -> Result<()> {
             let device = cfg.device.clone().ok_or_else(|| anyhow::anyhow!("[metadata.gowin] device がない"))?;
             let model = model.ok_or_else(|| anyhow::anyhow!("[metadata.gowin] family がない"))?;
             let mut model = model.join().map_err(|_| anyhow::anyhow!("デバイスの表の読み込みが止まった"))??;
-            model.io_ff = !no_io_ff;
+            model.io_ff &= !no_io_ff;
             model.gpio_pins = cfg.gpio_pins.clone();
             let model = model;
             lap("デバイスの表の残り", &mut laps);

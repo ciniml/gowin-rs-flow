@@ -82,8 +82,15 @@ pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
             let out = c["port_directions"][port.as_str()].as_str() == Some("output");
             for (pname, n) in bits_of(port) {
                 let Some(pin) = crate::bel_pin(typ, &pname) else { continue };
-                let node = ab.pin(pin).ok_or_else(|| anyhow!("{belname} にピン {pin} がない"))?;
+                // つながっていないポートと出力は、BEL にピンがなくてもよい（GW5AT-60B の PLL には MDRDO0〜3 がない。
+                // ラッパーは使わない出力にもネットをつなぐ。行き先があれば、出元のないネットとして配線で止まる）
                 let Some(n) = n else { continue };
+                let Some(node) = ab.pin(pin) else {
+                    if out {
+                        continue;
+                    }
+                    bail!("{belname} にピン {pin} がない");
+                };
                 let bsram_clk = matches!(typ, "SP" | "SDP" | "DP" | "ROM") && matches!(port.as_str(), "CLK" | "CLKA" | "CLKB");
                 let ssram_clk = typ.starts_with("RAM16SDP") && port == "CLK";
                 let iol_clk = crate::is_iologic(typ) && matches!(port.as_str(), "FCLK" | "PCLK" | "CLK");

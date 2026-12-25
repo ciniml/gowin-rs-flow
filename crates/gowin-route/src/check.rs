@@ -58,12 +58,14 @@ pub fn check_routing(arch: &Arch, json: &Value) -> Result<Report> {
             for (i, b) in bits.iter().enumerate() {
                 let pname = crate::port_bit_name(port, bits.len(), i);
                 let Some(pin) = crate::bel_pin(typ, &pname) else { continue };
-                let Some(node) = ab.pin(pin) else {
-                    rep.errors.push(format!("{bel} にピン {pin} がない"));
-                    continue;
-                };
                 let Some(b) = b.as_i64() else { continue };
                 let Some(net) = bit_net.get(&b) else { continue };
+                let Some(node) = ab.pin(pin) else {
+                    if !out {
+                        rep.errors.push(format!("{bel} にピン {pin} がない"));
+                    }
+                    continue;
+                };
                 let e = pins.entry(net.clone()).or_default();
                 if out { e.0.push((format!("{cname}.{pname}"), node)) } else { e.1.push((format!("{cname}.{pname}"), node)) }
             }

@@ -523,6 +523,14 @@ fn place_clkdiv(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<
     if !has_io && !has_div {
         return Ok(());
     }
+    if dev.hclk_pips.is_empty() {
+        // GW5AT-60B: Apicula の DB に HCLK と CLKDIV がない
+        let c = d.cells.iter().find(|c| !c.dead && (c.typ == "CLKDIV" || ((is_out(&c.typ) || is_in(&c.typ)) && c.port("FCLK").is_some())));
+        if let Some(c) = c {
+            bail!("{} の HCLK・CLKDIV は未対応（Apicula の DB にない）: {}（{}）", dev.family, c.name, c.typ);
+        }
+        return Ok(());
+    }
     let mut node_of: HashMap<(u32, u32, String), usize> = HashMap::new();
     for (i, (_, ws)) in dev.nodes.iter().enumerate() {
         for w in ws {

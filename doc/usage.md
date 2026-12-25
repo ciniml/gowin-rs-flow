@@ -136,7 +136,7 @@ The other subcommands (`front`, `synth`, `pnr`, `sta`, `pack`, `check-route`) ru
 - the path with the most LUT levels.
 
 No pins are assigned, so any module can be the top (`--top`); its ports are then left unconstrained. The device only
-needs to be in Apicula's database; GW5AT-60B works here although `build` cannot yet write its bitstream.
+needs to be in Apicula's database.
 
 | Option | Meaning |
 |---|---|
@@ -168,5 +168,5 @@ multiplexers faster (up to 1.7 times), because their wires get longer in placeme
 
 ## Known limitations
 
-- Families: GW1N-9C, GW2A-18/18C and GW1NS-4, and no PLLVR (GW1NS-4). GW5A-25A: `build` for LUTs, FFs, ALUs, IO, BSRAM, PLLA, OSCA, IO logic and CLKDIV, and DSP blocks (instantiated, or inferred from `*` only), with FFs next to pads put into the IO blocks as on the other families (GW5A has no GW_JTAG), and STA does not time the IO logic or DSP (no data in the DB); `pack` also takes a netlist routed by nextpnr. Its input-only banks get the BANK_VCCIO of their IO standard as on the other families, where gowin_pack uses 1.2 V.
+- Families: GW1N-9C, GW2A-18/18C and GW1NS-4, and no PLLVR (GW1NS-4). GW5A-25A: `build` for LUTs, FFs, ALUs, IO, BSRAM, PLLA, OSCA, IO logic and CLKDIV, and DSP blocks (instantiated, or inferred from `*` only), with FFs next to pads put into the IO blocks as on the other families (GW5A has no GW_JTAG), and STA does not time the IO logic or DSP (no data in the DB); `pack` also takes a netlist routed by nextpnr. Its input-only banks get the BANK_VCCIO of their IO standard as on the other families, where gowin_pack uses 1.2 V. GW5AT-60B: `build` for LUTs, FFs, ALUs, IO, BSRAM, SSRAM, PLLA and OSCA, without FFs in the IO blocks; Apicula's database has no DSP, HCLK or CLKDIV for it, so multiplications are built from LUTs, and DSP blocks, CLKDIV and IO logic that needs HCLK stop with an error; the input-only banks are handled as on GW5A-25A.
 - SDC: only `create_clock` (and `set_clock_groups`, which changes nothing). Paths between different clocks are never checked, even between related clocks such as two outputs of one PLL.

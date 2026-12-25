@@ -35,14 +35,14 @@ pub struct Fuses {
 
 impl Fuses {
     fn set(&mut self, db: &ChipDb, x: usize, y: usize, coords: impl IntoIterator<Item = Coord>) {
-        let (r0, c0) = (db.dev.row_offset[y], db.dev.col_offset[x]);
+        let (r0, c0) = db.dev.tile_origin[y][x];
         for (r, c) in coords {
             self.bits[r0 + r as usize][c0 + c as usize] = 1;
         }
     }
 
     fn clear(&mut self, db: &ChipDb, x: usize, y: usize, coords: impl IntoIterator<Item = Coord>) {
-        let (r0, c0) = (db.dev.row_offset[y], db.dev.col_offset[x]);
+        let (r0, c0) = db.dev.tile_origin[y][x];
         for (r, c) in coords {
             self.bits[r0 + r as usize][c0 + c as usize] = 0;
         }
@@ -161,7 +161,12 @@ const GW2A_CFG_TTYPES: &[u32] = &[1, 51];
 const GW5A_GSR_TTYPES: &[u32] = &[49, 83];
 const GW5A_CFG_TTYPES: &[u32] = &[49, 51];
 
-/// GW5A 系の IO の既定値（`GW5A.__init__`）。
+/// GW5AT-60B の値（`GW5AT_60B` クラス）。
+pub(crate) const GW5AT_60B: &str = "GW5AT-60B";
+const GW5AT_60B_GSR_TTYPES: &[u32] = &[49];
+const GW5AT_60B_CFG_TTYPES: &[u32] = &[48, 49];
+
+/// GW5A 系の IO の既定値（`GW5A.__init__`）。GW5AT-60B は出力の SLEWRATE だけが SLOW（`GW5AT_60B.__init__`）。
 const GW5A_DEFAULT_IBUF_ATTRS: &[(&str, &str)] = &[
     ("PADDI", "PADDI"), ("HYSTERESIS", "NONE"), ("PULLMODE", "UP"), ("SLEWRATE", "SLOW"),
     ("DRIVE", "0"), ("CLAMP", "OFF"), ("OPENDRAIN", "OFF"), ("DIFFRESISTOR", "OFF"),
@@ -202,10 +207,10 @@ impl Series {
             Ok(Series::Gw1n)
         } else if family.starts_with("GW2A") {
             Ok(Series::Gw2a)
-        } else if family == "GW5A-25A" {
+        } else if family == "GW5A-25A" || family == GW5AT_60B {
             Ok(Series::Gw5a)
         } else {
-            bail!("今は GW1N 系、GW2A 系、GW5A-25A だけに対応（{family}）")
+            bail!("今は GW1N 系、GW2A 系、GW5A-25A、GW5AT-60B だけに対応（{family}）")
         }
     }
 
@@ -469,6 +474,9 @@ pub fn pack(db: &ChipDb, pnr: &PnrNetlist) -> Result<Fuses> {
         p.place(c, &pnr.cells).map_err(|e| e.context(format!("セル {}（{}）", c.name, c.typ)))?;
     }
     p.final_fuses(&pnr.gpio_pins)?;
+    if db.dev.family == GW5AT_60B {
+        p.gw5at60_segment_isolation(&pnr.pips)?;
+    }
     let mut init: Vec<&PlacedCell> = pnr.cells.iter().filter(|c| bsram::is_bsram(&c.typ) && bsram::has_init(c)).collect();
     if !init.is_empty() {
         init.sort_by_key(|c| (c.x, c.y));
@@ -483,6 +491,66 @@ pub fn pack(db: &ChipDb, pnr: &PnrNetlist) -> Result<Fuses> {
 }
 
 impl Packer<'_> {
+    /// GW5AT-60B: 使っていないセグメント（LT の線）の端を絶縁する（`GW5AT_60B.get_work_in_progress_fuses`）。
+    /// nextpnr はこのデバイスでセグメントを使わないので、gowin_pack はいつも全部を絶縁する。使ったかどうかは
+    /// `collect_segment_wires` と同じく、PIP の行き先がセグメントの上端・下端の線であることで見る。
+    fn gw5at60_segment_isolation(&mut self, pips: &[Pip]) -> Result<()> {
+        let db = self.db;
+        let (cols, ex) = (db.dev.cols(), db.dev.empty_cell_col.unwrap_or(usize::MAX));
+        let mut top_of: HashMap<(usize, usize, &str), (usize, usize, &str)> = HashMap::new();
+        for sg in &db.dev.segments {
+            let top = (sg.x, sg.top_row, sg.top_wire.as_str());
+            top_of.insert(top, top);
+            top_of.insert((sg.x, sg.bottom_row, sg.bottom_wire.as_str()), top);
+        }
+        let used: HashSet<(usize, usize, &str)> = pips
+            .iter()
+            .filter(|p| p.dest.starts_with("LT"))
+            .filter_map(|p| top_of.get(&(p.x, p.y, p.dest.as_str())).copied())
+            .collect();
+        let mut wires: Vec<(usize, usize, &str)> = Vec::new();
+        // 全長のスパイン
+        for y in [37, 46, 55, 64] {
+            for x in (0..cols).filter(|&x| x != ex) {
+                wires.extend([(x, y, "LT00"), (x, y, "LT10")]);
+            }
+        }
+        for x in (0..cols).filter(|&x| x != ex) {
+            wires.extend([(x, 73, "LT02"), (x, 73, "LT13")]);
+        }
+        // 半分のスパイン
+        for x in 0..ex.min(cols) {
+            wires.extend([(x, 28, "LT02"), (x, 28, "LT13")]);
+        }
+        for x in ex.min(cols)..cols {
+            wires.extend([(x, 0, "LT02"), (x, 0, "LT13")]);
+        }
+        for y in [27, 18, 9] {
+            for x in ex.min(cols)..cols {
+                wires.extend([(x, y, "LT00"), (x, y, "LT10")]);
+            }
+        }
+        for (x, y, w) in wires {
+            if used.contains(&(x, y, w)) {
+                continue;
+            }
+            let e = db.dev.tile(x, y).alonenode_6.get(w).ok_or_else(|| anyhow!("X{x}Y{y}/{w} が alonenode_6 にない"))?;
+            if e.len() != 1 {
+                bail!("X{x}Y{y}/{w} の alonenode_6 が 1 行でない");
+            }
+            self.fuses.set(db, x, y, e[0].1.iter().copied());
+        }
+        Ok(())
+    }
+
+    fn gsr_ttypes(&self) -> &'static [u32] {
+        if self.db.dev.family == GW5AT_60B { GW5AT_60B_GSR_TTYPES } else { self.series.gsr_ttypes() }
+    }
+
+    fn cfg_ttypes(&self) -> &'static [u32] {
+        if self.db.dev.family == GW5AT_60B { GW5AT_60B_CFG_TTYPES } else { self.series.cfg_ttypes() }
+    }
+
     fn route(&mut self, pips: &[Pip], isolate: &[(usize, usize, String)]) -> Result<()> {
         let db = self.db;
         // 長配線（LW）のスパインのビットは 0 でつながる。使わないものは 1（公式ツールと同じ）
@@ -570,13 +638,16 @@ impl Packer<'_> {
             }
             return;
         }
-        // スパインを初めて使うときは、有効にするヒューズも立てる（スパインの番号はワイヤの番号と同じ）
+        // スパインを初めて使うときは、有効にするヒューズも立てる（スパインの番号はワイヤの番号と同じ）。
+        // GW5AT-60B は PCLK0〜9 で、表は `5A_60_PCLK_ENABLE_{n}`（`GW5AT_60B.get_set_spine_enable_table`）
+        let (prefix, table) = if db.dev.family == GW5AT_60B { ("PCLK", "5A_60_PCLK_ENABLE") } else { ("SPINE", "5A_PCLK_ENABLE") };
         let enable = pip
             .dest
-            .strip_prefix("SPINE")
+            .strip_prefix(prefix)
+            .filter(|n| prefix != "PCLK" || n.len() == 1)
             .and_then(|n| n.parse::<u32>().ok())
             .filter(|_| used_spines.insert(pip.dest.clone()))
-            .map(|n| format!("5A_PCLK_ENABLE_{n:02}"));
+            .map(|n| format!("{table}_{n:02}"));
         for x in 0..db.dev.cols() {
             for y in 0..db.dev.rows() {
                 if let Some(bits) = db.dev.tile(x, y).clock_pips.get(&pip.dest).and_then(|m| m.get(&pip.src)) {
@@ -993,11 +1064,11 @@ impl Packer<'_> {
         for x in 0..db.dev.cols() {
             for y in 0..db.dev.rows() {
                 let ttyp = db.dev.ttyp(x, y);
-                if self.series.gsr_ttypes().contains(&ttyp) {
+                if self.gsr_ttypes().contains(&ttyp) {
                     let b = db.shortval_fuses(ttyp, &gsr_av, "GSR")?;
                     self.fuses.set(db, x, y, b);
                 }
-                if self.series.cfg_ttypes().contains(&ttyp) {
+                if self.cfg_ttypes().contains(&ttyp) {
                     let b = db.shortval_fuses(ttyp, &cfg_av, "CFG")?;
                     self.fuses.set(db, x, y, b);
                 }
@@ -1214,6 +1285,7 @@ impl Packer<'_> {
                 for &&(a, v) in &defaults {
                     // GW1N の出力の SLEWRATE は、Gowin の公式ツールでは指定しても無視される（NOTE CT1146 "ignore SlewRate
                     // setting"。ヒューズは FAST のまま）
+                    let v = if a == "SLEWRATE" && self.db.dev.family == GW5AT_60B { "SLOW" } else { v };
                     let ignore = bel.is_output && a == "SLEWRATE";
                     let v = if ignore { v } else { bel.attrs.get(a).filter(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or(v) };
                     // OEN が GND（いつも出す）の TBUF は、公式ツールでは OBUF と同じく ODMUX_1 = 1（gowin_pack は UNKNOWN）
@@ -1275,7 +1347,7 @@ impl Packer<'_> {
         for x in 0..db.dev.cols() {
             for y in 0..db.dev.rows() {
                 let ttyp = db.dev.ttyp(x, y);
-                if self.series.cfg_ttypes().contains(&ttyp) {
+                if self.cfg_ttypes().contains(&ttyp) {
                     let b = db.shortval_fuses(ttyp, &av, "CFG")?;
                     self.fuses.set(db, x, y, b);
                 }
