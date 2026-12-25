@@ -706,6 +706,7 @@ dependencies = [
  "lzma-rs",
  "regex",
  "rmpv",
+ "serde_json",
 ]
 
 [[package]]

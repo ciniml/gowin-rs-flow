@@ -12,3 +12,4 @@ anyhow.workspace = true
 rmpv.workspace = true
 lzma-rs.workspace = true
 regex.workspace = true
+serde_json.workspace = true

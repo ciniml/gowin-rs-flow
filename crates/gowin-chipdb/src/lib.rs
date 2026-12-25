@@ -13,6 +13,7 @@ pub mod arch;
 pub mod fasthash;
 pub mod lw;
 mod attrids;
+mod aux;
 mod msgpack;
 
 use std::collections::{HashMap, HashSet};

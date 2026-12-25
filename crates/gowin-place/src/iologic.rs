@@ -299,12 +299,24 @@ fn place_clkdiv_5a(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Resu
             .map(|(h, _)| *h)
             .or_else(|| drivers[hin].as_ref().and_then(|(dc, _)| side_of(d, *dc)))
             .unwrap_or(0);
-        let Some(b) = dev
-            .clkdiv5a
-            .iter()
-            .filter(|b| b.hclk == side)
-            .find(|b| !taken.contains(&(b.row, b.col, b.idx)) && !taken.contains(&(b.row, b.col, b.idx ^ 1)))
-        else {
+        // HCLKIN の源（パッドのバッファなど）から HCLK の配線だけで届く CLKDIV を優先する（GW5AT-60B の GCLK のピンは
+        // HCLK の 4 本のうち 1 本にしか入らない）。届くものがなければ、空いている最初のもの
+        let reach = drivers[hin].as_ref().and_then(|(dc, port)| {
+            let (x, y, bel) = d.cells[*dc].bel.clone()?;
+            let w = dev.tile(x, y).bels.get(&bel)?.portmap.get(port)?.clone();
+            Some(hclk_reach(dev, (y as u32, x as u32, w)))
+        });
+        let free = |b: &&gowin_chipdb::Clkdiv5a| {
+            b.hclk == side && !taken.contains(&(b.row, b.col, b.idx)) && !taken.contains(&(b.row, b.col, b.idx ^ 1))
+        };
+        let reachable = |b: &&gowin_chipdb::Clkdiv5a| {
+            let pin = b.pins.iter().find(|(p, _)| p == "HCLKIN").map(|(_, w)| w.clone());
+            match (&reach, pin) {
+                (Some(r), Some(w)) => r.contains(&(b.row, b.col, w)),
+                _ => false,
+            }
+        };
+        let Some(b) = dev.clkdiv5a.iter().filter(free).find(reachable).or_else(|| dev.clkdiv5a.iter().find(free)) else {
             bail!("{name} を置く CLKDIV が HCLK {side} に空いていない");
         };
         taken.insert((b.row, b.col, b.idx));
@@ -313,6 +325,35 @@ fn place_clkdiv_5a(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Resu
         fixed.push(Fixed { cell: c, x, y });
     }
     Ok(())
+}
+
+/// `start`（行・列・ワイヤ）から、HCLK の PIP（`hclk_pips`）とノードだけをたどって届くワイヤ。
+fn hclk_reach(dev: &Device, start: (u32, u32, String)) -> HashSet<(u32, u32, String)> {
+    let mut node_of: HashMap<(u32, u32, &str), usize> = HashMap::new();
+    for (i, (_, ws)) in dev.nodes.iter().enumerate() {
+        for (r, c, w) in ws {
+            node_of.insert((*r, *c, w.as_str()), i);
+        }
+    }
+    let mut seen: HashSet<(u32, u32, String)> = HashSet::new();
+    let mut stack = vec![start];
+    while let Some(w) = stack.pop() {
+        if !seen.insert(w.clone()) {
+            continue;
+        }
+        let (r, c, name) = &w;
+        if let Some(&i) = node_of.get(&(*r, *c, name.as_str())) {
+            stack.extend(dev.nodes[i].1.iter().filter(|x| !seen.contains(*x)).cloned());
+        }
+        if let Some(t) = dev.hclk_pips.get(&(*r, *c)) {
+            for (dst, srcs) in t {
+                if srcs.contains_key(name.as_str()) {
+                    stack.push((*r, *c, dst.clone()));
+                }
+            }
+        }
+    }
+    seen
 }
 
 /// IO の中に入れた FF の種別の前に付ける名前（`OREG_DFFRE` など）。スライスの FF の処理と混ざらないように種別を変える。

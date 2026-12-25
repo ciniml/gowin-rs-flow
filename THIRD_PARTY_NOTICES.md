@@ -17,6 +17,8 @@ Ported / derived parts (移植した部分):
 - `crates/gowin-chipdb`: reader for Apicula's chip database (`<device>.msgpack.xz`, `attrids.py`)
 - `crates/gowin-bitgen/src/bitstream.rs`: `apycula/bslib.py` (`write_bitstream`)
 - `crates/gowin-sta/src/delay.rs`: use of Apicula's timing tables
+- `scripts/gw5at60b_hclk.py`: the `.fse` reader of `apycula/fse_parser.py` (`read_fse`), and the HCLK wire names and
+  default PIPs of `apycula/chipdb.py` / `wirenames.py` for GW5A-25A
 
 The chip databases themselves are **not** included in this repository. They are read at run time
 from the user's own Apicula installation.

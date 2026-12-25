@@ -6,8 +6,8 @@
 
 - **Chip databases, at run time.** `gowin-chipdb` reads `<family>.msgpack.xz` and `attrids.py` from the
   `apycula` package installed on your machine. The package is found through `APYCULA_DIR`, then
-  `OSS_CAD_SUITE`, then `~/opt/oss-cad-suite*`, then the `python3` on `PATH`. Nothing derived from these
-  databases is stored in this repository.
+  `OSS_CAD_SUITE`, then `~/opt/oss-cad-suite*`, then the `python3` on `PATH`. The databases are not stored
+  in this repository; the one exception is the auxiliary data file described below.
   The tool is tested with Apicula 0.36 (the development build in OSS CAD Suite 2026-11-21, and the PyPI release, which gives the same bitstreams
   for the examples). The database format
   is not a stable interface, so other versions may fail to load.
@@ -37,7 +37,22 @@ This project does not decompile, disassemble or modify vendor software, does not
 files, and does not redistribute vendor software or data files. Findings are recorded as facts (fuse positions,
 timing values) in the source comments.
 
-## Notes for users
+## Auxiliary data
+
+Apicula's database for GW5AT-60B has no HCLK or CLKDIV. This tool adds them from
+`crates/gowin-chipdb/data/gw5at60b_hclk.json`, which is built into the program and merged into the database when
+it is loaded. The file holds the HCLK switch boxes (their PIPs and fuse positions), the wires that join them to the
+GCLK pins, the IO logic and the global clock, the CLKDIV sites and which HCLK each IO uses.
+
+- The PIPs and fuse positions come from the HCLK table (wire table 48) of the vendor's `GW5AT-60B.fse`, the same
+  file Apicula builds its databases from. The table has the same layout as GW5A-25A's, so the wires are named as
+  in Apicula's GW5A-25A database.
+- What the table does not give was measured from the vendor's bitstreams: for each of the 20 GCLK pins and each
+  side, a small design (IDES4 with CLKDIV) went through the vendor tools, and the bitstreams were compared.
+- `scripts/gw5at60b_hclk.py` writes the file again from a GOWIN EDA installation (`--ide` or `GOWIN_IDE`) and
+  Apicula. Its reader of the `.fse` file follows Apicula's `fse_parser`.
+
+
 
 - To use this tool you need Apicula, not GOWIN EDA. Apicula builds its databases from GOWIN EDA's data files;
   see Apicula's documentation for how it does so.

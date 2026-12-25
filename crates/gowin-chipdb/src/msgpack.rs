@@ -351,6 +351,10 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
         d5a.sort();
         dev.tile_types.insert("D5A".to_string(), d5a);
     }
+    // GW5AT-60B: Apicula の DB には HCLK と CLKDIV がない。本ツールの補助データ（data/gw5at60b_hclk.json）を足す
+    if family == "GW5AT-60B" && dev.hclk_pips.is_empty() {
+        crate::aux::merge_gw5at60b_hclk(&mut dev).context("GW5AT-60B の HCLK の補助データ")?;
+    }
     Ok(dev)
 }
 
