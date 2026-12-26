@@ -548,6 +548,11 @@ fn pnr(
                 "effort" => opts.effort = v,
                 "t0_scale" => opts.t0_scale = v,
                 "io_ff" => opts.io_ff = v > 0.0,
+                "global" => opts.global = Some(v > 0.0),
+                "global_t0" => opts.global_t0 = v,
+                "global_rlim" => opts.global_rlim = v,
+                "density" => opts.global_opts.density = v,
+                "global_iters" => opts.global_opts.iters = v as usize,
                 _ => anyhow::bail!("GOWIN_PLACE_OPTS: 知らない設定 {k}"),
             }
         }

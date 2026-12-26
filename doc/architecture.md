@@ -56,7 +56,9 @@ These exchange points are how each stage was checked against the existing open-s
 ## Place and route
 
 - Placement is simulated annealing over packed units, with the cost being the half-perimeter wire length.
-  The temperature schedule follows VPR.
+  The temperature schedule follows VPR. Designs of 3000 units or more first get a global placement (quadratic wire length
+  with recursive bisection spreading, close to SimPL), are legalized onto the nearest free sites, and are then annealed
+  from a low temperature over a small range. Without it, large designs ended up spread thinly over the whole chip.
 - Routing is PathFinder over the routing graph built from Apicula's database. Clocks go on the global network.
   Some high-fanout control nets go on long wires.
 - Several seeds are placed and routed in parallel, and the result with the best timing is kept.

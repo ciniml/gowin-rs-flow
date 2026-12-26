@@ -16,6 +16,9 @@ use crate::timing::{DelayTable, build_graph};
 use gowin_sta::delay::{Delay, DelayModel};
 use gowin_sta::graph::TimingGraph;
 
+mod global;
+pub use global::GlobalOptions;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Occ {
     Free,
@@ -82,6 +85,12 @@ pub struct PlaceOptions {
     pub cooling: f64,
     /// 出力のパッドだけを駆動する FF・入力のパッドの値をそのまま取り込む FF を IO の中に入れる（公式ツールの既定と同じ）。
     pub io_ff: bool,
+    /// 焼きなましの前に大域配置をする（[`global`]）。None なら単位数が [`GLOBAL_UNITS`] 以上のとき。
+    pub global: Option<bool>,
+    pub global_opts: GlobalOptions,
+    /// 大域配置をしたときの焼きなましの初期温度の係数（`t0_scale` の代わり）と、探索範囲の初期値（デバイスの大きさに対する割合）。
+    pub global_t0: f64,
+    pub global_rlim: f64,
     /// 普通の IO に使う兼用ピンの種類（`SSPI`・`MSPI`・`READY`・`DONE`・`JTAG`。公式ツールの use_sspi_as_gpio など）。
     pub gpio_pins: Vec<String>,
 }
@@ -108,6 +117,10 @@ impl Default for PlaceOptions {
             wide: None,
             t0_scale: 20.0,
             io_ff: true,
+            global: None,
+            global_opts: GlobalOptions::default(),
+            global_t0: 0.5,
+            global_rlim: 0.15,
             gpio_pins: Vec::new(),
             cooling: 3.0,
         }
@@ -325,6 +338,8 @@ const MEDIAN_SHARE: f64 = 0.8;
 const SCALE_UNITS: f64 = 6000.0;
 /// これより単位の多い設計では広い探索にする。
 const WIDE_UNITS: usize = 12_000;
+/// 大域配置をする単位数（小さな設計は焼きなましだけで寄り集まる）。
+const GLOBAL_UNITS: usize = 3000;
 
 /// 数の表の 0 でない最初と最後の添字。
 fn span(h: &[u32]) -> (u32, u32) {
@@ -929,6 +944,9 @@ impl Placer<'_> {
             for k in 0..self.p.chains[i].alus.len() {
                 put((x + k / 6, y, k % 6), Occ::Chain(i))?;
             }
+            if !self.chain_ff_ok(i, x, y) {
+                bail!("配置の誤り: ALU チェーン {i} の FF を GSR のスライスに置いた（({x}, {y})）");
+            }
         }
         for (i, &l) in self.wide_loc.iter().enumerate() {
             for s in self.wide_slots(i, l) {
@@ -938,9 +956,6 @@ impl Placer<'_> {
         for (i, &(x, y)) in self.ssram_loc.iter().enumerate() {
             for z in 0..8 {
                 put((x, y, z), Occ::Ssram(i))?;
-            }
-            if !self.chain_ff_ok(i, x, y) {
-                bail!("配置の誤り: ALU チェーン {i} の FF を GSR のスライスに置いた（({x}, {y})）");
             }
         }
         if occ != self.occ {
@@ -1387,15 +1402,17 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
             return Err(NoRoom { lcs: p.lcs.len(), pass, free: usable }.into());
         }
     }
+    let nunits = p.lcs.len() + p.chains.len() + p.wides.len() + p.ssrams.len() + pl.dsp_movable.len();
+    let global = opts.global.unwrap_or(nunits >= GLOBAL_UNITS) && global::place(&mut pl, opts.seed, &opts.global_opts);
     pl.net_cost = (0..pl.d.nets.len()).map(|n| pl.compute_net(n)).collect();
     pl.init_big_nets();
     pl.init_flat();
 
     // 焼きなまし
-    let nunits = p.lcs.len() + p.chains.len() + p.wides.len() + p.ssrams.len() + pl.dsp_movable.len();
     if nunits > 0 {
         let mut rng = Rng(opts.seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
-        let mut rlim = cols.max(rows) as f64;
+        // 大域配置のあとは、配置を壊さないように狭い範囲・低い温度から
+        let mut rlim = if global { (cols.max(rows) as f64 * opts.global_rlim).max(3.0) } else { cols.max(rows) as f64 };
         let wide = opts.wide.unwrap_or(nunits > WIDE_UNITS || opts.effort > 1.0);
         pl.median = if wide { MEDIAN_SHARE } else { 0.0 };
         // 広い探索が要るほど大きな設計では、試行を減らすと配線できなくなる
@@ -1414,7 +1431,7 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
             }
             let m = deltas.iter().sum::<f64>() / deltas.len().max(1) as f64;
             let v = deltas.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / deltas.len().max(1) as f64;
-            opts.t0_scale * v.sqrt().max(0.1)
+            (if global { opts.global_t0 } else { opts.t0_scale }) * v.sqrt().max(0.1)
         };
         let rmax = cols.max(rows) as f64;
         let t0 = std::time::Instant::now();
