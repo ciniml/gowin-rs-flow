@@ -263,24 +263,24 @@ fn cell_timings(val: &dyn Fn(&str, &str) -> Option<Delay>) -> Result<HashMap<Str
     // IO ロジックのシリアライザ・デシリアライザ（Apicula の timing の iddroddr）。ファブリックとのあいだは PCLK
     // （ODDR・IDDR は CLK）で受け渡す: 出力側は D・TX を PCLK の立ち上がりで取り込み（clk_oposs・clk_oposh）、
     // 入力側は Q を PCLK から出す（iclk_q0）。FCLK 側（パッドまで）は IO の中なので見ない
+    // GW5A の DB には iddroddr の表がない。そのときはスライスの FF の値で近似する（解析しないと、ファブリックから
+    // OSER10 などへの経路が見えず、配置で遠くに置かれてビット誤りになる。Primer 25K の DisplayPort で起きた）
+    let has_io = val("iddroddr", "clk_oposs").is_some();
+    let io = |name: &str, dff: &str| -> Result<Delay> { if has_io { get("iddroddr", name) } else { get("dff", dff) } };
     let oser = |clk: &str, ins: &[String]| -> Result<CellTiming> {
         let mut c = CellTiming { clocks: vec![clk.to_string()], ..Default::default() };
         for p in ins {
-            c.setup_hold.push((p.clone(), clk.to_string(), Edge::Pos, get("iddroddr", "clk_oposs")?.max, get("iddroddr", "clk_oposh")?.max));
+            c.setup_hold.push((p.clone(), clk.to_string(), Edge::Pos, io("clk_oposs", "di_clksetpos")?.max, io("clk_oposh", "di_clkholdpos")?.max));
         }
         Ok(c)
     };
     let ides = |clk: &str, outs: &[String]| -> Result<CellTiming> {
         let mut c = CellTiming { clocks: vec![clk.to_string()], ..Default::default() };
         for p in outs {
-            c.clk_to_q.push((p.clone(), clk.to_string(), Edge::Pos, get("iddroddr", "iclk_q0")?));
+            c.clk_to_q.push((p.clone(), clk.to_string(), Edge::Pos, io("iclk_q0", "clk_qpos")?));
         }
         Ok(c)
     };
-    // GW5A の DB には iddroddr の表がない。そのときは IO ロジックを解析しない（nextpnr と同じ）
-    if val("iddroddr", "clk_oposs").is_none() {
-        return Ok(cells);
-    }
     let names = |pfx: &str, r: std::ops::Range<usize>| -> Vec<String> { r.map(|i| format!("{pfx}{i}")).collect() };
     for (typ, n, tx) in [("OSER4", 4, 2), ("OSER8", 8, 4), ("OSER10", 10, 0), ("OVIDEO", 7, 0)] {
         let mut ins = names("D", 0..n);
