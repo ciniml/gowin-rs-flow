@@ -38,6 +38,9 @@ const BSRAM_BITS: usize = 16384;
 
 pub fn map_memories(d: &mut Design, opts: &SynthOptions) -> Result<(), String> {
     drop_unused_reads(d);
+    if push_ffs_through_muxes(d) {
+        wir::clean::clean(d);
+    }
     absorb_read_ffs(d);
     absorb_read_addr(d, opts);
     wir::clean::clean(d);
@@ -166,6 +169,113 @@ fn use_counts(d: &Design) -> HashMap<Net, usize> {
 
 /// 非同期読み出しのデータ全体をそのまま D に受ける FF（ほかに使われていないもの）を読み出しポートに取り込む。
 /// FF のリセットは値がすべて 0 のときだけ取り込む（BSRAM の出力のリセットは 0 にする）。
+/// FF の D がマルチプレクサの木で、葉に非同期読み出しのメモリの値があれば（CPU のバスの `ibus ? rom[a] : dbus ? ram[a] : 0` など）、
+/// FF を葉と選択の側へ移す: 葉（メモリの値・ほかの値）と選択の信号をそれぞれ同じクロック・CE・リセットの FF で取り、
+/// その後ろで選ぶ。メモリの値の FF は [`absorb_read_ffs`] で BSRAM の読み出しのレジスタになる。
+/// リセットの値は 0 だけ（取った値がみな 0 になり、選択によらず 0。定数の葉も 0 だけ）。初期値は 0 か不定。
+/// 戻り値: 変えたか。
+pub fn push_ffs_through_muxes(d: &mut Design) -> bool {
+    let uses = use_counts(d);
+    // 非同期読み出しの値（語ごと）
+    let mut reads: std::collections::HashSet<Value> = std::collections::HashSet::new();
+    for (i, c) in d.cells.iter().enumerate() {
+        let CellKind::Mem(m) = &c.kind else { continue };
+        let out = d.output(CellId(i as u32));
+        for (k, r) in m.reads.iter().enumerate() {
+            if r.clk.is_none() && m.width > 0 {
+                reads.insert(out.slice(k * m.width, m.width));
+            }
+        }
+    }
+    if reads.is_empty() {
+        return false;
+    }
+    // 木の葉と選択を集める（各節はこの木だけで使うこと）
+    enum Node {
+        Leaf(Value),
+        Mux(Net, Box<Node>, Box<Node>),
+    }
+    fn walk(d: &Design, v: &Value, uses: &HashMap<Net, usize>, root: bool, depth: usize) -> Option<Node> {
+        if let Some(Net::Cell(c, 0)) = v.iter().next().copied()
+            && depth < 8
+            && let CellKind::Mux { sel, f, t } = &d.cells[c.index()].kind
+            && *v == d.output(c)
+            && (root || v.iter().all(|n| uses.get(n).copied().unwrap_or(0) == 1))
+        {
+            let f = walk(d, f, uses, false, depth + 1)?;
+            let t = walk(d, t, uses, false, depth + 1)?;
+            return Some(Node::Mux(*sel, Box::new(f), Box::new(t)));
+        }
+        Some(Node::Leaf(v.clone()))
+    }
+    fn leaves<'a>(n: &'a Node, out: &mut Vec<&'a Value>) {
+        match n {
+            Node::Leaf(v) => out.push(v),
+            Node::Mux(_, f, t) => {
+                leaves(f, out);
+                leaves(t, out);
+            }
+        }
+    }
+    let mut plans = Vec::new();
+    for (i, c) in d.cells.iter().enumerate() {
+        let CellKind::Dff(ff) = &c.kind else { continue };
+        if ff.reset.as_ref().is_some_and(|r| r.value.iter().any(|b| *b)) || ff.init.as_ref().is_some_and(|v| v.iter().any(|b| *b)) {
+            continue;
+        }
+        let Some(tree @ Node::Mux(..)) = walk(d, &ff.d, &uses, true, 0) else { continue };
+        let mut ls = Vec::new();
+        leaves(&tree, &mut ls);
+        let mut has_read = false;
+        let mut ok = true;
+        for l in &ls {
+            if reads.contains(*l) {
+                has_read = true;
+                ok &= l.iter().all(|n| uses.get(n).copied().unwrap_or(0) == 1);
+            } else if l.iter().any(|n| matches!(n, Net::One)) {
+                ok = false;
+            }
+        }
+        if has_read && ok {
+            plans.push((CellId(i as u32), ff.clone(), tree));
+        }
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    let mut replace: HashMap<Net, Net> = HashMap::new();
+    for (id, ff, tree) in plans {
+        let reg = |d: &mut Design, v: Value| -> Value {
+            if v.iter().all(|n| *n == Net::Zero) {
+                return v;
+            }
+            let w = v.width();
+            let init = ff.init.as_ref().map(|_| vec![false; w]);
+            let reset = ff.reset.clone().map(|r| FfReset { value: vec![false; w], ..r });
+            let nf = FlipFlop { clk: ff.clk, posedge: ff.posedge, d: v, ce: ff.ce, reset, init };
+            d.add_value(CellKind::Dff(nf))
+        };
+        fn build(d: &mut Design, n: &Node, reg: &dyn Fn(&mut Design, Value) -> Value) -> Value {
+            match n {
+                Node::Leaf(v) => reg(d, v.clone()),
+                Node::Mux(s, f, t) => {
+                    let f = build(d, f, reg);
+                    let t = build(d, t, reg);
+                    let s = reg(d, Value::from(*s)).bit(0);
+                    d.add_value(CellKind::Mux { sel: s, f, t })
+                }
+            }
+        }
+        let nv = build(d, &tree, &reg);
+        log::debug!("FF {} をマルチプレクサの前へ移す（メモリの読み出しのレジスタにする）", d.cells[id.index()].name.clone().unwrap_or_default());
+        for (a, b) in d.output(id).iter().zip(nv.iter()) {
+            replace.insert(*a, *b);
+        }
+    }
+    d.map_all_nets(|x| *replace.get(&x).unwrap_or(&x));
+    true
+}
+
 pub fn absorb_read_ffs(d: &mut Design) {
     let uses = use_counts(d);
     // D の値 → FF
