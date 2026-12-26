@@ -194,6 +194,35 @@ const GW5A_DEFAULT_IOBUF_ATTRS: &[(&str, &str)] = &[
     ("PULL_STRENGTH", "MEDIUM"), ("IOB_UNKNOWN51", "TRIMUX"),
 ];
 
+/// GW5A-25A の公式ツールの IO の既定値（`GW5A_DEFAULT_*` との違い。最小の回路とディスプレイポートの回路で、全ピンのヒューズを
+/// 公式ツールと比べた）。入力は DRIVE・OPENDRAIN なし、HYSTERESIS=ON、PULLMODE=NONE。出力は PULLMODE=NONE で SLEWRATE なし。
+const GW5A_25A_DEFAULT_IBUF_ATTRS: &[(&str, &str)] = &[
+    ("PADDI", "PADDI"), ("HYSTERESIS", "ON"), ("PULLMODE", "NONE"), ("SLEWRATE", "SLOW"),
+    ("CLAMP", "OFF"), ("DIFFRESISTOR", "OFF"), ("VREF", "OFF"), ("LVDS_OUT", "OFF"), ("PULL_STRENGTH", "MEDIUM"),
+];
+const GW5A_25A_DEFAULT_OBUF_ATTRS: &[(&str, &str)] = &[
+    ("ODMUX_1", "1"), ("PULLMODE", "NONE"),
+    ("DRIVE", "8"), ("HYSTERESIS", "NONE"), ("CLAMP", "OFF"),
+    ("SINGLERESISTOR", "OFF"), ("LVDS_OUT", "OFF"), ("DDR_DYNTERM", "NA"),
+    ("TO", "INV"), ("OPENDRAIN", "OFF"), ("PULL_STRENGTH", "MEDIUM"), ("IOB_UNKNOWN51", "TRIMUX"),
+];
+const GW5A_25A_DEFAULT_TBUF_ATTRS: &[(&str, &str)] = &[
+    ("ODMUX_1", "UNKNOWN"), ("PULLMODE", "NONE"),
+    ("DRIVE", "8"), ("HYSTERESIS", "NONE"), ("CLAMP", "OFF"),
+    ("SINGLERESISTOR", "OFF"), ("LVDS_OUT", "OFF"), ("DDR_DYNTERM", "NA"),
+    ("TO", "INV"), ("PERSISTENT", "OFF"), ("ODMUX", "TRIMUX"), ("OPENDRAIN", "OFF"),
+    ("PULL_STRENGTH", "MEDIUM"), ("IOB_UNKNOWN51", "TRIMUX"),
+];
+const GW5A_25A_DEFAULT_IOBUF_ATTRS: &[(&str, &str)] = &[
+    ("PULLMODE", "NONE"),
+    ("DRIVE", "8"), ("HYSTERESIS", "NONE"), ("CLAMP", "OFF"), ("DIFFRESISTOR", "OFF"),
+    ("SINGLERESISTOR", "OFF"), ("LVDS_OUT", "OFF"), ("DDR_DYNTERM", "NA"),
+    ("PERSISTENT", "OFF"), ("ODMUX", "TRIMUX"), ("PADDI", "PADDI"), ("OPENDRAIN", "OFF"),
+    ("PULL_STRENGTH", "MEDIUM"), ("IOB_UNKNOWN51", "TRIMUX"),
+];
+/// GW5A-25A の、IO 規格を指定しない IO の規格（公式ツールと同じ）。
+const GW5A_25A_DEFAULT_IO_TYPE: &str = "LVCMOS33";
+
 /// ファミリ（GW1N 系・GW2A 系）で違うところ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Series {
@@ -258,7 +287,24 @@ impl Series {
 fn locked_3v3_banks(partno: &str) -> &'static [i64] {
     if partno.starts_with("GW2AR-") { &[2, 3, 6, 7] } else { &[] }
 }
+/// VCCIO を共有するバンク。GW5A-25A の MBGA121N はバンク 0・1 と 6・7（公式ツールで、片方のバンクに LVDS25 だけを置くと、
+/// IO のないもう片方も 2.5 V になる。片方に LVCMOS33 があれば両方 3.3 V）。
+fn shared_vccio_banks(partno: &str) -> &'static [&'static [i64]] {
+    if partno.starts_with("GW5A-") && partno.contains("25MG121") { &[&[0, 1], &[6, 7]] } else { &[] }
+}
 const DEFAULT_IO_TYPE: &str = "LVCMOS12";
+/// バンクの電圧の LVCMOS の規格。
+fn lvcmos_of_vccio(v: &str) -> Option<&'static str> {
+    Some(match v {
+        "3.3" => "LVCMOS33",
+        "2.5" => "LVCMOS25",
+        "1.8" => "LVCMOS18",
+        "1.5" => "LVCMOS15",
+        "1.2" => "LVCMOS12",
+        "1.0" => "LVCMOS10",
+        _ => return None,
+    })
+}
 const DEFAULT_UNUSED_IO_TYPE: &str = "LVCMOS18";
 const GW1N_DEFAULT_PULL_STRENGTH: &str = "UNKNOWN";
 
@@ -449,6 +495,7 @@ struct Packer<'a> {
     hclk_pair_ios: HashSet<(usize, usize)>,
     db: &'a ChipDb,
     locked: &'static [i64],
+    shared_vccio: &'static [&'static [i64]],
     series: Series,
     fuses: Fuses,
     slices: BTreeMap<(usize, usize, usize), Slice>,
@@ -465,6 +512,7 @@ pub fn pack(db: &ChipDb, pnr: &PnrNetlist) -> Result<Fuses> {
         hclk_pair_ios: HashSet::new(),
         db,
         locked: locked_3v3_banks(&pnr.partno),
+        shared_vccio: shared_vccio_banks(&pnr.partno),
         series,
         fuses: Fuses { bits: vec![vec![0; db.dev.width()]; db.dev.height()], bsram_init: Vec::new(), bsram_cols: Vec::new(), slots: Vec::new() },
         slices: BTreeMap::new(),
@@ -992,6 +1040,11 @@ impl Packer<'_> {
             };
             attrs.insert(k, v);
         }
+        // GW5A-25A の公式ツールは、IO 規格を指定しない普通の IO を LVCMOS33 にする
+        if self.db.dev.family == "GW5A-25A" && diff_type.is_none() && !attrs.contains_key("IO_TYPE") {
+            attrs.insert("IO_TYPE".into(), GW5A_25A_DEFAULT_IO_TYPE.into());
+            orig_io_type = Some(GW5A_25A_DEFAULT_IO_TYPE.into());
+        }
         if let Some(t) = attrs.get("IO_TYPE").cloned() {
             attrs.insert("IO_TYPE".into(), io_type_alias(&t).to_string());
         }
@@ -1231,7 +1284,29 @@ impl Packer<'_> {
                 }
             }
         }
+        // VCCIO を共有するバンク（パッケージで電源がつながっている）は、IO のあるバンクのいちばん高い電圧にそろえる
+        for &group in self.shared_vccio {
+            let used: Vec<(i64, String)> = group
+                .iter()
+                .filter_map(|n| self.banks.get(n).filter(|b| !b.bels.is_empty()).map(|b| (*n, b)))
+                .filter_map(|(n, b)| b.bank_vccio().map(|v| (n, v.to_string())))
+                .collect();
+            let Some(v) = used.iter().map(|(_, v)| v.clone()).max_by(|a, b| volts(a).total_cmp(&volts(b))) else {
+                continue;
+            };
+            for n in group {
+                let Some(bank) = self.banks.get_mut(n) else { continue };
+                if bank.has_outputs && bank.bank_vccio() != Some(v.as_str()) {
+                    bail!(
+                        "バンク {n} の VCCIO は {} V だが、VCCIO を共有するバンク {group:?} には {v} V の IO がある",
+                        bank.bank_vccio().unwrap_or("?")
+                    );
+                }
+                bank.attrs.insert("BANK_VCCIO".into(), v.clone());
+            }
+        }
 
+        let is_25a = db.dev.family == "GW5A-25A";
         // 使っていない IO
         for loc in &db.dev.io_cfg {
             let (x, y, idx) = db.dev.io_loc_to_xy(loc)?;
@@ -1241,9 +1316,11 @@ impl Packer<'_> {
                 continue;
             }
             let mut av = HashSet::new();
+            // GW5A-25A の公式ツールの使っていない IO: バンクの電圧の LVCMOS、DRIVE=8、HYSTERESIS=ON、入力バッファ（PADDI）なし
+            let unused_25a = is_25a.then(|| lvcmos_of_vccio(bank.bank_vccio().unwrap())).flatten();
             if self.series == Series::Gw5a {
                 // `GW5A.get_unused_io_attrvals`
-                let io_type = bank.io_type().unwrap();
+                let io_type = unused_25a.unwrap_or(bank.io_type().unwrap());
                 let drive = if io_type == "LVCMOS10" { "4" } else { "8" };
                 let mut attrs = vec![("OPENDRAIN", "OFF"), ("IO_TYPE", io_type), ("DRIVE", drive), ("DRIVE_LEVEL", drive)];
                 let fns = db.dev.io_cfg_fns.get(loc).map(|v| v.as_slice()).unwrap_or(&[]);
@@ -1252,10 +1329,14 @@ impl Packer<'_> {
                     attrs.extend([("TO", "INV"), ("ODMUX_1", "1"), ("PULLMODE", "UP")]);
                 } else if has("RDWR") || has("RDWR_B") || has("PUDC_B") {
                     attrs.extend([("PADDI", "PADDI"), ("PULLMODE", "DOWN")]);
-                } else if fns.iter().any(|f| f == "INITDLY0" || f == "INITDLY1" || f.strip_prefix('D').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| (8..32).contains(&n) && f.len() == 3)) {
+                } else if fns.iter().any(|f| f == "INITDLY0" || f == "INITDLY1" || f.strip_prefix('D').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| (if unused_25a.is_some() { 9 } else { 8 }..32).contains(&n) && f.len() == 3)) {
                     attrs.extend([("PADDI", "PADDI"), ("PULLMODE", "NONE")]);
                 } else {
                     attrs.extend([("PADDI", "PADDI"), ("PULLMODE", "UP")]);
+                }
+                if unused_25a.is_some() {
+                    attrs.retain(|(a, _)| *a != "PADDI");
+                    attrs.push(("HYSTERESIS", "ON"));
                 }
                 if idx == "A" && self.hclk_pair_ios.contains(&(x, y)) {
                     attrs.push(("IOB_UNKNOWN67", "INCK_II"));
@@ -1264,7 +1345,7 @@ impl Packer<'_> {
                     db.add_attr_val("IOB", "iob", a, v, &mut av)?;
                 }
             }
-            db.add_attr_val("IOB", "iob", "IO_TYPE", bank.io_type().unwrap(), &mut av)?;
+            db.add_attr_val("IOB", "iob", "IO_TYPE", unused_25a.unwrap_or(bank.io_type().unwrap()), &mut av)?;
             db.add_attr_val("IOB", "iob", "BANK_VCCIO", bank.bank_vccio().unwrap(), &mut av)?;
             let (fx, fy, b) = iob_fuses(db, x, y, &idx, &av)?;
             self.fuses.set(db, fx, fy, b);
@@ -1275,6 +1356,10 @@ impl Packer<'_> {
             let mut av = HashSet::new();
             for (a, v) in &bank.attrs {
                 db.add_attr_val("IOB", "iob", a, v, &mut av)?;
+            }
+            // GW5A: VCCIO が 3.3 V より低いバンクは、補助電源（VCCX）の 3.3 V も書く（公式ツールと同じ。3.3 V のバンクには書かない）
+            if self.series == Series::Gw5a && bank.bank_vccio().is_some_and(|v| v != "3.3") {
+                db.add_attr_val("IOB", "iob", "IOBUF_VCCX", "3.3", &mut av)?;
             }
             // 差動の IO があれば、ほかの IO で決まる規格に、差動の規格を重ねる（公式ツールと同じ）
             if let Some(d) = &bank.diff {
@@ -1316,7 +1401,14 @@ impl Packer<'_> {
                 // 擬似差動の出力（SSTL15D の OBUF）は、公式ツールでは TBUF と同じ既定値（ODMUX=TRIMUX、ODMUX_1 なし）に
                 // DIFFRESISTOR=OFF
                 let pseudo_out = bel.pseudo_diff && bel.typ == "OBUF";
-                let defaults: Vec<&(&str, &str)> = if pseudo_out {
+                let defaults: Vec<&(&str, &str)> = if is_25a && !bel.pseudo_diff {
+                    match bel.typ.as_str() {
+                        "IBUF" => GW5A_25A_DEFAULT_IBUF_ATTRS.iter().collect(),
+                        "TBUF" => GW5A_25A_DEFAULT_TBUF_ATTRS.iter().collect(),
+                        "IOBUF" => GW5A_25A_DEFAULT_IOBUF_ATTRS.iter().collect(),
+                        _ => GW5A_25A_DEFAULT_OBUF_ATTRS.iter().collect(),
+                    }
+                } else if pseudo_out {
                     self.series.io_defaults("TBUF").chain(&[("DIFFRESISTOR", "OFF")]).collect()
                 } else {
                     self.series.io_defaults(&bel.typ).collect()
@@ -1337,6 +1429,9 @@ impl Packer<'_> {
                 }
                 let io_type = if bel.pseudo_diff {
                     bel.attrs.get("IO_TYPE").cloned().unwrap_or_else(|| DEFAULT_IO_TYPE.into())
+                } else if is_25a {
+                    // GW5A-25A の公式ツールは、IO ごとの規格を書く（バンクに LVDS25 しか出力がなくても、LVCMOS33 の入力は LVCMOS33）
+                    bel.attrs.get("IO_TYPE").cloned().unwrap_or_else(|| GW5A_25A_DEFAULT_IO_TYPE.into())
                 } else if bel.is_output || bank.has_outputs || (self.series == Series::Gw5a && bel.typ == "IBUF") {
                     bank.io_type().unwrap().to_string()
                 } else {
@@ -1344,7 +1439,8 @@ impl Packer<'_> {
                 };
                 db.add_attr_val("IOB", "iob", "IO_TYPE", &io_type, &mut av)?;
                 db.add_attr_val("IOB", "iob", "BANK_VCCIO", bank.bank_vccio().unwrap(), &mut av)?;
-                if bel.hclk {
+                // GW5A-25A の公式ツールは、入力のある IO にはいつも DISELMUX を書く
+                if bel.hclk || (is_25a && matches!(bel.typ.as_str(), "IBUF" | "IOBUF")) {
                     db.add_attr_val("IOB", "iob", "IOB_UNKNOWN67", "DISELMUX", &mut av)?;
                 }
                 if bel.typ == "TBUF" && bel.oen.as_deref() == Some("INV") {
