@@ -61,6 +61,12 @@ impl IologicSpread {
         Some(up.min(down))
     }
 
+    /// 届く時刻の幅が、FCLK の周期の倍数を避けられる狭さか（幅と両側の [`RESET_EDGE_GUARD`] が 1 周期に入る）。
+    /// 広ければ、配置を変えても倍数をまたぐ。
+    pub fn avoidable(&self) -> bool {
+        self.fclk.is_some_and(|t| self.max - self.min + 2 * RESET_EDGE_GUARD < t)
+    }
+
     /// FCLK の端に近すぎる（[`RESET_EDGE_GUARD`] より近い）か。
     pub fn near_edge(&self) -> bool {
         self.edge_margin().is_some_and(|m| m < RESET_EDGE_GUARD)
@@ -271,7 +277,8 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
                 _ => None,
             }
         });
-        cells.push(CellIn { name: cname.clone(), typ, ports });
+        let no_launch = !c["attributes"][crate::graph::FALSE_PATH_FROM].is_null();
+        cells.push(CellIn { name: cname.clone(), typ, ports, no_launch });
     }
     let graph = TimingGraph::build(&cells, net_names.len(), dm);
 

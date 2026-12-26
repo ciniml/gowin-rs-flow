@@ -42,7 +42,8 @@ constraints = ["top.cst", "top.sdc"]
 `read_verilog -sv`) and stop after `proc`, `flatten` and `memory -nomap`. The word-level netlist goes through the
 same synthesis as a Veryl design, so ALUs, DSPs, BSRAM and SSRAM are inferred in the same way. A memory whose shape
 cannot be imported (wide ports, as Yosys makes from a shift register written as an array, and similar) is built from
-flip-flops by Yosys; only that memory, the others are still inferred. `estimate --sv <file>`
+flip-flops by Yosys; only that memory, the others are still inferred. As in Gowin EDA, the macro `SYNTHESIS` is not
+defined, and an identifier may be used before its declaration. `estimate --sv <file>`
 (repeatable) does the same without any project file.
 
 Gowin primitives (rPLL, OSER10, IOBUF, the DSP blocks and so on) can be instantiated directly, with the parameters
@@ -71,8 +72,11 @@ or `**` with non-constant operands.
   (R10C1, R10C56) unusable, so they are used only through `INS_LOC`; Gowin EDA does place PLLs there.
 - **SDC**: `create_clock` is read (`-period`, `-name`, `-waveform` with a 50% duty cycle, `[get_ports …]`
   and `[get_nets …]`, where `/` separates hierarchy levels as in Gowin EDA). `set_clock_groups` is accepted: STA never checks paths between different clocks (it lists
-  them), so it changes nothing. `report_*` commands are skipped. Other commands, such as `set_false_path`, produce a
-  warning and are ignored.
+  them), so it changes nothing. `set_false_path -from [get_pins {…/Q}]` (or `get_cells`) removes the paths that start
+  at the matching flip-flops from STA and from timing-driven placement and routing. The pattern uses Gowin EDA's names
+  (`/` between levels, `*` allowed, an `_s<n>` suffix on a register name, `/Q` at the end); it is matched against all
+  net names of the synthesized netlist. `report_*` commands are skipped. Other commands (`create_generated_clock`,
+  `set_false_path` with `-to` or `-through`, and so on) produce a warning and are ignored.
 
 The clock constraints also steer synthesis. When every clock has enough slack, synthesis favors area;
 otherwise it favors speed (see `--area` and `--speed` below).
@@ -86,7 +90,7 @@ bodies, and the tool turns them into Gowin cells.
 |---|---|
 | Clock | `rPLL`, `PLLA` (GW5A), `OSCA` (GW5A; OSCOUT = 210 MHz / FREQ_DIV, and STA uses that period), `CLKDIV` |
 | IO logic | `OSER4`, `OSER8`, `OSER10`, `ODDR`, `IDES4`, `IDES8`, `IDES10`, `IDDR`, `IODELAY` |
-| Differential IO | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF` |
+| Differential IO | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF`, `ELVDS_IOBUF`, `TLVDS_IOBUF` (`IO` and `IOB` connected straight to top-level inout ports) |
 | Memory | `SDPB`, `pROM` (inferred memories need no wrapper; see below) |
 | DSP | `MULTALU18X18`, `MULTADDALU18X18` (multiplications are inferred); GW5A: `MULT12X12`, `MULTALU27X18`, `MULTADDALU12X12`, `MULT27X36` (operator chains CASO → CASI, and MULTALU27X18 shift chains of the A input SOA → SIA, are placed in adjacent DSP tiles; multiplications are inferred) |
 | JTAG | `GW_JTAG`, `JtagDr` (a data register reachable through the user JTAG instructions) |

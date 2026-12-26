@@ -225,6 +225,62 @@ fn constraints(cfg: &gowin_front::GowinConfig, dir: &std::path::Path) -> Result<
     Ok((cst, sdc))
 }
 
+/// .sdc の `set_false_path -from [get_pins {…}]` の対象（ファイル, 行, パターン）。
+fn false_path_froms(cfg: &gowin_front::GowinConfig, dir: &std::path::Path) -> Result<Vec<(String, usize, String)>> {
+    let mut res = Vec::new();
+    for c in cfg.constraints.iter().filter(|c| c.ends_with(".sdc")) {
+        let src = std::fs::read_to_string(dir.join(c))?;
+        res.extend(gowin_sta::sdc::false_path_froms(&src).into_iter().map(|(ln, p)| (c.clone(), ln, p)));
+    }
+    Ok(res)
+}
+
+/// 合成したネットリスト（Yosys の JSON）で、`set_false_path -from` の対象の FF に属性 FALSE_PATH_FROM を付ける。
+/// パターンは公式ツールの名前なので、ネットの名前（別名をすべて含む）に合わせ、そのネットを Q に出す FF を選ぶ。
+fn tag_false_paths(mapped: &mut serde_json::Value, froms: &[(String, usize, String)]) {
+    if froms.is_empty() {
+        return;
+    }
+    let Some(m) = mapped["modules"].as_object_mut().and_then(|ms| ms.values_mut().find(|m| m["attributes"]["top"].is_string())) else {
+        return;
+    };
+    let names: Vec<(String, Vec<i64>)> = m["netnames"]
+        .as_object()
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v["bits"].as_array().map(|a| a.iter().filter_map(|b| b.as_i64()).collect()).unwrap_or_default())).collect())
+        .unwrap_or_default();
+    let mut bits = std::collections::HashSet::new();
+    for (file, ln, pat) in froms {
+        let mut found = std::collections::HashSet::new();
+        for (p, bit) in gowin_sta::sdc::vendor_name_patterns(pat) {
+            for (_, bs) in names.iter().filter(|(n, _)| gowin_sta::sdc::glob_match(&p, n)) {
+                match bit {
+                    Some(k) => found.extend(bs.get(k).copied()),
+                    None => found.extend(bs.iter().copied()),
+                }
+            }
+            if !found.is_empty() {
+                break;
+            }
+        }
+        if found.is_empty() {
+            eprintln!("警告: {file} {ln} 行目: set_false_path -from の {pat} に合うネットがない");
+        }
+        bits.extend(found);
+    }
+    let mut n = 0;
+    if let Some(cells) = m["cells"].as_object_mut() {
+        for c in cells.values_mut() {
+            let is_ff = c["type"].as_str().is_some_and(|t| t.starts_with("DFF"));
+            let q = c["connections"]["Q"][0].as_i64();
+            if is_ff && q.is_some_and(|q| bits.contains(&q)) {
+                c["attributes"][gowin_sta::graph::FALSE_PATH_FROM] = serde_json::json!("1");
+                n += 1;
+            }
+        }
+    }
+    eprintln!("タイミング: set_false_path -from の FF {n} 個から出る経路を見ない");
+}
+
 /// プロジェクトを WIR に下ろす。`sv` を渡すか、Veryl.toml がなく gowin.toml があれば SV のプロジェクトとして
 /// Yosys で読む（[`svfront`]。`sv` を渡したときは gowin.toml の sv_sources の代わりにそのファイル）。
 /// `family` はデバイスの上書き（SV では読むときに Gowin のプリミティブの宣言を選ぶのに使う）。
@@ -567,8 +623,18 @@ fn pnr_best(
     // IO ロジックのリセットの到着が FCLK の周期の倍数に近いと、IO ごとに動き出す拍がずれることがある（実機の DDR3）。
     // 近すぎればシードを変えてやり直す
     let mut round = 1;
+    if let Ok((_, _, a)) = &r
+        && let Some(sp) = a.iologic.iter().find(|sp| sp.near_edge() && !sp.avoidable())
+    {
+        // 到着のばらつきが FCLK の 1 周期より広ければ、シードを変えても直らない
+        eprintln!(
+            "警告: IO ロジックのリセットの到着のばらつき {:.3} ns が FCLK の周期 {:.3} ns に近いか広く、倍数をまたぐ（シードを変えても直らないので、やり直さない）",
+            (sp.max - sp.min) as f64 / 1000.0,
+            sp.fclk.unwrap_or(0) as f64 / 1000.0
+        );
+    }
     while let Ok((_, _, a)) = &r
-        && a.iologic.iter().any(|sp| sp.near_edge())
+        && a.iologic.iter().any(|sp| sp.near_edge() && sp.avoidable())
     {
         if round > RESET_EDGE_RETRIES {
             eprintln!(
@@ -847,14 +913,16 @@ fn main() -> Result<()> {
             let model = model;
             lap("デバイスの表の残り", &mut laps);
             let (cst, sdc) = constraints(&cfg, &dir)?;
+            let froms = false_path_froms(&cfg, &dir)?;
             let out_dir = dir.join("build/gowin");
             std::fs::create_dir_all(&out_dir)?;
             let place = |d: &wir::Design, tries: usize, fast: bool| -> Result<_> {
                 check(d)?;
                 eprintln!("合成: {}", d.stats().iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("、"));
                 let mapped_s = wir::yosys_json::to_string(d);
-                std::fs::write(out_dir.join("mapped.json"), &mapped_s)?;
-                let mapped: serde_json::Value = serde_json::from_str(&mapped_s)?;
+                let mut mapped: serde_json::Value = serde_json::from_str(&mapped_s)?;
+                tag_false_paths(&mut mapped, &froms);
+                std::fs::write(out_dir.join("mapped.json"), if froms.is_empty() { mapped_s } else { serde_json::to_string(&mapped)? })?;
                 pnr_best(&model, &mapped, Some(&d.top), &cst, &device, seed, tries, fast, &sdc)
             };
             let full = tries.unwrap_or(8);

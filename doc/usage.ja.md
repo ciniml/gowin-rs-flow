@@ -42,7 +42,8 @@ constraints = ["top.cst", "top.sdc"]
 `build`・`synth`・`front`・`estimate` は、ソースを Yosys で読みます（yosys-slang があればそれで、なければ
 `read_verilog -sv`）。Yosys では `proc`・`flatten`・`memory -nomap` までにとどめ、語レベルのネットリストを Veryl の
 設計と同じ合成にかけるので、ALU・DSP・BSRAM・SSRAM の推論も同じです。取り込めない形のメモリ（配列で書いた
-シフトレジスタから Yosys が作るワイドポートなど）は、そのメモリだけを Yosys で FF にし、ほかのメモリは推論します。`estimate --sv <ファイル>`（何度でも）なら、
+シフトレジスタから Yosys が作るワイドポートなど）は、そのメモリだけを Yosys で FF にし、ほかのメモリは推論します。Gowin EDA と同じく、マクロ `SYNTHESIS` は定義せず、
+宣言より前に使った識別子も受け付けます。`estimate --sv <ファイル>`（何度でも）なら、
 プロジェクトのファイルなしで同じことをします。
 
 Gowin のプリミティブ（rPLL・OSER10・IOBUF・DSP など）は、そのままインスタンスできます。パラメータとポートは
@@ -70,8 +71,11 @@ SystemVerilog として使えます。
   Apicula の DB で使えないことになっているので、`INS_LOC` で指したときだけ使います（Gowin EDA はそこにも置きます）。
 - **SDC**: `create_clock` を読みます（`-period`、`-name`、デューティ 50% の `-waveform`、`[get_ports …]`、
   `[get_nets …]`。階層の区切りは Gowin EDA と同じく `/` でもかまいません）。`set_clock_groups` は受け付けます（STA はクロックをまたぐ経路をもともと検査せず一覧に出すだけ
-  なので、結果は変わりません）。`report_*` は読み飛ばします。`set_false_path` などほかのコマンドは、警告を出して
-  無視します。
+  なので、結果は変わりません）。`set_false_path -from [get_pins {…/Q}]`（`get_cells` も）は、合う FF から出る経路を
+  STA とタイミングを見た配置配線から外します。パターンは Gowin EDA の名前（階層の区切りは `/`、`*` が使えます。
+  レジスタの名前の後ろの `_s<n>` と末尾の `/Q` も）で、合成したネットリストのネットの名前（別名をすべて含む）と
+  比べます。`report_*` は読み飛ばします。ほかのコマンド（`create_generated_clock`、`-to`・`-through` のある
+  `set_false_path` など）は、警告を出して無視します。
 
 クロックの制約は、合成の方針にも使います。どのクロックにも余裕があれば小ささを優先し、そうでなければ速さを
 優先します（下の `--area`・`--speed` も参照）。
@@ -85,7 +89,7 @@ SystemVerilog として使えます。
 |---|---|
 | クロック | `rPLL`、`PLLA`（GW5A）、`OSCA`（GW5A。OSCOUT = 210 MHz / FREQ_DIV で、STA はこの周期を使います）、`CLKDIV` |
 | IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY` |
-| 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF` |
+| 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF`、`ELVDS_IOBUF`、`TLVDS_IOBUF`（`IO`・`IOB` はトップの inout ポートに直接つなぐ） |
 | メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |
 | DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します）。GW5A: `MULT12X12`、`MULTALU27X18`、`MULTADDALU12X12`、`MULT27X36`（演算子の鎖 CASO → CASI と、MULTALU27X18 の A の入力のシフトの鎖 SOA → SIA は、続いた DSP のタイルに置きます。乗算は推論します） |
 | JTAG | `GW_JTAG`、`JtagDr`（ユーザーの JTAG 命令で読み書きできるデータレジスタ） |

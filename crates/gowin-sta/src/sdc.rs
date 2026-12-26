@@ -1,4 +1,5 @@
-//! SDC のうち `create_clock` だけを読む。`report_*` は読み飛ばし、ほかのコマンド（`set_false_path` など）は警告して無視する
+//! SDC のうち `create_clock` と、FF から出る経路を外す `set_false_path -from [get_pins {…/Q}]`（[`false_path_froms`]）を読む。
+//! `report_*` は読み飛ばし、ほかのコマンド（`-to` のある `set_false_path` など）は警告して無視する
 //! （無視しても、見る経路が増えるだけで、制約を緩めることはない）。
 //!
 //! `set_clock_groups`（`-asynchronous`・`-exclusive` など）は警告せずに受け付ける: STA はクロックをまたぐ経路を
@@ -39,6 +40,9 @@ pub fn parse(src: &str) -> Result<HashMap<String, i64>> {
                 }
             }
             groups.push((ln + 1, clocks));
+            continue;
+        }
+        if t[0] == "set_false_path" && from_only(&t).is_some() {
             continue;
         }
         if t[0] != "create_clock" {
@@ -100,8 +104,89 @@ pub fn parse(src: &str) -> Result<HashMap<String, i64>> {
     Ok(res)
 }
 
+/// `set_false_path -from [get_pins {a/b/Q}]`（`get_cells` も）の対象。-from のほかのオプションがあれば None。
+fn from_only(t: &[&str]) -> Option<Vec<String>> {
+    if t.get(1) != Some(&"-from") || !matches!(t.get(2), Some(&"get_pins") | Some(&"get_cells")) || t.len() < 4 {
+        return None;
+    }
+    let pins = &t[3..];
+    if pins.iter().any(|p| p.starts_with('-')) {
+        return None;
+    }
+    Some(pins.iter().map(|p| p.to_string()).collect())
+}
+
+/// `set_false_path -from [get_pins {…}]` の対象のパターン（公式ツールの名前。`/` 区切り、`*` あり）と行番号。
+pub fn false_path_froms(src: &str) -> Vec<(usize, String)> {
+    let mut res = Vec::new();
+    for (ln, line) in src.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").split("//").next().unwrap_or("").trim().trim_end_matches(';');
+        let sp = line.replace(['[', ']', '{', '}'], " ");
+        let t: Vec<&str> = sp.split_whitespace().collect();
+        if t.first() == Some(&"set_false_path")
+            && let Some(ps) = from_only(&t)
+        {
+            res.extend(ps.into_iter().map(|p| (ln + 1, p)));
+        }
+    }
+    res
+}
+
+/// 公式ツールのピン・セルの名前のパターン（`a/b/sync*/Q`、`a/en_r_s0/Q`、`a/x_3_s0`）を、本ツールのネットの名前の
+/// パターン（`.` 区切り）と、ビットの番号（あれば）にする。候補をいくつか返す: そのまま、FF の名前の `_s<n>` を外したもの、
+/// さらに末尾の `_<n>` をビットの番号にしたもの。
+pub fn vendor_name_patterns(p: &str) -> Vec<(String, Option<usize>)> {
+    let p = p.trim_matches('"');
+    // 末尾のピン名（Q など。大文字だけの成分）
+    let p = match p.rsplit_once('/') {
+        Some((a, b)) if !b.is_empty() && b.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) => a,
+        _ => p,
+    };
+    let base = p.replace('/', ".");
+    let mut res = vec![(base.clone(), None)];
+    let strip_s = |s: &str| -> Option<String> {
+        let (a, n) = s.rsplit_once("_s")?;
+        (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then(|| a.to_string())
+    };
+    if let Some(a) = strip_s(&base) {
+        res.push((a.clone(), None));
+        if let Some((b, n)) = a.rsplit_once('_')
+            && let Ok(n) = n.parse::<usize>()
+        {
+            res.push((b.to_string(), Some(n)));
+        }
+    }
+    res
+}
+
+/// `*`・`?` のパターンに名前が合うか。
+pub fn glob_match(pat: &str, s: &str) -> bool {
+    fn go(p: &[u8], s: &[u8]) -> bool {
+        match p.split_first() {
+            None => s.is_empty(),
+            Some((b'*', rest)) => (0..=s.len()).any(|i| go(rest, &s[i..])),
+            Some((b'?', rest)) => !s.is_empty() && go(rest, &s[1..]),
+            Some((c, rest)) => s.first() == Some(c) && go(rest, &s[1..]),
+        }
+    }
+    go(pat.as_bytes(), s.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn false_paths() {
+        let src = "set_false_path -from [get_pins {dp/sync_h/sync*/Q}]\nset_false_path -from [get_pins {a/b_s0/Q}] -to [get_pins {c/D}]\n";
+        assert_eq!(super::false_path_froms(src), vec![(1, "dp/sync_h/sync*/Q".to_string())]);
+        assert!(super::parse(src).unwrap().is_empty());
+        let v = super::vendor_name_patterns("dp/u0/enable_r_s0/Q");
+        assert_eq!(v, vec![("dp.u0.enable_r_s0".to_string(), None), ("dp.u0.enable_r".to_string(), None)]);
+        let v = super::vendor_name_patterns("dp/x_3_s0/Q");
+        assert_eq!(v[2], ("dp.x".to_string(), Some(3)));
+        assert!(super::glob_match("dp.sync_h.sync*", "dp.sync_h.sync"));
+        assert!(!super::glob_match("dp.sync_h.sync*", "dp.sync_h.meta"));
+    }
+
     #[test]
     fn create_clock() {
         let m = super::parse("# c\ncreate_clock -name clk -period 37.037 -add [get_ports {i_clk}]\n");

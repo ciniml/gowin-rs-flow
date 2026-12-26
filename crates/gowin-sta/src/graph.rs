@@ -14,7 +14,12 @@ pub struct CellIn {
     pub typ: String,
     /// (ポート名, 出力か, ネット)
     pub ports: Vec<(String, bool, usize)>,
+    /// この FF から出る経路を見ない（SDC の `set_false_path -from`）。
+    pub no_launch: bool,
 }
+
+/// セルの属性: SDC の `set_false_path -from` の対象の FF（[`CellIn::no_launch`]）。
+pub const FALSE_PATH_FROM: &str = "FALSE_PATH_FROM";
 
 #[derive(Clone, Debug)]
 pub struct Pin {
@@ -175,6 +180,9 @@ impl TimingGraph {
                 }
             }
             for (q, clk, edge, d) in &t.clk_to_q {
+                if c.no_launch {
+                    break;
+                }
                 if let (Some(q), Some(clk)) = (pin(&g, q), pin(&g, clk)) {
                     let domain = g.domain(clk, *edge);
                     g.launches.push(Launch { q, clk, domain, delay: *d });

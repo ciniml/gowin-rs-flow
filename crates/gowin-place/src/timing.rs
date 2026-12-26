@@ -27,6 +27,7 @@ pub fn build_graph(d: &Design, dm: &DelayModel) -> (TimingGraph, Vec<CellId>) {
             name: c.name.clone(),
             typ,
             ports: c.ports.iter().filter_map(|p| Some((gowin_sta::delay::timing_port(&c.typ, &p.name), p.dir == Dir::Out, p.net?))).collect(),
+            no_launch: c.attrs.contains_key(gowin_sta::graph::FALSE_PATH_FROM),
         });
         ids.push(i);
     }
