@@ -62,6 +62,9 @@ These exchange points are how each stage was checked against the existing open-s
 - Routing is PathFinder over the routing graph built from Apicula's database. Clocks go on the global network.
   Some high-fanout control nets go on long wires.
 - Several seeds are placed and routed in parallel, and the result with the best timing is kept.
+  If timing still fails, the drivers (LUTs and FFs) of nets with a fanout of 16 or more on paths with less than
+  0.5 ns of slack are replicated, each copy taking a group of sinks that are close together in the placement, and
+  the design is placed and routed again. The better of the two results is kept.
 
 ## Verification
 

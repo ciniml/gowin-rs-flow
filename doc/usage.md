@@ -160,6 +160,7 @@ no Veryl wrapper for them, since Veryl would need every one of their several hun
 | `--area` | Favor fewer LUTs over speed |
 | `--speed` | Favor speed even when the clock constraints have slack |
 | `--no-io-ff` | Do not move FFs next to pads into the IO blocks |
+| `--no-replicate` | When timing still fails, do not replicate the drivers of high-fanout nets on failing paths and place and route again |
 
 The other subcommands (`front`, `synth`, `pnr`, `sta`, `pack`, `check-route`) run single stages; see `--help`.
 

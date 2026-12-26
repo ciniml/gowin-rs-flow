@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use gowin_route::router::{Outrun, Race, Runner};
 
 mod estimate;
+mod replicate;
 mod svfront;
 mod svip;
 
@@ -110,6 +111,9 @@ enum Cmd {
         /// 出力のパッドだけを駆動する FF・入力のパッドの値をそのまま取り込む FF を IO の中に入れない（既定は公式ツールと同じく入れる）
         #[arg(long)]
         no_io_ff: bool,
+        /// タイミング違反のとき、違反の経路の上のファンアウトの大きいネットの元のセルを複製して配置配線をやり直すことをしない
+        #[arg(long)]
+        no_replicate: bool,
     },
     /// 合成済みネットリスト（veryl-gowin synth の JSON）を配置配線する
     Pnr {
@@ -878,7 +882,7 @@ fn main() -> Result<()> {
             }
             std::fs::write(&output, serde_json::to_string(&placed)?)?;
         }
-        Cmd::Build { dir, top, output, seed, tries, fast, area, speed, no_io_ff } => {
+        Cmd::Build { dir, top, output, seed, tries, fast, area, speed, no_io_ff, no_replicate } => {
             let clock = std::time::Instant::now();
             let mut laps: Vec<(&str, f64)> = Vec::new();
             let lap = |what: &'static str, laps: &mut Vec<(&str, f64)>| {
@@ -922,13 +926,17 @@ fn main() -> Result<()> {
             let froms = false_path_froms(&cfg, &dir)?;
             let out_dir = dir.join("build/gowin");
             std::fs::create_dir_all(&out_dir)?;
-            let place = |d: &wir::Design, tries: usize, fast: bool| -> Result<_> {
-                check(d)?;
-                eprintln!("合成: {}", d.stats().iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("、"));
+            let write_mapped = |d: &wir::Design| -> Result<serde_json::Value> {
                 let mapped_s = wir::yosys_json::to_string(d);
                 let mut mapped: serde_json::Value = serde_json::from_str(&mapped_s)?;
                 tag_false_paths(&mut mapped, &froms);
                 std::fs::write(out_dir.join("mapped.json"), if froms.is_empty() { mapped_s } else { serde_json::to_string(&mapped)? })?;
+                Ok(mapped)
+            };
+            let place = |d: &wir::Design, tries: usize, fast: bool| -> Result<_> {
+                check(d)?;
+                eprintln!("合成: {}", d.stats().iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("、"));
+                let mapped = write_mapped(d)?;
                 pnr_best(&model, &mapped, Some(&d.top), &cst, &device, seed, tries, fast, &sdc)
             };
             let full = tries.unwrap_or(8);
@@ -967,6 +975,31 @@ fn main() -> Result<()> {
                 lap("合成（やり直し）", &mut laps);
                 res = place(&d, full, fast);
                 lap("配置配線（小ささ優先）", &mut laps);
+            }
+            // まだ違反なら、違反の経路の上のファンアウトの大きいネットの元のセルを複製してやり直す
+            let violates = |a: &gowin_sta::graph::Analysis| a.clocks.iter().any(|c| c.period.is_some_and(|p| p < c.min_period));
+            if !no_replicate
+                && let Ok((routed, t, a)) = &mut res
+                && violates(a)
+            {
+                let mut d2 = d.clone();
+                if let Some(r) = replicate::replicate(&mut d2, routed, t, &sdc) {
+                    eprintln!("タイミング: 違反の経路の上のファンアウトの大きいネット {} 本の元のセルを複製した（写し {} 個）。配置配線をやり直す", r.nets, r.copies);
+                    let before = timing_score(a);
+                    let res2 = place(&d2, full, fast);
+                    lap("配置配線（複製のあと）", &mut laps);
+                    match &res2 {
+                        Ok((_, _, a2)) if timing_score(a2) < before => {
+                            eprintln!("複製した結果を使う");
+                            res = res2;
+                            d = d2;
+                        }
+                        _ => {
+                            eprintln!("複製しない結果の方が良いので、そちらを使う");
+                            write_mapped(&d)?;
+                        }
+                    }
+                }
             }
             let (mut routed, t, a) = res?;
             // SerDes の CSR は上位モジュールの属性にして、ビットストリームの生成（bits のサブコマンドも）に渡す
