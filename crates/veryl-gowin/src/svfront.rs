@@ -239,6 +239,8 @@ struct Conv<'a> {
     bit: HashMap<i64, Net>,
     undriven: BTreeSet<i64>,
     cells: &'a serde_json::Map<String, J>,
+    /// `$neg` の出力（Y の JSON）→ そのセル。符号つきの `$shift` の量が `$neg` なら、左シフトにまとめる。
+    neg_of: HashMap<String, &'a J>,
 }
 
 impl Conv<'_> {
@@ -485,7 +487,19 @@ impl Conv<'_> {
                     "$shiftx" => Net::Undef,
                     _ => Net::Zero,
                 };
-                let r = if matches!(typ, "$shift" | "$shiftx") && bsg && b.width() > 0 {
+                // 量が −x（x は負にならない）なら x だけ左へ（`v[i * 8 +: 8]` の書き込みを slang がこう出す。
+                // 引き算 2 回と左右のシフトを作らない）
+                let neg_src = self.neg_of.get(&c["connections"]["B"].to_string()).copied().filter(|n| {
+                    let np = &n["parameters"];
+                    let na = n["connections"]["A"].as_array().map_or(0, |v| v.len());
+                    // A が符号なしか、符号ビットが 0 で、Y が A より広い（−x があふれない）
+                    let nonneg = pint(&np["A_SIGNED"]) == 0 || n["connections"]["A"].as_array().and_then(|v| v.last()).is_some_and(|b| b == "0");
+                    nonneg && pint(&np["Y_WIDTH"]) as usize > na && pint(&np["Y_WIDTH"]) as usize == b.width()
+                });
+                let r = if matches!(typ, "$shift" | "$shiftx") && bsg && let Some(n) = neg_src {
+                    let x_amt = self.port(n, "A");
+                    self.barrel(x, &x_amt, true, Net::Zero)
+                } else if matches!(typ, "$shift" | "$shiftx") && bsg && b.width() > 0 {
                     // 量が負なら左へ
                     let neg = b.bit(b.width() - 1);
                     let right = self.barrel(x.clone(), &b, false, fill);
@@ -550,7 +564,8 @@ fn convert(m: &J, hier: &J, top: &str) -> Result<Design> {
     let ports = m["ports"].as_object().ok_or_else(|| anyhow!("ports がない"))?;
     let cells = m["cells"].as_object().ok_or_else(|| anyhow!("cells がない"))?;
     let netnames = m["netnames"].as_object().ok_or_else(|| anyhow!("netnames がない"))?;
-    let mut cv = Conv { d: Design::new(top), bit: HashMap::new(), undriven: BTreeSet::new(), cells };
+    let neg_of = cells.values().filter(|c| c["type"] == "$neg").map(|c| (c["connections"]["Y"].to_string(), c)).collect();
+    let mut cv = Conv { d: Design::new(top), bit: HashMap::new(), undriven: BTreeSet::new(), cells, neg_of };
     // 入力と inout のポート（inout はパッドから読む値）
     for (pname, p) in ports {
         let bits = p["bits"].as_array().cloned().unwrap_or_default();

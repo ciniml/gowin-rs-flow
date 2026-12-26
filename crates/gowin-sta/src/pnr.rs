@@ -396,6 +396,9 @@ impl PnrTiming {
                         ns(slack),
                         if slack >= 0 { "満たす" } else { "違反" }
                     );
+                    if c.failing > 0 {
+                        let _ = writeln!(s, "  違反した終点 {}、余裕の和 {:.3} ns", c.failing, ns(c.tns));
+                    }
                 }
                 None => {
                     let _ = writeln!(s, "  制約なし");

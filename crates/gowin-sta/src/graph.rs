@@ -88,6 +88,9 @@ pub struct ClockReport {
     /// ホールドの余裕の最小（ps）。
     pub hold_slack: i64,
     pub endpoints: usize,
+    /// 制約があれば、余裕が負の終点の数と、その余裕の和（ps、負。終点ごとに最悪の経路）。
+    pub failing: usize,
+    pub tns: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -288,6 +291,7 @@ impl TimingGraph {
         let mut worst: HashMap<(usize, usize), (i64, usize, i64, usize)> = HashMap::new(); // (遅延, capture, hold, 終点数)
         let mut endpoints = Vec::new();
         let mut cand: Vec<(i64, usize, usize)> = Vec::new(); // (余裕, capture, 送り側の領域)
+        let mut ep_slack: HashMap<(usize, PinId), i64> = HashMap::new(); // (クロック, 終点) → 最悪の余裕
         for (ci, c) in self.captures.iter().enumerate() {
             let lat = route[c.clk].max;
             for d in 0..nd {
@@ -296,6 +300,13 @@ impl TimingGraph {
                 let need = a.max + c.setup - lat;
                 let hold = a.min - (c.hold + lat);
                 let (dl, dc) = (self.domains[d], self.domains[c.domain]);
+                if dl.net == dc.net
+                    && let Some(p) = period(dl.net)
+                {
+                    let eff = if dl.edge == dc.edge { need } else { need * 2 };
+                    let e = ep_slack.entry((dl.net, c.pin)).or_insert(i64::MAX);
+                    *e = (*e).min(p - eff);
+                }
                 if self.report_paths > 0 && dl.net == dc.net {
                     let eff = if dl.edge == dc.edge { need } else { need * 2 };
                     cand.push((period(dl.net).unwrap_or(0) - eff, ci, d));
@@ -350,6 +361,8 @@ impl TimingGraph {
                 path: trace(l, &self.captures[ci]),
                 hold_slack: hold,
                 endpoints: n,
+                failing: 0,
+                tns: 0,
             };
             match clocks.iter_mut().find(|x| x.net == dl.net) {
                 None => clocks.push(r),
@@ -361,6 +374,15 @@ impl TimingGraph {
                     x.hold_slack = h;
                     x.endpoints = n;
                 }
+            }
+        }
+
+        for (&(net, _), &sl) in &ep_slack {
+            if sl < 0
+                && let Some(x) = clocks.iter_mut().find(|x| x.net == net)
+            {
+                x.failing += 1;
+                x.tns += sl;
             }
         }
 

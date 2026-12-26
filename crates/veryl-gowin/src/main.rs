@@ -157,6 +157,9 @@ enum Cmd {
         output: PathBuf,
         #[arg(short = 'd', long, default_value = "GW1N-9C")]
         family: String,
+        /// 型番（例: GW1NR-LV9QN88PC6/I5）。与えると、build と同じくタイミング駆動で配線する
+        #[arg(long)]
+        device: Option<String>,
     },
     /// 配置配線済みネットリスト（nextpnr の --write の JSON）からビットストリーム（.fs）を作る
     Pack {
@@ -914,7 +917,11 @@ fn main() -> Result<()> {
             }
             for c in &a.clocks {
                 let cons = c.period.map_or("制約なし".to_string(), |p| {
-                    format!("制約 {:.2} MHz、{}", 1e6 / p as f64, if p >= c.min_period { "満たす" } else { "違反" })
+                    if p >= c.min_period {
+                        format!("制約 {:.2} MHz、満たす", 1e6 / p as f64)
+                    } else {
+                        format!("制約 {:.2} MHz、違反。終点 {}、余裕の和 {:.3} ns", 1e6 / p as f64, c.failing, c.tns as f64 / 1000.0)
+                    }
                 });
                 eprintln!("タイミング: {} 最大 {:.2} MHz（{cons}）", t.net_names[c.net], c.fmax_mhz);
                 let ends = [c.path.pins.first(), c.path.pins.last()].map(|p| p.map(|&(p, _)| &t.graph.cell_names[t.graph.pins[p].cell]));
@@ -952,6 +959,24 @@ fn main() -> Result<()> {
             let speed = speed.map_or_else(|| gowin_sta::delay::speed_of(&db.dev, &device), Ok)?;
             let (t, a) = sta(&db, &arch, &json, &speed, &sdc, nextpnr_bsram_timing)?;
             print!("{}", t.report(&a));
+            // 調べもの用: 接続ごとの (dx, dy, 配線遅延, 配置の見積もり, 重要度) を書き出す
+            if let Some(f) = std::env::var_os("GOWIN_STA_CONNS") {
+                let dm = gowin_sta::delay::DelayModel::new(&db.dev, &arch, &speed)?;
+                let pip = gowin_sta::route_delay::pip_delays(&arch, &dm);
+                let table = gowin_place::timing::DelayTable::build(&arch, &pip);
+                let mut out = String::new();
+                for (net, sinks) in t.graph.sinks.iter().enumerate() {
+                    let Some(dn) = t.graph.driver[net].and_then(|p| t.nodes.get(&p)) else { continue };
+                    let (dx, dy, _) = arch.node_root[*dn as usize];
+                    for &s in sinks {
+                        let Some(sn) = t.nodes.get(&s) else { continue };
+                        let (sx, sy, _) = arch.node_root[*sn as usize];
+                        let est = table.get((dx as u32, dy as u32), (sx as u32, sy as u32));
+                        out += &format!("{} {} {} {} {:.3} {}\n", dx.abs_diff(sx), dy.abs_diff(sy), t.route[s].max, est, a.crit[s], sinks.len());
+                    }
+                }
+                std::fs::write(f, out)?;
+            }
             if let Some(f) = endpoints {
                 let v: Vec<_> = a
                     .endpoints
@@ -967,16 +992,26 @@ fn main() -> Result<()> {
                 std::fs::write(f, serde_json::to_string(&v)?)?;
             }
         }
-        Cmd::Route { netlist, output, family } => {
+        Cmd::Route { netlist, output, family, device } => {
             let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
-            let db = gowin_chipdb::ChipDb::load(&gowin_chipdb::find_apycula_dir()?, &family)?;
-            let arch = gowin_chipdb::arch::Arch::build(&db.dev);
-            let nets = gowin_route::pnrjson::extract_nets(&arch, &json)?;
-            let t = std::time::Instant::now();
-            let routes = gowin_route::router::route(&arch, &nets.nets, &Default::default())?;
-            let npips: usize = routes.iter().map(|r| r.pips.len()).sum();
-            eprintln!("ネット {}、PIP {}（{:.2} 秒）", nets.nets.len(), npips, t.elapsed().as_secs_f64());
-            gowin_route::pnrjson::write_routing(&arch, &mut json, &nets.nets, &routes);
+            if let Some(device) = device {
+                let model = PnrModel::load(&family, &device)?;
+                let nets = gowin_route::pnrjson::extract_nets(&model.arch, &json)?;
+                let t = std::time::Instant::now();
+                let routes = route_timing(&model, &json, &nets.nets, None, false)?;
+                let npips: usize = routes.iter().map(|r| r.pips.len()).sum();
+                eprintln!("ネット {}、PIP {}（{:.2} 秒）", nets.nets.len(), npips, t.elapsed().as_secs_f64());
+                gowin_route::pnrjson::write_routing(&model.arch, &mut json, &nets.nets, &routes);
+            } else {
+                let db = gowin_chipdb::ChipDb::load(&gowin_chipdb::find_apycula_dir()?, &family)?;
+                let arch = gowin_chipdb::arch::Arch::build(&db.dev);
+                let nets = gowin_route::pnrjson::extract_nets(&arch, &json)?;
+                let t = std::time::Instant::now();
+                let routes = gowin_route::router::route(&arch, &nets.nets, &Default::default())?;
+                let npips: usize = routes.iter().map(|r| r.pips.len()).sum();
+                eprintln!("ネット {}、PIP {}（{:.2} 秒）", nets.nets.len(), npips, t.elapsed().as_secs_f64());
+                gowin_route::pnrjson::write_routing(&arch, &mut json, &nets.nets, &routes);
+            }
             std::fs::write(&output, serde_json::to_string(&json)?)?;
         }
         Cmd::Pack { netlist, output, family, apycula } => {

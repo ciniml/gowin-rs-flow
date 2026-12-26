@@ -145,6 +145,9 @@ struct Placer<'a> {
     cols: usize,
     rows: usize,
     logic: Vec<Vec<bool>>,
+    /// FF を置けないスライス (x, y, スライス)。GW5AT-60B では GSR の入力が論理タイルの LSR1 のワイヤなので、
+    /// そのスライスの FF のリセットとぶつかる。
+    ff_block: Vec<(usize, usize, usize)>,
     /// SSRAM を置けるタイル（M タイル）。
     mtile: Vec<Vec<bool>>,
     ssram_loc: Vec<(usize, usize)>,
@@ -836,7 +839,7 @@ impl Placer<'_> {
         x + w.tiles() <= self.cols
             && z0 % w.step() == 0
             && (0..w.tiles()).all(|t| self.logic[y][x + t])
-            && w.ffs.iter().enumerate().all(|(k, f)| f.is_none() || (z0 + k) % 8 < 6)
+            && w.ffs.iter().enumerate().all(|(k, f)| f.is_none() || ((z0 + k) % 8 < 6 && self.ff_ok(x + (z0 + k) / 8, y, (z0 + k) % 8)))
             && (0..w.tiles()).all(|t| self.reg_ok(self.wide_reg[i], x + t, y))
     }
 
@@ -867,8 +870,12 @@ impl Placer<'_> {
             && (x..x + t).all(|tx| self.excl[y][tx] == region::NONE || self.excl[y][tx] == r)
     }
 
-    fn lc_can_go(&self, i: usize, z: usize) -> bool {
-        self.p.lcs[i].ff.is_none() || z < 6
+    fn lc_can_go(&self, i: usize, x: usize, y: usize, z: usize) -> bool {
+        self.p.lcs[i].ff.is_none() || (z < 6 && self.ff_ok(x, y, z))
+    }
+
+    fn ff_ok(&self, x: usize, y: usize, z: usize) -> bool {
+        !self.ff_block.contains(&(x, y, z / 2))
     }
 
     fn chain_fits(&self, i: usize, x: usize, y: usize) -> bool {
@@ -879,7 +886,7 @@ impl Placer<'_> {
         }
         for k in 0..n {
             let (tx, z) = (x + k / 6, k % 6);
-            if !self.logic[y][tx] {
+            if !self.logic[y][tx] || (ch.ffs.get(k).is_some_and(|f| f.is_some()) && !self.ff_ok(tx, y, z)) {
                 return false;
             }
             match self.occ[y][tx][z] {
@@ -909,7 +916,7 @@ impl Placer<'_> {
         };
         for (i, &l) in self.lc_loc.iter().enumerate() {
             put(l, Occ::Lc(i))?;
-            if !self.lc_can_go(i, l.2) || !self.slice_ok(l.0, l.1, l.2) {
+            if !self.lc_can_go(i, l.0, l.1, l.2) || !self.slice_ok(l.0, l.1, l.2) {
                 bail!("配置の誤り: LUT {i} を置けない位置 {l:?} に置いた");
             }
         }
@@ -1147,6 +1154,22 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
             }
         }
     }
+    // GSR の入力が論理タイルの FF の制御信号（CLK・CE・LSR）のワイヤなら、そのスライスに FF を置かない
+    let mut ff_block = Vec::new();
+    for c in &d.cells {
+        if c.typ == "GSR"
+            && let Some((x, y, b)) = &c.bel
+            && let Some(node) = arch.bel(*x, *y, b).and_then(|ab| ab.pin("GSRI"))
+        {
+            let name = arch.node_name(node);
+            let w = name.rsplit('/').next().unwrap_or("");
+            if let Some(k) = ["LSR", "CE", "CLK"].iter().find_map(|p| w.strip_prefix(p)).and_then(|k| k.parse::<usize>().ok())
+                && logic.get(*y).and_then(|r| r.get(*x)).copied().unwrap_or(false)
+            {
+                ff_block.push((*x, *y, k));
+            }
+        }
+    }
     let mut pl = Placer {
         evals: 0,
         median: 0.0,
@@ -1157,6 +1180,7 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         cols,
         rows,
         logic,
+        ff_block,
         mtile,
         ssram_loc: vec![(0, 0); p.ssrams.len()],
         ssram_nets,
@@ -1503,7 +1527,7 @@ fn place_lcs(pl: &mut Placer, tiles: &[(usize, usize)], order: Vec<usize>) -> bo
     'lc: for i in order {
         for &(x, y) in tiles {
             for z in 0..8 {
-                if pl.occ[y][x][z] == Occ::Free && pl.lc_can_go(i, z) && pl.lc_reg_ok(i, x, y) {
+                if pl.occ[y][x][z] == Occ::Free && pl.lc_can_go(i, x, y, z) && pl.lc_reg_ok(i, x, y) {
                     pl.occ[y][x][z] = Occ::Lc(i);
                     if pl.slice_ok(x, y, z) {
                         pl.lc_loc[i] = (x, y, z);
@@ -1549,14 +1573,14 @@ fn try_move(pl: &mut Placer, rng: &mut Rng, rlim: f64, t: f64) -> Option<f64> {
             return None;
         }
         let nz = rng.below(8);
-        if (nx, ny, nz) == (x, y, z) || !pl.lc_can_go(i, nz) || !pl.lc_reg_ok(i, nx, ny) {
+        if (nx, ny, nz) == (x, y, z) || !pl.lc_can_go(i, nx, ny, nz) || !pl.lc_reg_ok(i, nx, ny) {
             return None;
         }
         let other = pl.occ[ny][nx][nz];
         let j = match other {
             Occ::Chain(_) | Occ::Wide(_) | Occ::Ssram(_) => return None,
             Occ::Lc(j) => {
-                if !pl.lc_can_go(j, z) || !pl.lc_reg_ok(j, x, y) {
+                if !pl.lc_can_go(j, x, y, z) || !pl.lc_reg_ok(j, x, y) {
                     return None;
                 }
                 Some(j)
@@ -1620,7 +1644,7 @@ fn try_move(pl: &mut Placer, rng: &mut Rng, rlim: f64, t: f64) -> Option<f64> {
         for (k, &(x, y, z)) in ns.iter().enumerate() {
             match pl.occ[y][x][z] {
                 Occ::Free => {}
-                Occ::Lc(j) if pl.lc_can_go(j, os[k].2) && pl.lc_reg_ok(j, os[k].0, os[k].1) => moved.push((j, k)),
+                Occ::Lc(j) if pl.lc_can_go(j, os[k].0, os[k].1, os[k].2) && pl.lc_reg_ok(j, os[k].0, os[k].1) => moved.push((j, k)),
                 _ => return None,
             }
         }
