@@ -264,6 +264,9 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
     for (pat, loc) in &cst.ins_loc {
         let hits: Vec<CellId> = plls.iter().copied().filter(|&c| crate::cst::glob(pat.as_bytes(), base(&d.cells[c].name).as_bytes())).collect();
         if hits.is_empty() {
+            if d.cells.iter().any(|c| c.typ == "PLLA" && crate::cst::glob(pat.as_bytes(), base(&c.name).as_bytes())) {
+                continue;
+            }
             log::warn!("CST の INS_LOC \"{pat}\" に合う PLL がない（INS_LOC は PLL だけに効く）");
             continue;
         }
@@ -298,13 +301,35 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         fixed.push(Fixed { cell: c, x, y });
     }
 
-    // GW5A 系の PLLA: DB の extra_func の場所に (row, col) の順に置く。つながっていない入力は GND にする
-    let mut plla_sites = dev.plla.iter().filter(|p| !dev.disabled_pll.contains(&(p.row, p.col)));
-    for c in 0..d.cells.len() {
-        if d.cells[c].typ != "PLLA" {
+    // GW5A 系の PLLA: CST の INS_LOC があればその場所、なければ DB の extra_func の場所に (row, col) の順に置く。
+    // つながっていない入力は GND にする
+    let pllas: Vec<CellId> = (0..d.cells.len()).filter(|&c| d.cells[c].typ == "PLLA").collect();
+    let mut plla_at: HashMap<CellId, usize> = HashMap::new();
+    for (pat, loc) in &cst.ins_loc {
+        let hits: Vec<CellId> = pllas.iter().copied().filter(|&c| crate::cst::glob(pat.as_bytes(), base(&d.cells[c].name).as_bytes())).collect();
+        if hits.is_empty() {
             continue;
         }
-        let p = plla_sites.next().ok_or_else(|| anyhow!("PLLA が足りない（{} 個）", dev.plla.len()))?;
+        let site = crate::cst::parse_rect(loc).filter(|&(x0, x1, y0, y1)| x0 == x1 && y0 == y1).map(|(x, _, y, _)| (x, y));
+        let Some(i) = site.and_then(|(x, y)| dev.plla.iter().position(|p| (p.col as usize, p.row as usize) == (x, y))) else {
+            let names: Vec<String> = dev.plla.iter().map(|p| format!("R{}C{}", p.row + 1, p.col + 1)).collect();
+            bail!("CST の INS_LOC \"{pat}\" {loc} は PLLA の場所ではない（{}）", names.join("・"));
+        };
+        for c in hits {
+            if let Some((&o, _)) = plla_at.iter().find(|&(&o, &j)| j == i && o != c) {
+                bail!("PLLA {} と {} を同じ場所 {loc} に置けない", d.cells[o].name, d.cells[c].name);
+            }
+            plla_at.insert(c, i);
+        }
+    }
+    let mut plla_sites =
+        (0..dev.plla.len()).filter(|&i| !dev.disabled_pll.contains(&(dev.plla[i].row, dev.plla[i].col)) && !plla_at.values().any(|&j| j == i));
+    for &c in &pllas {
+        let i = match plla_at.get(&c) {
+            Some(&i) => i,
+            None => plla_sites.next().ok_or_else(|| anyhow!("PLLA が足りない（{} 個）", dev.plla.len()))?,
+        };
+        let p = &dev.plla[i];
         for (pin, _) in &p.inputs {
             if d.cells[c].port(pin).is_none() {
                 d.connect(c, pin, Dir::In, gnd);
