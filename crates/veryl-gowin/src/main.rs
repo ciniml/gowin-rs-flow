@@ -1025,7 +1025,7 @@ fn main() -> Result<()> {
                 None => Default::default(),
             };
             let speed = speed.map_or_else(|| gowin_sta::delay::speed_of(&db.dev, &device), Ok)?;
-            let (t, a) = sta(&db, &arch, &json, &speed, &sdc, nextpnr_bsram_timing)?;
+            let (mut t, a) = sta(&db, &arch, &json, &speed, &sdc, nextpnr_bsram_timing)?;
             print!("{}", t.report(&a));
             // 調べもの用: 接続ごとの (dx, dy, 配線遅延, 配置の見積もり, 重要度) を書き出す
             if let Some(f) = std::env::var_os("GOWIN_STA_CONNS") {
@@ -1042,6 +1042,49 @@ fn main() -> Result<()> {
                         let est = table.get((dx as u32, dy as u32), (sx as u32, sy as u32));
                         out += &format!("{} {} {} {} {:.3} {}\n", dx.abs_diff(sx), dy.abs_diff(sy), t.route[s].max, est, a.crit[s], sinks.len());
                     }
+                }
+                std::fs::write(f, out)?;
+            }
+            // 調べもの用: 余裕の小さい経路（GOWIN_STA_PATHS_N 本、既定 200）を 1 行ずつ書き出す:
+            // 余裕、LUT 段数、セルの遅延、配線の遅延、経路上の最大ファンアウトとそのネット、起点・終点のネット
+            if let Some(f) = std::env::var_os("GOWIN_STA_PATHS") {
+                let n: usize = std::env::var("GOWIN_STA_PATHS_N").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+                t.graph.report_paths = n;
+                let pa = t.analyze(&sdc);
+                let g = &t.graph;
+                let mut out = String::new();
+                for (path, slack) in &pa.top_paths {
+                    let (mut luts, mut cell, mut wire, mut fo, mut fo_net) = (0, 0i64, 0i64, 0usize, String::new());
+                    let mut prev = path.launch_latency;
+                    for &(p, at) in &path.pins {
+                        let pin = &g.pins[p];
+                        if pin.out {
+                            let ty = &g.cell_types[pin.cell];
+                            if ty.starts_with("LUT") || ty.starts_with("MUX2") {
+                                luts += 1;
+                            }
+                            let k = g.sinks[pin.net].len();
+                            if k > fo {
+                                fo = k;
+                                fo_net = t.net_names[pin.net].clone();
+                            }
+                            cell += at - prev;
+                        } else {
+                            wire += at - prev;
+                        }
+                        prev = at;
+                    }
+                    let first = &g.pins[path.pins[0].0];
+                    let last = &g.pins[path.pins.last().unwrap().0];
+                    out += &format!(
+                        "{:.3} luts={luts} cell={:.3} wire={:.3} fo={fo} {fo_net} | {} -> {}.{}\n",
+                        *slack as f64 / 1000.0,
+                        cell as f64 / 1000.0,
+                        wire as f64 / 1000.0,
+                        t.net_names[first.net],
+                        g.cell_names[last.cell],
+                        last.port
+                    );
                 }
                 std::fs::write(f, out)?;
             }
