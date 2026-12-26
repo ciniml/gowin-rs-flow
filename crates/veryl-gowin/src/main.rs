@@ -727,8 +727,9 @@ fn pnr_seeds(
         }
         match r {
             Ok((routed, log, tm, a)) => {
-                // IO ロジックのリセットの到着が FCLK の端に近いものは、ほかがあれば選ばない
-                let sc = timing_score(&a) + if a.iologic.iter().any(|sp| sp.near_edge()) { 1e12 } else { 0.0 };
+                // IO ロジックのリセットの到着が FCLK の端に近いものは、ほかがあれば選ばない（到着の幅が広く、どの配置でも
+                // 倍数をまたぐものは、たまたま離れたシードを選んでも意味がないので見ない）
+                let sc = timing_score(&a) + if a.iologic.iter().any(|sp| sp.near_edge() && sp.avoidable()) { 1e12 } else { 0.0 };
                 if tries > 1 {
                     let f: Vec<String> = a.clocks.iter().map(|c| format!("{:.2}", c.fmax_mhz)).collect();
                     eprintln!("配置配線 シード {sd}: 最大 {} MHz", f.join("・"));
