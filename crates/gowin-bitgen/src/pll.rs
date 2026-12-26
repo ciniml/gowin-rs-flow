@@ -256,8 +256,11 @@ pub fn attrvals_plla(db: &ChipDb, parms: &BTreeMap<String, String>) -> Result<Ha
     set("A_IDIV_SEL", V::N(idiv))?;
     set("A_ODIV0_SEL", V::N(num("ODIV0_SEL", 8)?))?;
     set("A_ODIV0_FRAC_SEL", V::N(num("ODIV0_FRAC_SEL", 0)?))?;
+    // 使わない出力（CLKOUTn_EN = FALSE）の分周器は、公式ツールでは何も書かない
     for i in 1..7 {
-        set(&format!("A_ODIV{i}_SEL"), V::N(num(&format!("ODIV{i}_SEL"), 8)?))?;
+        if get(&format!("CLKOUT{i}_EN"), "TRUE") != "FALSE" {
+            set(&format!("A_ODIV{i}_SEL"), V::N(num(&format!("ODIV{i}_SEL"), 8)?))?;
+        }
     }
     let mdiv = num("MDIV_SEL", 8)?;
     set("A_MDIV_SEL", V::N(mdiv))?;
@@ -304,11 +307,11 @@ pub fn attrvals_plla(db: &ChipDb, parms: &BTreeMap<String, String>) -> Result<Ha
     // 内部の帰還だけ
     let fref = fclkin / idiv as f64;
     let fvco = fref * fbdiv as f64 * mdiv as f64;
-    let (mut fclkin_idx, icp, r_idx) = pump(Series::Gw5a, fref, fvco);
-    set("KVCO", V::N(fclkin_idx / 16))?;
-    if fvco > 1400.0 {
-        fclkin_idx += 1;
-    }
+    let (fclkin_idx, icp, r_idx) = pump(Series::Gw5a, fref, fvco);
+    // KVCO（VCO の利得）は公式ツールでは VCO の周波数で決まる: 810〜1188 MHz で 2、1404〜1593 MHz で 3
+    // （FCLKIN 27・50 MHz、GW5A-25A で確かめた）。gowin_pack は基準周波数の番号 / 16 にしている（27 MHz で 1）
+    // FLDCOUNT は VCO の周波数によらない（gowin_pack は 1400 MHz を超えると 1 足すが、公式ツールは足さない）
+    set("KVCO", V::N(if fvco > 1400.0 { 3 } else { 2 }))?;
     set("A_ICP_SEL", V::N(icp))?;
     if let Some(r) = r_idx {
         set("A_LPF_RES_SEL", V::S(&format!("R{r}")))?;
