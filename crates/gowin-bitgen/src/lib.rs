@@ -300,6 +300,8 @@ struct Diff {
     terminated: bool,
     /// ELVDS の出力の VCCIO。
     elvds_out: BTreeSet<String>,
+    /// TLVDS の出力の駆動電流（CST の DRIVE。mA）。公式ツールはバンクの DIFFDRIVE に入れる（既定の 3.5 はヒューズなし）。
+    drive: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -383,6 +385,7 @@ impl Bank {
                 vccio: self.io_type_vccio(&t, Some(i))?,
                 terminated: !is_output && (t.starts_with("SSTL") || t.starts_with("HSTL")),
                 elvds_out: if is_output && !tlvds { BTreeSet::from([self.io_type_vccio(&t, Some(i))?]) } else { BTreeSet::new() },
+                drive: if tlvds && is_output { self.bels[i].attrs.get("DRIVE").filter(|s| !s.is_empty()).cloned() } else { None },
             };
             self.diff = Some(match self.diff.take() {
                 None => new,
@@ -390,7 +393,13 @@ impl Bank {
                     let terminated = old.terminated || new.terminated;
                     let vccio = if volts(&new.vccio) > volts(&old.vccio) { &new } else { &old }.vccio.clone();
                     let elvds_out = &old.elvds_out | &new.elvds_out;
-                    Diff { vccio, terminated, elvds_out, ..if new.tlvds && !old.tlvds { new } else { old } }
+                    if let (Some(a), Some(b)) = (&old.drive, &new.drive)
+                        && a != b
+                    {
+                        bail!("差動出力の DRIVE が衝突: {} は {b}、ほかは {a}", self.bels[i].name);
+                    }
+                    let drive = old.drive.clone().or(new.drive.clone());
+                    Diff { vccio, terminated, elvds_out, drive, ..if new.tlvds && !old.tlvds { new } else { old } }
                 }
             });
             if is_output {
@@ -1273,6 +1282,9 @@ impl Packer<'_> {
                 if d.terminated {
                     db.add_attr_val("IOB", "iob", "IO_BANK", "I50", &mut av)?;
                 }
+                if let Some(dr) = d.drive.as_deref().filter(|v| *v != "3.5") {
+                    db.add_attr_val("IOB", "iob", "DIFFDRIVE", dr, &mut av)?;
+                }
             }
             // SSTL・HSTL のバンク（出力だけのバンクも。DDR3 の SSTL15 で公式ツールと比べた）
             if matches!(bank.io_type(), Some("SSTL" | "HSTL")) {
@@ -1282,6 +1294,14 @@ impl Packer<'_> {
             let mut b = db.bank_fuses(ttyp, &av, "BANK", bn)?;
             b.extend(db.bank_io_fuses(ttyp, &av)?);
             self.fuses.set(db, bank.x, bank.y, b);
+            // 同じバンクのほかのタイル（GW5A-25A のバンク 1・3）にも、そのタイルの表で書く（公式ツールと同じ。
+            // バンク 1 の VCCIO・DIFFDRIVE は (91, 0) のタイルにある）
+            for (x, y) in db.dev.all_bank_tiles(bn) {
+                if (x, y) != (bank.x, bank.y) {
+                    let b = db.bank_fuses(db.dev.ttyp(x, y), &av, "BANK", bn)?;
+                    self.fuses.set(db, x, y, b);
+                }
+            }
         }
 
         // 使っている IO
@@ -1508,7 +1528,19 @@ fn diff_io_attrvals(db: &ChipDb, bel: &IoBel, dt: &str, bank_vccio: &str) -> Res
         let v = if a == "DIFFRESISTOR" && tlvds_iobuf_25a && bel.idx == "A" && !bel.attrs.contains_key(a) { "ON" } else { v };
         db.add_attr_val("IOB", "iob", a, v, &mut av)?;
     }
+    if dt == "TLVDS_OBUF" && db.dev.family == "GW5A-25A" {
+        // 公式ツールと同じ: P・N の両方に IOB_UNKNOWN51 = TRIMUX と IOB_GW5_ADC_DYN_IN = ENABLE、N 側も LVDS_OUT = ON
+        db.add_attr_val("IOB", "iob", "IOB_UNKNOWN51", "TRIMUX", &mut av)?;
+        db.add_attr_val("IOB", "iob", "IOB_GW5_ADC_DYN_IN", "ENABLE", &mut av)?;
+        if bel.idx == "B" {
+            db.add_attr_val("IOB", "iob", "LVDS_OUT", "ON", &mut av)?;
+        }
+    }
     if tlvds_iobuf_25a {
+        // 公式ツールは P・N の両方に IOB_UNKNOWN51 = TRIMUX と IOB_GW5_ADC_DYN_IN = ENABLE を入れる（ないと実機で
+        // 入力が読めない。DisplayPort の AUX で確かめた）
+        db.add_attr_val("IOB", "iob", "IOB_UNKNOWN51", "TRIMUX", &mut av)?;
+        db.add_attr_val("IOB", "iob", "IOB_GW5_ADC_DYN_IN", "ENABLE", &mut av)?;
         // 公式ツールと同じ（小さい設計を公式ツールに通して合わせた）: P 側は終端の値 100、N 側も LVDS_OUT = ON
         if bel.idx == "A" && bel.attrs.get("DIFFRESISTOR").is_none_or(|v| v == "ON") {
             db.add_attr_val("IOB", "iob", "DIFF_RESISTOR_VALUE", "100", &mut av)?;

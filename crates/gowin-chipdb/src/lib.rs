@@ -277,6 +277,20 @@ impl Device {
 
     /// バンク番号 → バンクのヒューズを持つタイルの (x, y)。`BANKn` という BEL を持つタイルを走査する
     /// （同じ番号が複数あれば後勝ち。`chipdb.Device.bank_tiles` と同じ）。
+    /// バンク番号 → `BANKn` という BEL を持つタイルのすべて（GW5A-25A のバンク 1・3 は 2 タイル。公式ツールは両方に書く）。
+    pub fn all_bank_tiles(&self, bank: i64) -> Vec<(usize, usize)> {
+        let name = format!("BANK{bank}");
+        let mut res = Vec::new();
+        for row in 0..self.rows() {
+            for col in 0..self.cols() {
+                if self.tile(col, row).bels.contains_key(&name) {
+                    res.push((col, row));
+                }
+            }
+        }
+        res
+    }
+
     pub fn bank_tiles(&self) -> Vec<(i64, (usize, usize))> {
         let mut res: Vec<(i64, (usize, usize))> = Vec::new();
         for row in 0..self.rows() {
