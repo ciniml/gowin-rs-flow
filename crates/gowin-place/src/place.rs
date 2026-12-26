@@ -898,6 +898,11 @@ impl Placer<'_> {
         true
     }
 
+    /// チェーンの FF を (x, y) からの位置に置けるか（GSR のスライス）。
+    fn chain_ff_ok(&self, i: usize, x: usize, y: usize) -> bool {
+        self.p.chains[i].ffs.iter().enumerate().all(|(k, f)| f.is_none() || self.ff_ok(x + k / 6, y, k % 6))
+    }
+
     fn set_chain(&mut self, i: usize, x: usize, y: usize, occ: Occ) {
         for k in 0..self.p.chains[i].alus.len() {
             self.occ[y][x + k / 6][k % 6] = occ;
@@ -933,6 +938,9 @@ impl Placer<'_> {
         for (i, &(x, y)) in self.ssram_loc.iter().enumerate() {
             for z in 0..8 {
                 put((x, y, z), Occ::Ssram(i))?;
+            }
+            if !self.chain_ff_ok(i, x, y) {
+                bail!("配置の誤り: ALU チェーン {i} の FF を GSR のスライスに置いた（({x}, {y})）");
             }
         }
         if occ != self.occ {
@@ -1692,7 +1700,7 @@ fn move_chain(pl: &mut Placer, rng: &mut Rng, i: usize, (nx, ny): (usize, usize)
     let (x, y) = pl.chain_loc[i];
     let ch = &pl.p.chains[i];
     let (n, tiles) = (ch.alus.len(), ch.tiles());
-    if nx + tiles > pl.cols || !(nx..nx + tiles).all(|tx| pl.logic[ny][tx]) || !pl.chain_reg_ok(i, nx, ny) {
+    if nx + tiles > pl.cols || !(nx..nx + tiles).all(|tx| pl.logic[ny][tx]) || !pl.chain_reg_ok(i, nx, ny) || !pl.chain_ff_ok(i, nx, ny) {
         return None;
     }
     let mut lcs: Vec<usize> = Vec::new();
@@ -1700,13 +1708,13 @@ fn move_chain(pl: &mut Placer, rng: &mut Rng, i: usize, (nx, ny): (usize, usize)
     for k in 0..n {
         match pl.occ[ny][nx + k / 6][k % 6] {
             Occ::Free => {}
-            Occ::Lc(j) if pl.lc_reg_ok(j, x + k / 6, y) => lcs.push(j),
+            Occ::Lc(j) if pl.lc_reg_ok(j, x + k / 6, y) && pl.lc_can_go(j, x + k / 6, y, k % 6) => lcs.push(j),
             Occ::Lc(_) => return None,
             Occ::Chain(j) if j == i || chains.last() == Some(&j) => {}
             Occ::Chain(j) => {
                 // 行き先の範囲に丸ごと入っているものだけ
                 let jx = pl.chain_loc[j].0;
-                if jx < nx || (jx - nx) * 6 + pl.p.chains[j].alus.len() > n || !pl.chain_reg_ok(j, jx - nx + x, y) {
+                if jx < nx || (jx - nx) * 6 + pl.p.chains[j].alus.len() > n || !pl.chain_reg_ok(j, jx - nx + x, y) || !pl.chain_ff_ok(j, jx - nx + x, y) {
                     return None;
                 }
                 chains.push(j);

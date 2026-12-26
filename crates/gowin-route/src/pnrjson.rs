@@ -44,7 +44,7 @@ pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
     let mut forbid: HashMap<String, Vec<gowin_chipdb::arch::PipId>> = HashMap::new();
     // IO ロジック（シリアライザなど）のリセットの終点（LW に載せるネットを選ぶのに使う）
     let mut iol_reset: std::collections::HashSet<NodeId> = Default::default();
-    let mut sink_owner: HashMap<NodeId, (String, String)> = HashMap::new();
+    let mut sink_owner: HashMap<NodeId, (String, String, String)> = HashMap::new();
     for (cname, c) in m["cells"].as_object().unwrap() {
         let typ = c["type"].as_str().unwrap_or("");
         let conns = c["connections"].as_object().unwrap();
@@ -126,10 +126,13 @@ pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
                     snk.entry(n.clone()).or_default().push(n2);
                 }
                 if !out
-                    && let Some((oc, on)) = sink_owner.insert(node, (cname.clone(), n.clone()))
+                    && let Some((oc, on, ob)) = sink_owner.insert(node, (cname.clone(), n.clone(), format!("X{x}Y{y}/{belname}")))
                     && on != n
                 {
-                    bail!("{} のピンに 2 つのネットがつながる: {oc} の {on} と {cname} の {n}（配置の誤り）", arch.node_name(node));
+                    bail!(
+                        "{} のピンに 2 つのネットがつながる: {oc}（{ob}）の {on} と {cname}（X{x}Y{y}/{belname}）の {n}（配置の誤り）",
+                        arch.node_name(node)
+                    );
                 }
                 if out { drv.entry(n).or_default().push(node) } else { snk.entry(n).or_default().push(node) }
             }
