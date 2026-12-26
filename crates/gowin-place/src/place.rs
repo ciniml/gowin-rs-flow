@@ -201,6 +201,8 @@ struct Placer<'a> {
     dsp_conns: Vec<Vec<usize>>,
     /// 動かせる組（セルがあり、サイトをまたぐ鎖がない）。
     dsp_movable: Vec<usize>,
+    /// サイトの種類（DSP・BSRAM）→ その種類のサイト。
+    dsp_kind_sites: Vec<Vec<usize>>,
     /// 単位 → 配置の領域（[`region::NONE`] なら制約なし）。
     lc_reg: Vec<u16>,
     chain_reg: Vec<u16>,
@@ -1059,6 +1061,10 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         dsp_group[g].push(k);
     }
     let dsp_movable: Vec<usize> = (0..ngroups).filter(|&g| !dsp_group[g].is_empty() && !p.dsp.locked[g]).collect();
+    let mut dsp_kind_sites = vec![Vec::new(); 2];
+    for s in 0..ngroups {
+        dsp_kind_sites[p.dsp.kind_of(s) as usize].push(s);
+    }
     let mut key_ids: HashMap<crate::pack::FfKey, u32> = HashMap::new();
     let mut key_of = |f: Option<CellId>| {
         f.map_or(0, |f| {
@@ -1203,6 +1209,7 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         dsp_nets,
         dsp_conns: vec![Vec::new(); p.dsp.cells.len()],
         dsp_movable,
+        dsp_kind_sites,
         lc_reg,
         chain_reg,
         wide_reg,
@@ -1845,8 +1852,10 @@ fn move_ssram(
 fn move_dsp(pl: &mut Placer, rng: &mut Rng, i: usize, t: f64) -> Option<f64> {
     let n = pl.p.dsp.sites.len();
     let g = pl.dsp_movable[i];
-    let target = rng.below(n);
     let a = pl.dsp_site[g];
+    // 同じ種類（DSP・BSRAM）のサイトとだけ入れ替える
+    let same = &pl.dsp_kind_sites[pl.p.dsp.kind_of(a) as usize];
+    let target = same[rng.below(same.len())];
     if target == a {
         return None;
     }

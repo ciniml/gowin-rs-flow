@@ -420,12 +420,11 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
     }
 
     // BSRAM（出力レジスタの手当てで FF、BLKSEL の手当てで LUT を足すので、LUT・FF のパッキングより前）
-    for (c, x, y) in crate::bsram::pack(d, dev, &cst.regions)? {
-        fixed.push(Fixed { cell: c, x, y });
-    }
+    let bsram = crate::bsram::pack(d, dev, &cst.regions)?;
 
-    // DSP の乗算器（最初の配置。焼きなましでサイトの中身を入れ替える）
-    let dsp = crate::dsp::pack(d, dev)?;
+    // DSP の乗算器（最初の配置。焼きなましでサイトの中身を入れ替える）。BSRAM も同じく入れ替える
+    let mut dsp = crate::dsp::pack(d, dev)?;
+    dsp.add_bsram(bsram);
     for &(c, s) in &dsp.cells {
         let (x, y) = dsp.sites[s];
         fixed.push(Fixed { cell: c, x, y });

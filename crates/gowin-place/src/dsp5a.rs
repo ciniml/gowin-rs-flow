@@ -139,7 +139,7 @@ pub fn pack(d: &mut Design, dev: &Device) -> Result<DspPlan> {
             }
         }
     }
-    Ok(DspPlan { sites, cells: placed, cas: vec![(false, false); 2 * n], locked })
+    Ok(DspPlan { sites, cells: placed, cas: vec![(false, false); 2 * n], locked, kind: Vec::new() })
 }
 
 /// 鎖でつながる次のタイル（nextpnr の `get_dsp_next_in_chain_5a`）: 同じ行の 3 列右。中央（DSP の並びの切れ目）を

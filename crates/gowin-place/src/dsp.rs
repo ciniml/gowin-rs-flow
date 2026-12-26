@@ -318,9 +318,28 @@ pub struct DspPlan {
     /// マクロ（サイト × 2）ごとの (鎖へ出す, 鎖から足す)。
     pub cas: Vec<(bool, bool)>,
     pub locked: Vec<bool>,
+    /// サイトの種類（0: DSP、1: BSRAM）。空なら全部 DSP。入れ替えは同じ種類のサイトの間だけ。
+    pub kind: Vec<u8>,
 }
 
 impl DspPlan {
+    pub fn kind_of(&self, s: usize) -> u8 {
+        self.kind.get(s).copied().unwrap_or(0)
+    }
+
+    /// BSRAM のサイトを足す（BSRAM も焼きなましでサイトの中身を入れ替える。種類 1）。
+    pub fn add_bsram(&mut self, b: crate::bsram::BsramPlan) {
+        let off = self.sites.len();
+        self.kind.resize(off, 0);
+        for (i, s) in b.sites.into_iter().enumerate() {
+            self.sites.push(s);
+            self.kind.push(1);
+            self.cas.extend([(false, false), (false, false)]);
+            self.locked.push(b.locked[i]);
+        }
+        self.cells.extend(b.cells.into_iter().map(|(c, s)| (c, off + s)));
+    }
+
     /// マクロ li の鎖でつながる次のマクロ（同じ行）。
     pub fn next_macro(&self, li: usize) -> Option<usize> {
         if li % 2 == 0 {
@@ -664,5 +683,5 @@ pub fn pack(d: &mut Design, dev: &Device) -> Result<DspPlan> {
         }
     }
     let cells = out.iter().map(|&(c, x, y)| (c, site_of(x, y))).collect();
-    Ok(DspPlan { sites: sites.clone(), cells, cas, locked })
+    Ok(DspPlan { sites: sites.clone(), cells, cas, locked, kind: Vec::new() })
 }

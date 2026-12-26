@@ -430,10 +430,20 @@ fn pack_sp(d: &mut Design, cx: &Ctx, c: CellId) -> Result<()> {
 /// BSRAM を nextpnr のパッキング後の形にし、空いている BSRAM の BEL に順に置く。置いたセルを返す。
 /// 配置の領域（.cst の GRP_LOC）に名前の合う BSRAM は、先にその領域の中の場所に置く。ほかの BSRAM は exclusive の
 /// 領域の中に置かない（BSRAM は焼きなましで動かさないので、ここで決まる）。
-pub fn pack(d: &mut Design, dev: &Device, regions: &[crate::cst::Region]) -> Result<Vec<(CellId, usize, usize)>> {
+/// BSRAM のサイトと最初の配置（配置で中身を入れ替える。[`crate::dsp::DspPlan::add_bsram`]）。
+#[derive(Clone, Debug, Default)]
+pub struct BsramPlan {
+    pub sites: Vec<(usize, usize)>,
+    /// (セル, サイトの番号)。
+    pub cells: Vec<(CellId, usize)>,
+    /// 動かさない（入れ替えない）サイト: 配置の領域を指定したセルのサイトと、exclusive の領域の中の空きのサイト。
+    pub locked: Vec<bool>,
+}
+
+pub fn pack(d: &mut Design, dev: &Device, regions: &[crate::cst::Region]) -> Result<BsramPlan> {
     let cells: Vec<CellId> = (0..d.cells.len()).filter(|&c| !d.cells[c].dead && is_bsram_prim(&d.cells[c].typ)).collect();
     if cells.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BsramPlan::default());
     }
     let (_, users) = d.net_users();
     let cx = Ctx { flags: &dev.chip_flags, users };
@@ -490,11 +500,18 @@ pub fn pack(d: &mut Design, dev: &Device, regions: &[crate::cst::Region]) -> Res
         used[s] = true;
         at[k] = Some(s);
     }
+    let mut locked: Vec<bool> = sites.iter().map(|&s| in_excl(s)).collect();
+    for (k, &c) in cells.iter().enumerate() {
+        if region_of(c).is_some() {
+            locked[at[k].unwrap()] = true;
+        }
+    }
     let mut out = Vec::new();
     for (k, &c) in cells.iter().enumerate() {
-        let (x, y) = sites[at[k].unwrap()];
+        let s = at[k].unwrap();
+        let (x, y) = sites[s];
         d.cells[c].bel = Some((x, y, "BSRAM".into()));
-        out.push((c, x, y));
+        out.push((c, s));
     }
-    Ok(out)
+    Ok(BsramPlan { sites, cells: out, locked })
 }
