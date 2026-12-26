@@ -61,6 +61,15 @@ SerDes のブロック（`GTR12_QUADA`・`GTR12_UPARA`）も Apicula の DB に�
   バイナリや暗号化された IP は読んでいません。
 - `scripts/gw5at60b_gtr.py` で、試験の回路を作り、GOWIN EDA に通して、ファイルを作り直せます。
 
+`GW_JTAG` もこのチップの Apicula の DB にありません。ポートがファブリックにつながる場所、設定のビットのタイル、
+JTAG のピンからファブリックへのワイヤ、そのピンに Gowin EDA が立てる IO のビット（2 本は Apicula の DB に IO が
+ありません）を `crates/gowin-chipdb/data/gw5at60b_jtag.json` に持ちます。
+
+- ワイヤは、ベンダーの `.dat` の `JtagIns`・`JtagOuts` の表を Apicula の `dat_parser` で読んだものです。タイルと
+  ビットは SerDes と同じく普通の試験の回路で測りました（出力を 2 進の番号に従って FF で受ける回路と、GW_JTAG と
+  そのパッドのあるなしでのビットストリームの比較）。
+- `scripts/gw5at60b_jtag.py` で、試験の回路を作り、GOWIN EDA に通して、ファイルを作り直せます。
+
 ## 利用者への注意
 
 - このツールを使うのに要るのは Apicula で、GOWIN EDA は要りません。Apicula は、GOWIN EDA のデータファイルから

@@ -197,12 +197,26 @@ pub struct Plla {
 pub struct Jtag {
     pub row: u32,
     pub col: u32,
-    /// ポート名 → タイルのワイヤ名（パッドのポートと `pause_dr_o` を除く）。
-    pub inputs: Vec<(String, String)>,
-    pub outputs: Vec<(String, String)>,
+    /// ポート名 → (行, 列, ワイヤ名)（パッドのポートと `pause_dr_o` を除く）。GW1N・GW2A はセルのタイル、
+    /// GW5AT-60B は 2 つのタイルにまたがる。
+    pub inputs: Vec<(String, (u32, u32, String))>,
+    pub outputs: Vec<(String, (u32, u32, String))>,
     /// JTAG のピンの IO の位置名（`IOL11A` など）。Gowin EDA は GW_JTAG を使うと、これらを IBUF（TMS・TCK・TDI）と
     /// OBUF（TDO）にする（OBUF の入力は配線しない）。
     pub pads: Vec<(String, String)>,
+    /// GW5AT-60B: JTAG のピンからファブリックへのワイヤ（パッドのポート名 → (行, 列, ワイヤ名)）。パッドを GW_JTAG と
+    /// ロジックの両方につないだとき、ロジックはここから受ける。BEL のピンの名前は `tck_pad_fabric` など（`_i` を `_fabric` に）。
+    pub taps: Vec<(String, (u32, u32, String))>,
+    /// CFG の `JTAG_ER1`・`JTAG_ER2` のタイル（行, 列）。
+    pub cfg: (u32, u32),
+    /// GW5AT-60B: パッドのポートを IBUF・OBUF につないだときに Gowin EDA が立てる、JTAG のピンの IO のビット
+    /// （行, 列, タイルの中の行, 列, 値）。Apicula の DB に IOB のないピン（TDI の R13、TDO の U13）があるので、ビットのまま持つ。
+    pub pad_bits: Vec<(u32, u32, u32, u32, u8)>,
+}
+
+/// GW_JTAG のパッドからファブリックへの BEL のピンの名前（`tck_pad_i` → `tck_pad_fabric`）。
+pub fn jtag_tap_pin(pad: &str) -> String {
+    format!("{}_fabric", pad.trim_end_matches("_i"))
 }
 
 impl Device {

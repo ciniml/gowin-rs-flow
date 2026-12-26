@@ -163,8 +163,16 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         fixed.push(Fixed { cell: gsr, x: *gx as usize, y: *gy as usize });
     }
 
+    // GW_JTAG のパッドのポート（tck_pad_i など。JTAG のピンは専用なので配線しない）: つないだ IBUF・OBUF を外し、
+    // セルに JTAG_PADS を付ける（GW5AT-60B では Gowin EDA と同じく JTAG のピンの IO のビットを立てる）。
+    // pause_dr_o はファブリックにつながっていない（Gowin EDA も配線しない。配線のない入力は 1 になる）ので、利用者は VCC にする
+    jtag_pads(d, dev)?;
+
     // IO
     for c in 0..d.cells.len() {
+        if d.cells[c].dead {
+            continue;
+        }
         let typ = d.cells[c].typ.clone();
         let pad_port = match typ.as_str() {
             "IBUF" => "I",
@@ -732,4 +740,84 @@ fn gtr_base(name: &str) -> &str {
     } else {
         n.trim_end_matches(|c: char| c.is_ascii_digit())
     }
+}
+
+/// GW_JTAG のパッドのポートと pause_dr_o の始末（上を参照）。パッドを GW_JTAG とロジックの両方につないだとき
+/// （JTAG のピンをロジックでも見る）は、ロジックを GW_JTAG のピン `tck_pad_fabric` など（ピンからファブリックへの
+/// ワイヤ。GW5AT-60B の補助データ）から受けるようにする。
+fn jtag_pads(d: &mut Design, dev: &Device) -> Result<()> {
+    let Some(j) = (0..d.cells.len()).find(|&c| !d.cells[c].dead && d.cells[c].typ == "GW_JTAG") else { return Ok(()) };
+    let (drv, users) = d.net_users();
+    let only_pins = |p: &str| anyhow!("GW_JTAG の {p} は JTAG のピン（上位のポート）にだけつなぐ（IBUF・OBUF を挟んでよい）");
+    let mut pads = false;
+    for p in ["tck_pad_i", "tms_pad_i", "tdi_pad_i", "tdo_pad_o"] {
+        let Some(net) = d.cells[j].port(p) else { continue };
+        pads = true;
+        // パッドと GW_JTAG の間の IBUF・OBUF（重なっていればすべて）を外す。途中のネットのほかの利用者（ロジック）は、
+        // 入力のパッドならピンからファブリックへのワイヤにつなぎ替える
+        let mut chain = vec![j];
+        let mut fabric: Vec<(CellId, String)> = Vec::new();
+        let mut n = net;
+        loop {
+            if p == "tdo_pad_o" {
+                let us = &users[n];
+                if us.len() > 1 || us.iter().any(|(c, _)| d.cells[*c].typ != "OBUF") {
+                    return Err(only_pins(p));
+                }
+                let Some(&(c, _)) = us.first() else { break };
+                d.cells[c].dead = true;
+                match d.cells[c].port("O") {
+                    Some(nn) => n = nn,
+                    None => break,
+                }
+            } else {
+                fabric.extend(users[n].iter().filter(|(c, _)| !chain.contains(c)).cloned());
+                match &drv[n] {
+                    Some((c, q)) if q == "O" && d.cells[*c].typ == "IBUF" => {
+                        let c = *c;
+                        d.cells[c].dead = true;
+                        chain.push(c);
+                        match d.cells[c].port("I") {
+                            Some(nn) => n = nn,
+                            None => break,
+                        }
+                    }
+                    Some(_) => return Err(only_pins(p)),
+                    None => break,
+                }
+            }
+        }
+        if fabric.is_empty() {
+            continue;
+        }
+        let tap = dev.jtag.as_ref().and_then(|jt| jt.taps.iter().find(|(q, _)| q == p));
+        if tap.is_none() {
+            bail!("このデバイスでは GW_JTAG の {p} をロジックにもつなげない（ピンからファブリックへのワイヤがわからない）");
+        }
+        let pin = gowin_chipdb::jtag_tap_pin(p);
+        let tn = d.add_net(&format!("$JTAG_{pin}"));
+        d.connect(j, &pin, Dir::Out, tn);
+        for (c, q) in fabric {
+            if let Some(port) = d.cells[c].ports.iter_mut().find(|x| x.name == q) {
+                port.net = Some(tn);
+            }
+        }
+    }
+    d.cells[j].ports.retain(|p| !p.name.ends_with("_pad_i") && p.name != "tdo_pad_o");
+    if pads {
+        d.cells[j].params.insert("JTAG_PADS".into(), json!("1"));
+    }
+    if let Some(net) = d.cells[j].port("pause_dr_o") {
+        if !users[net].is_empty() {
+            log::warn!("GW_JTAG の pause_dr_o はファブリックにつながっていない（Gowin EDA も配線しない）ので 1 にする");
+            let vcc = d.vcc;
+            for (c, q) in &users[net] {
+                if let Some(port) = d.cells[*c].ports.iter_mut().find(|x| &x.name == q) {
+                    port.net = Some(vcc);
+                }
+            }
+        }
+        d.cells[j].ports.retain(|p| p.name != "pause_dr_o");
+    }
+    Ok(())
 }

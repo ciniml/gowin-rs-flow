@@ -110,6 +110,19 @@ no Veryl wrapper for them, since Veryl would need every one of their several hun
   The lane and reference clock pins (`LN0_RXP_I`, `LN0_TXP_O`, `REFCLKP0_I`, ...) are the dedicated pads: leave them
   unconnected or tie the inputs to 0, as Gowin EDA's IP does. Gowin EDA's encrypted SerDes IP (such as its UPAR arbiter) cannot be used.
 
+### GW_JTAG (GW5AT-60B)
+
+`GW_JTAG` can be instantiated with Gowin EDA's ports (SystemVerilog, with `tck_pad_i`, `tms_pad_i`, `tdi_pad_i` and
+`tdo_pad_o`) or with the ports of the `lib/gowin` wrapper (no pad ports).
+
+- The pad ports go to the dedicated JTAG pins; they may be connected to top-level ports directly or through
+  IBUF / OBUF, which are then removed (the pins need no `IO_LOC`). When they are connected, the pins' IO is set as
+  Gowin EDA sets it. Logic that also reads the TCK, TMS or TDI pad gets it from the pin's own wire to the fabric.
+- `pause_dr_o` has no wire to the fabric (Gowin EDA does not route it either); logic connected to it reads 1, with a
+  warning.
+- `tck_o` is routed on ordinary wires; Gowin EDA takes it onto the global clocks through a path that is not in
+  Apicula's database.
+
 ## What is inferred
 
 - **Arithmetic**: adders, subtractors and comparators become ALU chains when that is smaller or faster than
@@ -188,5 +201,5 @@ multiplexers faster (up to 1.7 times), because their wires get longer in placeme
 
 ## Known limitations
 
-- Families: GW1N-9C, GW2A-18/18C and GW1NS-4, and no PLLVR (GW1NS-4). GW5A-25A: `build` for LUTs, FFs, ALUs, IO, BSRAM, PLLA, OSCA, IO logic and CLKDIV, and DSP blocks (instantiated, or inferred from `*` only), with FFs next to pads put into the IO blocks as on the other families (GW5A has no GW_JTAG), and STA does not time the IO logic or DSP (no data in the DB); `pack` also takes a netlist routed by nextpnr. Its input-only banks get the BANK_VCCIO of their IO standard as on the other families, where gowin_pack uses 1.2 V. GW5AT-60B: `build` for LUTs, FFs, ALUs, IO, BSRAM, SSRAM, PLLA, OSCA and DSP blocks (as on GW5A-25A; Apicula's database lists no DSP tile type for it, so the tiles with DSP BELs are used) and FFs in the IO blocks; CLKDIV and IO logic that needs HCLK, from this tool's own HCLK data (Apicula's database has none for it), with the fast clock from a GCLK pin on the same side (not from the fabric or another side's HCLK); the SerDes quad (`GTR12_QUADA`, `GTR12_UPARA`) from this tool's own data, untested on hardware; the input-only banks are handled as on GW5A-25A.
+- Families: GW1N-9C, GW2A-18/18C and GW1NS-4, and no PLLVR (GW1NS-4). GW5A-25A: `build` for LUTs, FFs, ALUs, IO, BSRAM, PLLA, OSCA, IO logic and CLKDIV, and DSP blocks (instantiated, or inferred from `*` only), with FFs next to pads put into the IO blocks as on the other families (GW5A has no GW_JTAG), and STA does not time the IO logic or DSP (no data in the DB); `pack` also takes a netlist routed by nextpnr. Its input-only banks get the BANK_VCCIO of their IO standard as on the other families, where gowin_pack uses 1.2 V. GW5AT-60B: `build` for LUTs, FFs, ALUs, IO, BSRAM, SSRAM, PLLA, OSCA and DSP blocks (as on GW5A-25A; Apicula's database lists no DSP tile type for it, so the tiles with DSP BELs are used) and FFs in the IO blocks; CLKDIV and IO logic that needs HCLK, from this tool's own HCLK data (Apicula's database has none for it), with the fast clock from a GCLK pin on the same side (not from the fabric or another side's HCLK); the SerDes quad (`GTR12_QUADA`, `GTR12_UPARA`) and `GW_JTAG` from this tool's own data, untested on hardware; the input-only banks are handled as on GW5A-25A.
 - SDC: only `create_clock` (and `set_clock_groups`, which changes nothing). Paths between different clocks are never checked, even between related clocks such as two outputs of one PLL.

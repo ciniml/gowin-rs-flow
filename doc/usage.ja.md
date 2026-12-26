@@ -109,6 +109,18 @@ Veryl のラッパーはありません。数百あるポートを Veryl では�
   レーンと基準クロックのピン（`LN0_RXP_I`、`LN0_TXP_O`、`REFCLKP0_I` など）は専用のパッドです。つながないか、
   Gowin EDA の IP と同じく入力を 0 にしてください。Gowin EDA の暗号化された SerDes の IP（UPAR のアービタなど）は使えません。
 
+### GW_JTAG（GW5AT-60B）
+
+`GW_JTAG` は、Gowin EDA のポート（SystemVerilog。`tck_pad_i`・`tms_pad_i`・`tdi_pad_i`・`tdo_pad_o` つき）でも、
+`lib/gowin` のラッパーのポート（パッドのポートなし）でもインスタンスできます。
+
+- パッドのポートは JTAG の専用ピンです。上位のポートに直接か、IBUF・OBUF を挟んでつなぎます（IBUF・OBUF は外し、
+  ピンに `IO_LOC` は要りません）。つないだときは、ピンの IO を Gowin EDA と同じに設定します。TCK・TMS・TDI のパッドを
+  ロジックでも読むときは、そのピンからファブリックへのワイヤから受けます。
+- `pause_dr_o` はファブリックへのワイヤがありません（Gowin EDA も配線しません）。つないだロジックは 1 を読みます
+  （警告を出します）。
+- `tck_o` は普通の配線で運びます。Gowin EDA は、Apicula の DB にない経路でグローバルクロックに載せます。
+
 ## 推論するもの
 
 - **算術**: 加算・減算・比較は、LUT より小さいか速いときに ALU のチェーンにします。
@@ -184,5 +196,5 @@ Apicula の DB にあれば使えます。
 
 ## 制限
 
-- ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA・OSCA・IO ロジック・CLKDIV と、DSP（インスタンスしたものと、`*` から推論したもの）なら `build` が通ります（パッドの隣の FF は、ほかのファミリと同じく IO の中に入れます。GW5A には GW_JTAG がありません。DB に遅延がないので、STA は IO ロジックと DSP を調べません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。GW5AT-60B は、LUT・FF・ALU・IO・BSRAM・SSRAM・PLLA・OSCA・DSP なら `build` が通ります（DSP は GW5A-25A と同じ。Apicula の DB に DSP のタイルの種類がないので、DSP の BEL があるタイルを使います。パッドの隣の FF は IO の中に入れます）。CLKDIV と HCLK を使う IO ロジックも通ります（Apicula の DB に HCLK がないので、本ツールの HCLK の補助データを使います。高速クロックは同じ辺の GCLK のピンから。ロジックやほかの辺の HCLK からは未対応）。SerDes のクアッド（`GTR12_QUADA`・`GTR12_UPARA`）も、本ツールの補助データで使えます（実機では未確認）。入力だけのバンクは GW5A-25A と同じ扱いです。
+- ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA・OSCA・IO ロジック・CLKDIV と、DSP（インスタンスしたものと、`*` から推論したもの）なら `build` が通ります（パッドの隣の FF は、ほかのファミリと同じく IO の中に入れます。GW5A には GW_JTAG がありません。DB に遅延がないので、STA は IO ロジックと DSP を調べません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。GW5AT-60B は、LUT・FF・ALU・IO・BSRAM・SSRAM・PLLA・OSCA・DSP なら `build` が通ります（DSP は GW5A-25A と同じ。Apicula の DB に DSP のタイルの種類がないので、DSP の BEL があるタイルを使います。パッドの隣の FF は IO の中に入れます）。CLKDIV と HCLK を使う IO ロジックも通ります（Apicula の DB に HCLK がないので、本ツールの HCLK の補助データを使います。高速クロックは同じ辺の GCLK のピンから。ロジックやほかの辺の HCLK からは未対応）。SerDes のクアッド（`GTR12_QUADA`・`GTR12_UPARA`）と `GW_JTAG` も、本ツールの補助データで使えます（実機では未確認）。入力だけのバンクは GW5A-25A と同じ扱いです。
 - SDC: `create_clock` だけです（`set_clock_groups` は受け付けますが、結果は変わりません）。クロックをまたぐ経路は、同じ PLL の出力どうしのような関係のあるクロックの間でも検査しません。

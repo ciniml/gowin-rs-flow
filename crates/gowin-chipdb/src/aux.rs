@@ -5,14 +5,17 @@
 //!   ベンダーの fse の HCLK の表と、ベンダーのビットストリームとの差分で測った値から作る。
 //! - GW5AT-60B の SerDes の GTR12_QUADA・GTR12_UPARA のピン（`data/gw5at60b_gtr.json`、`scripts/gw5at60b_gtr.py` で作る）。
 //!   ベンダーのツールに、ポートのビットごとに 0・1 を割り振った試験の回路を通し、配線をたどって測った値。
+//! - GW5AT-60B の GW_JTAG（`data/gw5at60b_jtag.json`、`scripts/gw5at60b_jtag.py` で作る）。ワイヤはベンダーの dat の
+//!   `JtagIns`・`JtagOuts`、タイルとパッドの IO のビットはベンダーのビットストリームから測った値。
 
-use crate::{Clkdiv5a, Device, Gtr};
+use crate::{Clkdiv5a, Device, Gtr, Jtag};
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 use std::collections::HashMap;
 
 const GW5AT60B_HCLK: &str = include_str!("../data/gw5at60b_hclk.json");
 const GW5AT60B_GTR: &str = include_str!("../data/gw5at60b_gtr.json");
+const GW5AT60B_JTAG: &str = include_str!("../data/gw5at60b_jtag.json");
 
 fn u(v: &Value) -> Result<u32> {
     v.as_u64().map(|x| x as u32).ok_or_else(|| anyhow!("数でない: {v}"))
@@ -106,4 +109,38 @@ pub fn merge_gw5at60b_gtr(dev: &mut Device) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// GW_JTAG のセル。
+pub fn gw5at60b_jtag() -> Result<Jtag> {
+    let top: Value = serde_json::from_str(GW5AT60B_JTAG)?;
+    let pins = |v: &Value| -> Result<Vec<(String, (u32, u32, String))>> {
+        let mut v: Vec<_> = o(v)?
+            .iter()
+            .map(|(k, w)| {
+                let w = a(w)?;
+                Ok((k.clone(), (u(&w[0])?, u(&w[1])?, s(&w[2])?)))
+            })
+            .collect::<Result<_>>()?;
+        v.sort();
+        Ok(v)
+    };
+    let cfg = a(&top["cfg"])?;
+    let pad_bits = a(&top["pad_bits"])?
+        .iter()
+        .map(|b| {
+            let b = a(b)?;
+            Ok((u(&b[0])?, u(&b[1])?, u(&b[2])?, u(&b[3])?, u(&b[4])? as u8))
+        })
+        .collect::<Result<_>>()?;
+    Ok(Jtag {
+        row: u(&top["row"])?,
+        col: u(&top["col"])?,
+        inputs: pins(&top["inputs"])?,
+        outputs: pins(&top["outputs"])?,
+        pads: Vec::new(),
+        taps: pins(&top["taps"])?,
+        cfg: (u(&cfg[0])?, u(&cfg[1])?),
+        pad_bits,
+    })
 }

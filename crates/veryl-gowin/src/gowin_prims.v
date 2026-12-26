@@ -27,6 +27,12 @@ module ELVDS_OBUF (
 endmodule
 
 module GW_JTAG (
+    // JTAG のピン（専用。Gowin EDA の宣言と同じく置けるが、配線はしない）
+    input tck_pad_i,
+    input tms_pad_i,
+    input tdi_pad_i,
+    output tdo_pad_o,
+    output pause_dr_o,
     output tck_o,
     output tdi_o,
     output test_logic_reset_o,

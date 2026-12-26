@@ -62,6 +62,15 @@ the tile and the wire it uses.
   each wire to its driver. No vendor binary or encrypted IP was read.
 - `scripts/gw5at60b_gtr.py` makes the test designs, runs them through GOWIN EDA and writes the file again.
 
+`GW_JTAG` is not in Apicula's database for this chip either. `crates/gowin-chipdb/data/gw5at60b_jtag.json` holds
+where its ports meet the fabric, the tile of its configuration bits, the wires from the JTAG pins to the fabric
+and the IO bits Gowin EDA sets on those pins (two of them have no IO in Apicula's database).
+
+- The wires come from the `JtagIns` / `JtagOuts` tables of the vendor's `.dat`, read with Apicula's `dat_parser`.
+  The tiles and bits were measured on plain test designs as for the SerDes (outputs captured by FFs in binary-coded
+  runs, and bitstreams compared with and without GW_JTAG and its pads).
+- `scripts/gw5at60b_jtag.py` makes the test designs, runs them through GOWIN EDA and writes the file again.
+
 
 
 - To use this tool you need Apicula, not GOWIN EDA. Apicula builds its databases from GOWIN EDA's data files;

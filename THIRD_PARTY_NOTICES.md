@@ -19,6 +19,8 @@ Ported / derived parts (移植した部分):
 - `crates/gowin-sta/src/delay.rs`: use of Apicula's timing tables
 - `scripts/gw5at60b_hclk.py`: the `.fse` reader of `apycula/fse_parser.py` (`read_fse`), and the HCLK wire names and
   default PIPs of `apycula/chipdb.py` / `wirenames.py` for GW5A-25A
+- `scripts/gw5at60b_jtag.py`: the `.dat` reader of `apycula/dat_parser.py` and the wire names of
+  `apycula/wirenames.py` (used through Apicula)
 - `scripts/gw5at60b_gtr.py`: the frame reading of `apycula/bslib.py` (used through Apicula), and the wires that
   span tiles as nextpnr's Gowin `create_nodes_with_empty_area` makes them
 

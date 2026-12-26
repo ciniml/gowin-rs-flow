@@ -135,15 +135,17 @@ def cmd_probes(a):
 
 
 # ---- step 2: vendor runs -------------------------------------------------------------------------------------------
-def vendor(ide, d):
-    """A saved project whose .gprj.user gives the CSR file (gw_sh passes the CSR to PnR only this way)."""
+def vendor(ide, d, extra=()):
+    """A saved project whose .gprj.user gives the CSR file (gw_sh passes the CSR to PnR only this way).
+    `extra`: more Verilog files (such as the IDE's declaration of GW_JTAG)."""
     gw_sh = os.path.join(ide, 'bin/gw_sh')
     env = dict(os.environ, QT_QPA_PLATFORM='offscreen')
     opts = ''.join(f'set_option -{o} 1\n' for o in ('use_cpu_as_gpio', 'use_sspi_as_gpio', 'use_mspi_as_gpio', 'use_ready_as_gpio', 'use_done_as_gpio', 'use_i2c_as_gpio'))
     open(os.path.join(d, 'mk.tcl'), 'w').write(
         f'create_project -name top -dir {d}/gprj -pn {DEVICE} -device_version B -force\n'
         'set_option -output_base_name top\nset_option -top_module top\n' + opts +
-        f'add_file -type verilog {d}/top.v\nadd_file -type cst {d}/top.cst\n')
+        f'add_file -type verilog {d}/top.v\nadd_file -type cst {d}/top.cst\n' +
+        ''.join(f'add_file -type verilog {f}\n' for f in extra))
     subprocess.run([gw_sh, 'mk.tcl'], cwd=d, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     gp = os.path.join(d, 'gprj/top/top.gprj')
     open(gp + '.user', 'w').write(

@@ -244,24 +244,19 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
         }
         if let Ok(j) = get(fm, "jtag") {
             let j = map(j)?;
-            let ports = |name: &str| -> Result<Vec<(String, String)>> {
+            let (row, col) = (int(&k[0])? as u32, int(&k[1])? as u32);
+            let ports = |name: &str| -> Result<Vec<(String, (u32, u32, String))>> {
                 let mut v = Vec::new();
                 for (p, w) in map(get(j, name)?)? {
                     let w = str(w)?;
                     if !w.starts_with("DUMMY") {
-                        v.push((str(p)?.to_string(), w.to_string()));
+                        v.push((str(p)?.to_string(), (row, col, w.to_string())));
                     }
                 }
                 v.sort();
                 Ok(v)
             };
-            jtag = Some(Jtag {
-                row: int(&k[0])? as u32,
-                col: int(&k[1])? as u32,
-                inputs: ports("inputs")?,
-                outputs: ports("outputs")?,
-                pads: Vec::new(),
-            });
+            jtag = Some(Jtag { row, col, inputs: ports("inputs")?, outputs: ports("outputs")?, pads: Vec::new(), taps: Vec::new(), cfg: (row, col), pad_bits: Vec::new() });
         }
     }
 
@@ -358,6 +353,9 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     }
     if family == "GW5AT-60B" && dev.gtr.is_empty() {
         crate::aux::merge_gw5at60b_gtr(&mut dev).context("GW5AT-60B の SerDes の補助データ")?;
+    }
+    if family == "GW5AT-60B" && dev.jtag.is_none() {
+        dev.jtag = Some(crate::aux::gw5at60b_jtag().context("GW5AT-60B の GW_JTAG の補助データ")?);
     }
     Ok(dev)
 }
@@ -536,11 +534,15 @@ fn builtin_jtag(family: &str) -> Option<Jtag> {
         return None;
     }
     let s = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let w = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), (0, 0, b.to_string()))).collect();
     Some(Jtag {
         row: 0,
         col: 0,
-        inputs: s(&[("tdo_er1_i", "C1"), ("tdo_er2_i", "C2")]),
-        outputs: s(&[
+        cfg: (0, 0),
+        pad_bits: Vec::new(),
+        taps: Vec::new(),
+        inputs: w(&[("tdo_er1_i", "C1"), ("tdo_er2_i", "C2")]),
+        outputs: w(&[
             ("enable_er1_o", "Q0"),
             ("enable_er2_o", "Q1"),
             ("run_test_idle_er1_o", "Q4"),

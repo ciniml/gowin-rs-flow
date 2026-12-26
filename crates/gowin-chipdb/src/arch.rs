@@ -796,8 +796,16 @@ impl Arch {
                 if let Some(j) = &dev.jtag
                     && (j.col as usize, j.row as usize) == (x, y)
                 {
-                    let pins: Vec<(&str, String)> = j.inputs.iter().chain(&j.outputs).map(|(p, w)| (p.as_str(), w.clone())).collect();
-                    b.bel(x, y, "GW_JTAG", BelType::Jtag, &pins);
+                    let taps: Vec<(String, (u32, u32, String))> =
+                        j.taps.iter().map(|(p, w)| (crate::jtag_tap_pin(p), w.clone())).collect();
+                    let ext: Vec<(&str, (usize, usize, String))> = j
+                        .inputs
+                        .iter()
+                        .chain(&j.outputs)
+                        .chain(&taps)
+                        .map(|(p, (r, c, w))| (p.as_str(), (*c as usize, *r as usize, w.clone())))
+                        .collect();
+                    b.bel_ext(x, y, "GW_JTAG", BelType::Jtag, &[], &ext);
                 }
                 if let Some(h) = dev.hclk_pips.get(&(y as u32, x as u32)) {
                     b.pip_table(x, y, h, PipKind::Hclk);

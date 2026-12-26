@@ -478,6 +478,15 @@ pub fn pack(db: &ChipDb, pnr: &PnrNetlist) -> Result<Fuses> {
     if db.dev.family == GW5AT_60B {
         p.gw5at60_segment_isolation(&pnr.pips)?;
     }
+    // GW_JTAG のパッドをつないだとき（GW5AT-60B）: JTAG のピンの IO のビット（Gowin EDA の値。未使用の IO の既定値の後に書く）
+    if let Some(j) = &db.dev.jtag
+        && pnr.cells.iter().any(|c| c.typ == "GW_JTAG" && c.params.contains_key("JTAG_PADS"))
+    {
+        for &(r, c, i, k, v) in &j.pad_bits {
+            let coord = [(i as u16, k as u16)];
+            if v != 0 { p.fuses.set(db, c as usize, r as usize, coord) } else { p.fuses.clear(db, c as usize, r as usize, coord) }
+        }
+    }
     let mut init: Vec<&PlacedCell> = pnr.cells.iter().filter(|c| bsram::is_bsram(&c.typ) && bsram::has_init(c)).collect();
     if !init.is_empty() {
         init.sort_by_key(|c| (c.x, c.y));
@@ -1027,8 +1036,9 @@ impl Packer<'_> {
         for a in ["JTAG_ER1", "JTAG_ER2"] {
             db.add_attr_val("CFG", "cfg", a, "USED", &mut av)?;
         }
-        let b = db.shortval_fuses(db.dev.ttyp(c.x, c.y), &av, "CFG")?;
-        self.fuses.set(db, c.x, c.y, b);
+        let (cy, cx) = db.dev.jtag.as_ref().map_or((c.y, c.x), |j| (j.cfg.0 as usize, j.cfg.1 as usize));
+        let b = db.shortval_fuses(db.dev.ttyp(cx, cy), &av, "CFG")?;
+        self.fuses.set(db, cx, cy, b);
         let pads = db.dev.jtag.as_ref().map(|j| j.pads.clone()).unwrap_or_default();
         for (f, loc) in pads {
             let (x, y, idx) = db.dev.io_loc_to_xy(&loc)?;
