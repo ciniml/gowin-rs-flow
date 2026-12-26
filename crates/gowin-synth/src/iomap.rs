@@ -88,7 +88,7 @@ pub fn insert_io_buffers(d: &mut Design) {
     let _ = CellKind::Input { port: 0 };
 }
 
-/// 差動のバッファ（ELVDS_OBUF・TLVDS_OBUF・ELVDS_IBUF・TLVDS_IBUF）を、IO バッファを入れたあとの P・N の OBUF・IBUF に
+/// 差動のバッファ（ELVDS_OBUF・TLVDS_OBUF・ELVDS_IBUF・TLVDS_IBUF・ELVDS_IOBUF・TLVDS_IOBUF）を、IO バッファを入れたあとの P・N の OBUF・IBUF に
 /// まとめる（nextpnr と同じくパラメータ DIFF_TYPE と DIFF = P / N）。差動のバッファはトップのポートに直接つながっていること。
 /// N 側の OBUF は入力をつながず、N 側の IBUF の出力は使わない。
 pub fn merge_diff_buffers(d: &mut Design) -> Result<(), String> {
@@ -108,7 +108,7 @@ pub fn merge_diff_buffers(d: &mut Design) -> Result<(), String> {
     let mut repl: HashMap<Net, Net> = HashMap::new();
     for c in 0..d.cells.len() {
         let CellKind::Target { prim, inputs, outputs, .. } = d.cells[c].kind.clone() else { continue };
-        if !matches!(prim.as_str(), "ELVDS_OBUF" | "TLVDS_OBUF" | "ELVDS_IBUF" | "TLVDS_IBUF") {
+        if !matches!(prim.as_str(), "ELVDS_OBUF" | "TLVDS_OBUF" | "ELVDS_IBUF" | "TLVDS_IBUF" | "ELVDS_IOBUF" | "TLVDS_IOBUF") {
             continue;
         }
         let name = d.cells[c].name.clone().unwrap_or_else(|| format!("${c}"));
@@ -134,7 +134,32 @@ pub fn merge_diff_buffers(d: &mut Design) -> Result<(), String> {
             outs.insert(k.clone(), Net::Cell(wir::CellId(c as u32), off));
             off += *w as u32;
         }
-        if prim.ends_with("OBUF") {
+        if prim.ends_with("IOBUF") {
+            // IO・IOB ← P・N の IOBUF の O（フロントエンドがパッドから読む値をつなぎ、パッドを I・OEN の 3 ステートにした）。
+            // P 側の IOBUF に I・OEN をじかにつなぎ、N 側の IOBUF は入力をつながない（nextpnr と同じ）
+            let (i, oen) = (one("I")?, one("OEN")?);
+            for (port, pn) in [("IO", "P"), ("IOB", "N")] {
+                let n = one(port)?;
+                let iob = match n {
+                    Net::Cell(u, 0) if prim_of(d, u.index()) == Some("IOBUF") => u.index(),
+                    _ => return Err(format!("{name} の {port} はトップの inout ポートに直接つなぐ")),
+                };
+                if pn == "N" && users.get(&n).map(|v| v.len()) != Some(1) {
+                    return Err(format!("{name} の {port} のポートをほかでも使っている"));
+                }
+                if let CellKind::Target { params, inputs, .. } = &mut d.cells[iob].kind {
+                    *params = diff(pn);
+                    if pn == "P" {
+                        *inputs = vec![("I".into(), Value::from(i)), ("OEN".into(), Value::from(oen))];
+                    } else {
+                        inputs.clear();
+                    }
+                }
+                if pn == "P" {
+                    repl.insert(outs["O"], n);
+                }
+            }
+        } else if prim.ends_with("OBUF") {
             // O・OB → それぞれただ 1 つの OBUF（IO バッファを入れたもの）の I
             for (port, pn) in [("O", "P"), ("OB", "N")] {
                 let n = outs[port];

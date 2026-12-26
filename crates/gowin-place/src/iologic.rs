@@ -33,7 +33,7 @@ pub fn param_str(c: &crate::design::Cell, k: &str) -> Option<String> {
 pub fn pair_diff_io(d: &mut Design, fixed: &mut Vec<Fixed>) -> Result<()> {
     let mut by_id: BTreeMap<String, (Option<CellId>, Option<CellId>)> = BTreeMap::new();
     for c in 0..d.cells.len() {
-        if d.cells[c].dead || !matches!(d.cells[c].typ.as_str(), "IBUF" | "OBUF") {
+        if d.cells[c].dead || !matches!(d.cells[c].typ.as_str(), "IBUF" | "OBUF" | "IOBUF") {
             continue;
         }
         let (Some(id), Some(pn)) = (param_str(&d.cells[c], "DIFF_ID"), param_str(&d.cells[c], "DIFF")) else { continue };

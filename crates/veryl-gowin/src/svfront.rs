@@ -69,16 +69,19 @@ fn run_yosys(files: &[PathBuf], top: &str, family: &str, yosys: &Path, work: &Pa
         out.display()
     );
     let files_str: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+    // 公式ツールと同じく SYNTHESIS を定義しない（`ifndef SYNTHESIS の中に合成するモジュールを置いた設計もある）。
+    // 宣言より前に使った識別子も公式ツールと同じく受け付ける
+    let slang = "--no-synthesis-define --allow-use-before-declare";
     let tries = [
         // --keep-hierarchy（モジュールの内訳のため）は「試験的」とあるので、だめなら階層なしで
         (
             "slang",
-            format!("plugin -i slang; read_slang {bbox}--keep-hierarchy --top {top} {} {}; {rest}", prims.display(), files_str.join(" ")),
+            format!("plugin -i slang; read_slang {bbox}{slang} --keep-hierarchy --top {top} {} {}; {rest}", prims.display(), files_str.join(" ")),
         ),
-        ("slang-flat", format!("plugin -i slang; read_slang {bbox}--top {top} {} {}; {rest}", prims.display(), files_str.join(" "))),
+        ("slang-flat", format!("plugin -i slang; read_slang {bbox}{slang} --top {top} {} {}; {rest}", prims.display(), files_str.join(" "))),
         (
             "verilog",
-            format!("{lib}; {}{rest}", files_str.iter().map(|f| format!("read_verilog -sv {f}; ")).collect::<String>()),
+            format!("{lib}; {}{rest}", files_str.iter().map(|f| format!("read_verilog -sv -nosynthesis {f}; ")).collect::<String>()),
         ),
     ];
     let mut first_err = Vec::new();
@@ -647,6 +650,8 @@ fn convert(m: &J, hier: &J, top: &str) -> Result<Design> {
         })
         .collect();
     // 2. 中身を作る
+    // 双方向の差動バッファ（TLVDS_IOBUF・ELVDS_IOBUF）。IO・IOB はトップの inout ポートに直接つなぐ
+    let mut diff_iobufs: Vec<&J> = Vec::new();
     for (cname, c, id) in todo {
         let typ = c["type"].as_str().unwrap_or("");
         if typ == "$mem_v2" {
@@ -676,6 +681,17 @@ fn convert(m: &J, hier: &J, top: &str) -> Result<Design> {
                             ins.push((pn.clone(), v));
                         }
                     }
+                    Some("inout") if matches!(typ, "TLVDS_IOBUF" | "ELVDS_IOBUF") && matches!(pn.as_str(), "IO" | "IOB") => {
+                        // 入力としてパッドから読む値をつなぐ（IO バッファを入れると、P・N の IOBUF の O になる）
+                        let v = cv.bits(b);
+                        if v.width() != 1 || !matches!(v.bit(0), Net::Cell(i, _) if matches!(cv.d.cells[i.index()].kind, CellKind::Input { .. })) {
+                            bail!("{cname}（{typ}）: {pn} はトップの inout ポートの 1 ビットに直接つなぐ");
+                        }
+                        ins.push((pn.clone(), v));
+                        if pn == "IO" {
+                            diff_iobufs.push(c);
+                        }
+                    }
                     other => bail!("{cname}（{typ}）: ポート {pn} の向き {other:?} は未対応（inout のプリミティブはトップの inout に直接つなぐ）"),
                 }
             }
@@ -698,6 +714,19 @@ fn convert(m: &J, hier: &J, top: &str) -> Result<Design> {
             _ => unreachable!(),
         };
         cv.d.cells[id.index()].kind = CellKind::Buf(a);
+    }
+    // 双方向の差動バッファ: P・N のパッドを I と OEN の 3 ステートにする（N 側の値は合成で外す）
+    for c in diff_iobufs {
+        let i = cv.port(c, "I").bit(0);
+        let oen = cv.port(c, "OEN").bit(0);
+        let oe = cv.d.add_value(CellKind::Not(Value::from(oen))).bit(0);
+        for pn in ["IO", "IOB"] {
+            if let Some(bid) = c["connections"][pn][0].as_i64() {
+                if tri.insert(bid, (i, oe)).is_some() {
+                    bail!("{pn} のパッドを 2 か所から駆動している");
+                }
+            }
+        }
     }
     // 初期値（Q の配線の init 属性）
     let mut init: HashMap<i64, bool> = HashMap::new();

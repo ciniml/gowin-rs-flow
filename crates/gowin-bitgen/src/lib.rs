@@ -948,7 +948,7 @@ impl Packer<'_> {
     fn io(&mut self, c: &PlacedCell, cells: &[PlacedCell]) -> Result<()> {
         let diff_type = c.params.get("DIFF_TYPE").cloned();
         if let Some(dt) = &diff_type {
-            if !matches!(dt.as_str(), "ELVDS_OBUF" | "TLVDS_OBUF" | "ELVDS_IBUF" | "TLVDS_IBUF") {
+            if !matches!(dt.as_str(), "ELVDS_OBUF" | "TLVDS_OBUF" | "ELVDS_IBUF" | "TLVDS_IBUF" | "ELVDS_IOBUF" | "TLVDS_IOBUF") {
                 bail!("差動 IO {dt} は未対応");
             }
             self.check_diff_placement(c, dt.starts_with("TLVDS"))?;
@@ -1014,13 +1014,20 @@ impl Packer<'_> {
 
     /// 差動 IO のピンが合っているか（`check_elvds_placement`・`check_tlvds_placement`）。
     fn check_diff_placement(&self, c: &PlacedCell, tlvds: bool) -> Result<()> {
-        let bel = self.db.dev.tile(c.x, c.y).bels.get(&format!("IOB{}", c.idx)).ok_or_else(|| anyhow!("IOB{} がない", c.idx))?;
-        if !bel.is_diff {
+        let tile = self.db.dev.tile(c.x, c.y);
+        let bel = tile.bels.get(&format!("IOB{}", c.idx)).ok_or_else(|| anyhow!("IOB{} がない", c.idx))?;
+        // N 側（B）は同じタイルの A 側で決める（Apicula の GW5A-25A の上辺の IOBB は、組になるピンでも is_diff が偽）
+        let pair = if c.idx == "B" { tile.bels.get("IOBA").filter(|a| a.is_diff && a.is_diff_p) } else { None };
+        let (is_diff, is_true_lvds) = match pair {
+            Some(a) => (true, a.is_true_lvds),
+            None => (bel.is_diff, bel.is_true_lvds),
+        };
+        if !is_diff {
             bail!("X{}Y{}/IOB{} は差動のピンでない", c.x, c.y, c.idx);
         }
         // ELVDS は真の LVDS のピンにも置ける（Gowin の公式ツールは置く。gowin_pack は拒む）。TLVDS は真の LVDS のピンだけ
-        if tlvds && !bel.is_true_lvds {
-            bail!("X{}Y{}/IOB{} は{}のピン", c.x, c.y, c.idx, if bel.is_true_lvds { "真の LVDS" } else { "エミュレーションの LVDS" });
+        if tlvds && !is_true_lvds {
+            bail!("X{}Y{}/IOB{} はエミュレーションの LVDS のピン", c.x, c.y, c.idx);
         }
         if bel.is_diff_p != (c.params.get("DIFF").map(|s| s.as_str()) == Some("P")) {
             bail!("X{}Y{}/IOB{}: P は IOBA、N は IOBB に置く", c.x, c.y, c.idx);
@@ -1402,6 +1409,34 @@ const TLVDS_OBUF_ATTRS: &[(&str, &str)] = &[
     ("ODMUX", "TRIMUX"),
     ("OPENDRAIN", "OFF"),
 ];
+const TLVDS_IOBUF_ATTRS: &[(&str, &str)] = &[
+    ("PULLMODE", "NONE"),
+    ("SLEWRATE", "FAST"),
+    ("DRIVE", "0"),
+    ("HYSTERESIS", "NA"),
+    ("CLAMP", "OFF"),
+    ("DIFFRESISTOR", "OFF"),
+    ("SINGLERESISTOR", "OFF"),
+    ("DDR_DYNTERM", "NA"),
+    ("PERSISTENT", "OFF"),
+    ("ODMUX", "TRIMUX"),
+    ("PADDI", "PADDI"),
+    ("OPENDRAIN", "OFF"),
+];
+const ELVDS_IOBUF_ATTRS: &[(&str, &str)] = &[
+    ("SLEWRATE", "FAST"),
+    ("DRIVE", "UNKNOWN"),
+    ("HYSTERESIS", "NA"),
+    ("CLAMP", "OFF"),
+    ("DIFFRESISTOR", "OFF"),
+    ("SINGLERESISTOR", "OFF"),
+    ("LVDS_OUT", "OFF"),
+    ("DDR_DYNTERM", "NA"),
+    ("PERSISTENT", "OFF"),
+    ("ODMUX", "TRIMUX"),
+    ("PADDI", "PADDI"),
+    ("OPENDRAIN", "OFF"),
+];
 const ELVDS_IBUF_ATTRS: &[(&str, &str)] = &[
     ("PADDI", "PADDI"),
     ("HYSTERESIS", "NA"),
@@ -1450,9 +1485,12 @@ fn diff_io_attrvals(db: &ChipDb, bel: &IoBel, dt: &str, bank_vccio: &str) -> Res
         "TLVDS_OBUF" => (TLVDS_OBUF_ATTRS, &[("DRIVE", "0")], "LVDS25"),
         "ELVDS_IBUF" => (ELVDS_IBUF_ATTRS, &[], "LVDS25E"),
         "TLVDS_IBUF" => (TLVDS_IBUF_ATTRS, &[], "LVDS25"),
+        "ELVDS_IOBUF" => (ELVDS_IOBUF_ATTRS, &[], "LVDS25E"),
+        "TLVDS_IOBUF" => (TLVDS_IOBUF_ATTRS, &[("DRIVE", "0")], "LVDS25"),
         _ => bail!("差動 IO {dt} は未対応"),
     };
     let mut av = HashSet::new();
+    let tlvds_iobuf_25a = dt == "TLVDS_IOBUF" && db.dev.family == "GW5A-25A";
     let io_type = bel.attrs.get("IO_TYPE").map(|s| s.as_str()).unwrap_or(default_io_type);
     for &(a, v) in defaults {
         if force.iter().any(|(f, _)| *f == a) {
@@ -1466,16 +1504,27 @@ fn diff_io_attrvals(db: &ChipDb, bel: &IoBel, dt: &str, bank_vccio: &str) -> Res
         // ほか（LVDS25E・RSDS25E・LVCMOSxxD）は 8
         let v = if dt == "ELVDS_OBUF" && a == "DRIVE" && matches!(io_type, "BLVDS_E" | "MLVDS_E" | "LVPECL33E") { "16" } else { v };
         let v = bel.attrs.get(a).filter(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or(v);
+        // GW5A-25A の TLVDS_IOBUF は、公式ツールでは P 側にチップ内の終端（100 Ω）を入れる（gowin_pack は入れない）
+        let v = if a == "DIFFRESISTOR" && tlvds_iobuf_25a && bel.idx == "A" && !bel.attrs.contains_key(a) { "ON" } else { v };
         db.add_attr_val("IOB", "iob", a, v, &mut av)?;
+    }
+    if tlvds_iobuf_25a {
+        // 公式ツールと同じ（小さい設計を公式ツールに通して合わせた）: P 側は終端の値 100、N 側も LVDS_OUT = ON
+        if bel.idx == "A" && bel.attrs.get("DIFFRESISTOR").is_none_or(|v| v == "ON") {
+            db.add_attr_val("IOB", "iob", "DIFF_RESISTOR_VALUE", "100", &mut av)?;
+        } else if bel.idx == "B" {
+            db.add_attr_val("IOB", "iob", "LVDS_OUT", "ON", &mut av)?;
+        }
     }
     for &(a, v) in force {
         db.add_attr_val("IOB", "iob", a, v, &mut av)?;
     }
     // エミュレーションの LVDS の出力は、Gowin の公式ツールでは規格によらず IO_TYPE=LVCMOS_D になる
     // （LVDS25E・RSDS25E・BLVDS25E・MLVDS25E・LVPECL33E・LVCMOSxxD で確かめた。電圧と駆動だけが違う）
-    let fuse_io_type = if dt == "ELVDS_OBUF" { "LVCMOS_D" } else { io_type };
+    let fuse_io_type = if matches!(dt, "ELVDS_OBUF" | "ELVDS_IOBUF") { "LVCMOS_D" } else { io_type };
     db.add_attr_val("IOB", "iob", "IO_TYPE", fuse_io_type, &mut av)?;
-    if dt.ends_with("OBUF") {
+    let is_out = dt.ends_with("OBUF");
+    if is_out {
         // 出力の BANK_VCCIO は IO 規格の電圧（gowin_pack は 1.2 V に固定する）
         let v = match bel.attrs.get("IO_TYPE") {
             Some(_) => bel.io_type_vccio,
@@ -1485,7 +1534,7 @@ fn diff_io_attrvals(db: &ChipDb, bel: &IoBel, dt: &str, bank_vccio: &str) -> Res
         db.add_attr_val("IOB", "iob", "BANK_VCCIO", v, &mut av)?;
     }
     match dt {
-        "TLVDS_OBUF" if bel.idx == "A" => db.add_attr_val("IOB", "iob", "LVDS_OUT", "ON", &mut av)?,
+        "TLVDS_OBUF" | "TLVDS_IOBUF" if bel.idx == "A" => db.add_attr_val("IOB", "iob", "LVDS_OUT", "ON", &mut av)?,
         "ELVDS_IBUF" => {
             // PULL_MODE の指定は P 側だけに効く（gowin_pack は指定を見ない）
             let pull = bel.attrs.get("PULLMODE").map_or("UP", |s| s.as_str());
@@ -1495,6 +1544,16 @@ fn diff_io_attrvals(db: &ChipDb, bel: &IoBel, dt: &str, bank_vccio: &str) -> Res
             }
         }
         _ => {}
+    }
+    if dt.ends_with("IOBUF") {
+        // OEN のつながりで決まる設定（`set_iobuf_attrs`。N 側は P 側のつながり）
+        let extra: &[(&str, &str)] = match bel.oen.as_deref() {
+            Some("VCC") => &[("TRIMUX_PADDT", "SIG"), ("ODMUX_1", "0")],
+            _ => &[("TRIMUX_PADDT", "SIG"), ("ODMUX_1", "UNKNOWN")],
+        };
+        for &(a, v) in extra {
+            db.add_attr_val("IOB", "iob", a, v, &mut av)?;
+        }
     }
     Ok(av)
 }
