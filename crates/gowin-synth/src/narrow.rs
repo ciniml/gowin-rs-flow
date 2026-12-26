@@ -6,6 +6,8 @@
 //! - 加算 `a + b`: a・b とも k ビットに収まるなら k + 1 ビットで足し、それより上は 0
 //! - 減算 `a - b`: a・b とも k ビットに収まるなら k + 1 ビットで引き、それより上は最上位（借り）の繰り返し
 //!
+//! - マルチプレクサ: 両側が同じネットのビットは、そのネットにする（`v ? 1 : 0` が 32 ビットの mux になるため）
+//!
 //! 書き換えた結果の定数のビットが次の演算を狭められるので、変わらなくなるまで繰り返す。
 
 use std::collections::HashMap;
@@ -34,6 +36,14 @@ pub fn narrow_arith(d: &mut Design) {
         for i in 0..d.cells.len() {
             let id = CellId(i as u32);
             match d.cells[i].kind.clone() {
+                // 両側が同じネットのビットはそのネット（`v ? 1 : 0` の 32 ビットの上位の 0 を定数にして、次の演算を狭める）
+                CellKind::Mux { f, t, .. } => {
+                    for j in 0..f.width() {
+                        if f.bit(j) == t.bit(j) {
+                            replace.insert(Net::Cell(id, j as u32), f.bit(j));
+                        }
+                    }
+                }
                 CellKind::Lt { a, b, signed } => {
                     let w = a.width();
                     let k = if signed { sig_bits_signed(&a).max(sig_bits_signed(&b)) } else { sig_bits(&a).max(sig_bits(&b)).max(1) };
@@ -65,10 +75,18 @@ pub fn narrow_arith(d: &mut Design) {
                 _ => {}
             }
         }
-        if replace.is_empty() {
+        // マルチプレクサのビットの置き換えは、セルが残るので毎回見つかる。実際に置き換わるネットがなくなったら終わり
+        let mut changed = false;
+        d.map_all_nets(|n| match replace.get(&n) {
+            Some(&m) if m != n => {
+                changed = true;
+                m
+            }
+            _ => n,
+        });
+        if !changed {
             return;
         }
-        d.map_all_nets(|n| *replace.get(&n).unwrap_or(&n));
         wir::clean::clean(d);
     }
 }
