@@ -70,7 +70,7 @@ or `**` with non-constant operands.
   that tile. Without it, PLLs take the free sites in order. On GW2A-18C, Apicula's DB marks the two top sites
   (R10C1, R10C56) unusable, so they are used only through `INS_LOC`; Gowin EDA does place PLLs there.
 - **SDC**: `create_clock` is read (`-period`, `-name`, `-waveform` with a 50% duty cycle, `[get_ports …]`
-  and `[get_nets …]`). `set_clock_groups` is accepted: STA never checks paths between different clocks (it lists
+  and `[get_nets …]`, where `/` separates hierarchy levels as in Gowin EDA). `set_clock_groups` is accepted: STA never checks paths between different clocks (it lists
   them), so it changes nothing. `report_*` commands are skipped. Other commands, such as `set_false_path`, produce a
   warning and are ignored.
 
@@ -105,8 +105,10 @@ no Veryl wrapper for them, since Veryl would need every one of their several hun
   and place as Gowin EDA puts them. Without it the bitstream has no CSR writes, and the design can write the
   registers itself through `GTR12_UPARA`.
 - Not supported: `GTR12_PMACA` and the other GTR12 variants; driving `CLK_VIQ_I`, `QUAD_PCIE_CLK`, `PCIE_DIV2_REG`,
-  `PCIE_DIV4_REG` or `PMAC_LN_RSTN` from logic (they can only be tied to a constant); and the outputs `AHB_CLK_O`,
-  `CKP_MIPI_*` and `CKN_MIPI_*`. Gowin EDA's encrypted SerDes IP (such as its UPAR arbiter) cannot be used.
+  `PCIE_DIV4_REG` or `PMAC_LN_RSTN` from logic (they can only be tied to a constant); and using the outputs
+  `AHB_CLK_O`, `CKP_MIPI_*` and `CKN_MIPI_*` (they may be connected to wires that go nowhere, as in Gowin EDA's IP).
+  The lane and reference clock pins (`LN0_RXP_I`, `LN0_TXP_O`, `REFCLKP0_I`, ...) are the dedicated pads: leave them
+  unconnected or tie the inputs to 0, as Gowin EDA's IP does. Gowin EDA's encrypted SerDes IP (such as its UPAR arbiter) cannot be used.
 
 ## What is inferred
 

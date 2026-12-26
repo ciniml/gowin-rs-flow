@@ -2302,6 +2302,7 @@ dependencies = [
  "gowin-sta",
  "gowin-synth",
  "log",
+ "regex",
  "serde_json",
  "wir",
 ]

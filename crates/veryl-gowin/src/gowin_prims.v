@@ -603,7 +603,11 @@ module PLLA #(
     parameter DE6_EN = "FALSE",
     parameter RESET_I_EN = "FALSE",
     parameter RESET_O_EN = "FALSE",
-    parameter SSC_EN = "FALSE"
+    parameter SSC_EN = "FALSE",
+    // チャージポンプとループフィルタ: ビットストリームでは周波数から計算する（gowin_pack と同じ）。値は使わない
+    parameter ICP_SEL = 6'bXXXXXX,
+    parameter LPF_RES = 3'bXXX,
+    parameter LPF_CAP = 2'b00
 ) (
     input CLKIN,
     input CLKFB,

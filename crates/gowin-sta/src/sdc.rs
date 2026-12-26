@@ -65,8 +65,13 @@ pub fn parse(src: &str) -> Result<HashMap<String, i64>> {
                     waveform = Some((v(1), v(2)));
                     i += 3;
                 }
-                "get_ports" | "get_nets" => {
+                "get_ports" => {
                     target = t.get(i + 1).map(|s| s.to_string());
+                    i += 2;
+                }
+                "get_nets" => {
+                    // 階層の区切りは公式ツールの SDC では `/`、本ツールのネットの名前では `.`
+                    target = t.get(i + 1).map(|s| s.replace('/', "."));
                     i += 2;
                 }
                 _ => {
@@ -109,5 +114,7 @@ mod tests {
         assert!(super::parse("create_clock [get_ports a]").is_err());
         let m = super::parse("create_clock -name a -period 10 [get_ports x]\ncreate_clock -name b -period 20 [get_nets y]\nset_clock_groups -asynchronous -group [get_clocks {a}] -group [get_clocks {b}]").unwrap();
         assert_eq!((m["x"], m["y"]), (10000, 20000));
+        let m = super::parse("create_clock -name r -period 8 [get_nets {u_serdes/q0_rx_clk}]").unwrap();
+        assert_eq!(m["u_serdes.q0_rx_clk"], 8000);
     }
 }

@@ -159,8 +159,15 @@ fn slang_prims(yosys: &Path, fam: &str, work: &Path) -> Result<(PathBuf, Vec<Str
         None => log::warn!("Yosys の share/yosys が見つからないので、Gowin のプリミティブは本ツールの宣言だけを slang に渡す"),
     }
     let path = work.join("gowin_prims_slang.v");
-    std::fs::write(&path, text)?;
+    std::fs::write(&path, string_params(&text))?;
     Ok((path, names))
+}
+
+/// 型のないパラメータで既定値が文字列のもの（`parameter FCLKIN = "100.0"`）を `parameter string` にする。
+/// 型がないと、slang は defparam で与えた文字列をビット列として Yosys に渡す（"50" → 0011010100110000）
+fn string_params(text: &str) -> String {
+    let re = regex::Regex::new(r#"\bparameter(\s+)([A-Za-z_]\w*)(\s*=\s*")"#).unwrap();
+    re.replace_all(text, "parameter${1}string ${2}${3}").into_owned()
 }
 
 /// Yosys のデータのディレクトリ（`<bin>/../share/yosys`、なければ yosys-config --datdir）。
@@ -866,6 +873,15 @@ fn p_map(p: &J) -> std::collections::BTreeMap<String, wir::Param> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn string_params_typed() {
+        let t = "    parameter FCLKIN = \"100.0\",\n    parameter IDIV_SEL = 1,\nparameter RESET_MODE = \"SYNC\";\n    parameter [1:0] X = 2'b00,\n";
+        assert_eq!(
+            string_params(t),
+            "    parameter string FCLKIN = \"100.0\",\n    parameter IDIV_SEL = 1,\nparameter string RESET_MODE = \"SYNC\";\n    parameter [1:0] X = 2'b00,\n"
+        );
+    }
     use serde_json::json;
 
     /// slang の形の非同期リセット（`$aldff`、読み込む値が定数）と、文脈の幅（8 ビット）で来る和の上位の切り捨て。

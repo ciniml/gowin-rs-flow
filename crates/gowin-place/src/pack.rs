@@ -345,18 +345,27 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         }
         let known: std::collections::HashSet<&str> =
             g.inputs.iter().chain(&g.outputs).map(|(p, _)| p.as_str()).chain(g.internal.iter().map(|p| p.as_str())).collect();
+        let (_, users) = d.net_users();
+        let mut unused = Vec::new();
         for p in &d.cells[c].ports {
-            if p.net.is_some() && !known.contains(p.name.as_str()) {
-                let consts = ["CLK_VIQ_I", "QUAD_PCIE_CLK", "PCIE_DIV2_REG", "PCIE_DIV4_REG", "PMAC_LN_RSTN"];
-                let base = p.name.split('[').next().unwrap_or(&p.name);
-                // 定数にしかできないもの（ファブリックからのつながりを測っていない）は、定数なら外す
-                let net = p.net.unwrap();
-                if consts.contains(&base) && (net == gnd || net == vcc) {
-                    continue;
-                }
-                bail!("{} のピン {} はファブリックにつなげない（補助データにない）", g.typ, p.name);
+            let Some(net) = p.net else { continue };
+            if known.contains(p.name.as_str()) {
+                continue;
             }
+            // 定数にしかできないもの（ファブリックからのつながりを測っていない）と、アナログのピン（専用のパッドにつながっていて、
+            // 公式ツールの IP は GND にする）は、定数なら外す
+            if (GTR_CONST_ONLY.contains(&gtr_base(&p.name)) || gtr_analog(&p.name)) && (net == gnd || net == vcc) {
+                unused.push(p.name.clone());
+                continue;
+            }
+            // 測っていない出力（CKP_MIPI_0 など）も、どこにもつながっていなければ外す
+            if p.dir == Dir::Out && users[net].is_empty() {
+                unused.push(p.name.clone());
+                continue;
+            }
+            bail!("{} のピン {} はファブリックにつなげない（補助データにない）", g.typ, p.name);
         }
+        d.cells[c].ports.retain(|p| !unused.contains(&p.name));
         for (pin, _) in &g.inputs {
             if d.cells[c].port(pin).is_none() {
                 d.connect(c, pin, Dir::In, gnd);
@@ -378,11 +387,7 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
     }
     for &c in gtr_cells.values() {
         let g = dev.gtr.iter().find(|g| g.typ == d.cells[c].typ).unwrap();
-        let consts = ["CLK_VIQ_I", "QUAD_PCIE_CLK", "PCIE_DIV2_REG", "PCIE_DIV4_REG", "PMAC_LN_RSTN"];
-        d.cells[c].ports.retain(|p| {
-            let base = p.name.split('[').next().unwrap_or(&p.name);
-            !g.internal.contains(&p.name) && !consts.contains(&base)
-        });
+        d.cells[c].ports.retain(|p| !g.internal.contains(&p.name));
     }
 
     // GW_JTAG（場所は 1 か所）
@@ -704,4 +709,27 @@ fn pack_ssram(d: &mut Design) -> Result<Vec<Ssram>> {
         out.push(Ssram { ram: c, luts });
     }
     Ok(out)
+}
+
+/// GTR12_QUADA の入力のうち、定数にしかできないもの（ファブリックからのつながりを測っていない）
+const GTR_CONST_ONLY: [&str; 5] = ["CLK_VIQ_I", "QUAD_PCIE_CLK", "PCIE_DIV2_REG", "PCIE_DIV4_REG", "PMAC_LN_RSTN"];
+
+/// GTR12_QUADA のアナログのピン（LN0_RXM_I、LN0_TXP_O、REFCLKP0_I など。専用のパッドにつながる）
+fn gtr_analog(name: &str) -> bool {
+    let lane = name.len() == 9
+        && name.starts_with("LN")
+        && name.as_bytes()[2].is_ascii_digit()
+        && ["_RXM_I", "_RXP_I", "_TXM_O", "_TXP_O"].contains(&&name[3..]);
+    let refclk = name.len() == 10 && (name.starts_with("REFCLKM") || name.starts_with("REFCLKP")) && name.as_bytes()[7].is_ascii_digit() && name.ends_with("_I");
+    lane || refclk
+}
+
+/// バスのビットのピンの名前（CLK_VIQ_I0、CLK_VIQ_I[0]）からバスの名前を取る
+fn gtr_base(name: &str) -> &str {
+    let n = name.split('[').next().unwrap_or(name);
+    if GTR_CONST_ONLY.contains(&n) {
+        n
+    } else {
+        n.trim_end_matches(|c: char| c.is_ascii_digit())
+    }
 }

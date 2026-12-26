@@ -69,7 +69,7 @@ SystemVerilog として使えます。
   タイルの PLL に置きます。指さなければ、空いている場所に順に置きます。GW2A-18C の上の 2 か所（R10C1・R10C56）は
   Apicula の DB で使えないことになっているので、`INS_LOC` で指したときだけ使います（Gowin EDA はそこにも置きます）。
 - **SDC**: `create_clock` を読みます（`-period`、`-name`、デューティ 50% の `-waveform`、`[get_ports …]`、
-  `[get_nets …]`）。`set_clock_groups` は受け付けます（STA はクロックをまたぐ経路をもともと検査せず一覧に出すだけ
+  `[get_nets …]`。階層の区切りは Gowin EDA と同じく `/` でもかまいません）。`set_clock_groups` は受け付けます（STA はクロックをまたぐ経路をもともと検査せず一覧に出すだけ
   なので、結果は変わりません）。`report_*` は読み飛ばします。`set_false_path` などほかのコマンドは、警告を出して
   無視します。
 
@@ -105,7 +105,9 @@ Veryl のラッパーはありません。数百あるポートを Veryl では�
   指定しなければ CSR の書き込みはなく、`GTR12_UPARA` から回路がレジスタを書けます。
 - 対応していないもの: `GTR12_PMACA` とほかの GTR12 の種類、`CLK_VIQ_I`・`QUAD_PCIE_CLK`・`PCIE_DIV2_REG`・
   `PCIE_DIV4_REG`・`PMAC_LN_RSTN` をロジックから駆動すること（定数にしかできません）、出力の `AHB_CLK_O`・
-  `CKP_MIPI_*`・`CKN_MIPI_*`。Gowin EDA の暗号化された SerDes の IP（UPAR のアービタなど）は使えません。
+  `CKP_MIPI_*`・`CKN_MIPI_*` を使うこと（Gowin EDA の IP のように、どこにも行かない配線につなぐのはかまいません）。
+  レーンと基準クロックのピン（`LN0_RXP_I`、`LN0_TXP_O`、`REFCLKP0_I` など）は専用のパッドです。つながないか、
+  Gowin EDA の IP と同じく入力を 0 にしてください。Gowin EDA の暗号化された SerDes の IP（UPAR のアービタなど）は使えません。
 
 ## 推論するもの
 
