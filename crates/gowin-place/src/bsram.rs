@@ -305,7 +305,8 @@ fn divide_sdp(d: &mut Design, c: CellId) -> Result<CellId> {
         copy_to(d, c, &format!("BLKSELA{i}"), s, &format!("BLKSELA{i}"));
         copy_to(d, c, &format!("BLKSELB{i}"), s, &format!("BLKSELB{i}"));
     }
-    for p in ["CEA", "CEB", "CLKA", "CLKB", "OCE", "RESET"] {
+    // 合成の SDPB は RESET でなく RESETA・RESETB を持つことがある（なければ上位の半分の出力のリセットがつながらず、読むと 0）
+    for p in ["CEA", "CEB", "CLKA", "CLKB", "OCE", "RESET", "RESETA", "RESETB"] {
         copy_to(d, c, p, s, p);
     }
     let (vcc, gnd) = (d.vcc, d.gnd);
