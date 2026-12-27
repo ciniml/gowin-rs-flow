@@ -261,7 +261,11 @@ pub fn synthesize(design: &mut Design, opts: &SynthOptions) -> Result<bool, Stri
 struct Finished {
     /// 面積（配置で足されるものを含めた見積もり [`arith::area_estimate`]）と深さの点。小さいほど良い
     score: f64,
+    /// 面積（[`arith::area_estimate`]）
+    area: f64,
     worst: u32,
+    /// 余裕のあるクロックを除いた最長（[`lutmap::Estimate::worst_tight`]）
+    tight: u32,
     /// 見積もりでクロックの制約に間に合う（[`lutmap::Estimate::met`]）
     met: bool,
     design: Design,
@@ -277,8 +281,9 @@ fn finish(mut d: Design, opts: &SynthOptions, lut: &BTreeSet<ArithClass>, memo: 
         Some(p) => emit(&d, &p.map(&d, opts, &lutmap::QUICK), opts, memo, false),
         None => {
             let met = !opts.clock_periods.is_empty();
-            let est = lutmap::Estimate { worst: 0, met };
-            Finished { score: est.score(arith::area_estimate(&d) as f64, opts), worst: 0, met, design: d }
+            let est = lutmap::Estimate { worst: 0, worst_tight: 0, met };
+            let area = arith::area_estimate(&d) as f64;
+            Finished { score: est.score(area, opts), area, worst: 0, tight: 0, met, design: d }
         }
     }
 }
@@ -292,8 +297,17 @@ fn emit(d: &Design, m: &lutmap::Mapped, opts: &SynthOptions, memo: &lutpack::Mem
     m.emit(&mut t);
     wir::clean::clean(&mut t);
     lutpack::lutpack(&mut t, opts.lut_pack_rounds, memo);
-    let est = if strict { m.est } else { lutmap::Estimate { met: true, ..m.est } };
-    Finished { score: est.score(arith::area_estimate(&t) as f64, opts), worst: m.est.worst, met: m.est.met, design: t }
+    // 磨くとき（strict。加減算の作り方は決まっている）は、余裕のあるクロックの深さを見ずに形を比べる。余裕のあるクロックの
+    // わずかな深さの差で、小さい形を捨てていた（DisplayPort の aux_ch_inst の読み出しのマルチプレクサで ±250 LUT）。
+    // 加減算の作り方を選ぶとき（strict でない）は、どの経路が遅いかで決まるので、全部のクロックの最長で比べる
+    let est = if strict { tight_estimate(&m.est) } else { lutmap::Estimate { met: true, ..m.est } };
+    let area = arith::area_estimate(&t) as f64;
+    Finished { score: est.score(area, opts), area, worst: m.est.worst, tight: m.est.worst_tight, met: m.est.met, design: t }
+}
+
+/// 磨くときに形を比べる見積もり（余裕のあるクロックを除いた最長）。
+fn tight_estimate(e: &lutmap::Estimate) -> lutmap::Estimate {
+    lutmap::Estimate { worst: e.worst_tight.max(1), ..*e }
 }
 
 /// LUT にした設計を論理に戻し、形とやり方（[`lutmap::RECIPES`]）を変えて LUT マップし直すことをくり返して、小さくする。
@@ -303,6 +317,9 @@ fn emit(d: &Design, m: &lutmap::Mapped, opts: &SynthOptions, memo: &lutpack::Mem
 fn refine(mut first: Finished, opts: &SynthOptions, memo: &lutpack::Memo) -> Finished {
     /// 残す数。
     const BEAM: usize = 3;
+    // 磨いたものと同じ物差しで比べる
+    let est = lutmap::Estimate { worst: first.worst, worst_tight: first.tight, met: first.met };
+    first.score = tight_estimate(&est).score(first.area, opts);
     if opts.relax && !first.met {
         // 磨いて間に合うものがあれば、そちらを採る
         first.score = f64::INFINITY;
@@ -419,7 +436,7 @@ fn choose_lut_arith(d: &Design, opts: &SynthOptions) -> Option<Design> {
     if !lut.is_empty() {
         log::info!("ALU にせず LUT で作る加減算・比較: {lut:?}");
     }
-    let Finished { score, worst, met, design } = refine(done.remove(&lut).unwrap(), opts, &memo);
+    let Finished { score, worst, met, design, .. } = refine(done.remove(&lut).unwrap(), opts, &memo);
     if std::env::var("GOWIN_SYNTH_TIME").is_ok() {
         eprintln!("採った形の点 {score:.1}、最長の到着 {worst}、制約に間に合う {met}");
     }

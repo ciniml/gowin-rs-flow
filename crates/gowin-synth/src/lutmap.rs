@@ -178,6 +178,8 @@ const FALSE_PATH_OFFSET: u32 = 1 << 24;
 pub struct Estimate {
     /// いちばん遅い終点の到着時刻（[`D_LUT`] の単位）。
     pub worst: u32,
+    /// 予算の [`SLACK_RELAX`] 以内に収まるクロックを除いた、いちばん遅い終点の到着時刻（すべて収まれば 0）。
+    pub worst_tight: u32,
     /// FF などの終点のあるクロックすべてに制約があり、見積もりで間に合う。
     pub met: bool,
 }
@@ -840,9 +842,13 @@ impl<'a> Mapper<'a> {
                 log::debug!("  クロック {c} の遅い終点: {:?}", &w[..w.len().min(4)]);
             }
         }
+        // 予算の SLACK_RELAX 以内のクロックを見ない最長（[`Estimate::worst_tight`]）
+        let worst_tight = t.iter().zip(&self.timing.budget).enumerate()
+            .filter(|(c, (t, b))| *c == 0 || b.is_none_or(|b| **t > (b as f64 * SLACK_RELAX) as u32))
+            .map(|(_, (t, _))| *t).max().unwrap_or(0);
         let worst = t.into_iter().max().unwrap_or(0);
         let met = met && !self.opts.clock_periods.is_empty();
-        (Mapping { best: self.best, mux: self.mux, wide: self.wide }, Estimate { worst, met })
+        (Mapping { best: self.best, mux: self.mux, wide: self.wide }, Estimate { worst, worst_tight, met })
     }
 
     fn optimize(&mut self) {
