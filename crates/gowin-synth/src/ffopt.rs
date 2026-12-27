@@ -296,7 +296,8 @@ pub fn extract_ce_bits(d: &mut Design) {
         let mut hold = Vec::with_capacity(w);
         let mut newd = Vec::with_capacity(w);
         for b in 0..w {
-            let (h, r) = hold_cond(d, &mut memo, ff.d.bit(b), Net::Cell(id, b as u32), 8);
+            // Mux を 12 段までたどる（8 段では DP の設定レジスタなどで保持の条件が見つからず、LUT が 40 個ほど多かった）
+            let (h, r) = hold_cond(d, &mut memo, ff.d.bit(b), Net::Cell(id, b as u32), 12);
             match r {
                 // どのときも保持（D = Q）は const_ffs に任せる
                 None => {
