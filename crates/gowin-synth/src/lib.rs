@@ -365,6 +365,11 @@ fn refine(mut first: Finished, opts: &SynthOptions, memo: &lutpack::Memo) -> Fin
 /// 加減算・比較の (種類, 幅)。
 type ArithClass = (arith::ArithOp, usize);
 
+/// 加減算の作り方を選んだあと、一緒に磨いて比べ直す形の、磨く前の点の上限（採った形の点に対する倍率）。
+const REFINE_NEAR: f64 = 1.1;
+/// 一緒に磨いて比べ直す形の数の上限（採った形のほか）。
+const REFINE_ALT: usize = 2;
+
 /// ALU にせず LUT で作る加減算・比較の (種類, 幅) を選び、その形で最後まで合成した設計を返す。
 ///
 /// 小さな加減算は、まわりの論理（結果を選ぶ Mux など）と一緒に LUT にした方が小さいことも、ALU の方が小さいこともある
@@ -438,7 +443,34 @@ fn choose_lut_arith(d: &Design, opts: &SynthOptions) -> Option<Design> {
     if !lut.is_empty() {
         log::info!("ALU にせず LUT で作る加減算・比較: {lut:?}");
     }
-    let Finished { score, worst, met, design, .. } = refine(done.remove(&lut).unwrap(), opts, &memo);
+    // 磨くと LUT の多い形ほど縮むので（hdmi_hw の 5 ビットの加減算: 磨く前は ALU の方が小さく見え、磨いたあとは LUT の方が
+    // 小さい）、磨く前の点が近い形（採った形の点の [`REFINE_NEAR`] 倍以内、[`REFINE_ALT`] 個まで）も磨いて、磨いたあとの点で決める
+    let base = done[&lut].score;
+    let mut alts: Vec<(f64, BTreeSet<ArithClass>)> = done
+        .iter()
+        .filter(|(s, x)| **s != lut && x.score.is_finite() && x.score <= base * REFINE_NEAR)
+        .map(|(s, x)| (x.score, s.clone()))
+        .collect();
+    alts.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+    alts.truncate(REFINE_ALT);
+    let mut tries = vec![lut.clone()];
+    tries.extend(alts.into_iter().map(|x| x.1));
+    let firsts: Vec<(BTreeSet<ArithClass>, Finished)> = tries.into_iter().map(|s| (s.clone(), done.remove(&s).unwrap())).collect();
+    drop(done);
+    let mut refined: Vec<(BTreeSet<ArithClass>, Finished)> = firsts.into_iter().map(|(s, f)| (s, refine(f, opts, &memo))).collect();
+    if refined.len() > 1 {
+        log::debug!(
+            "磨いたあとの点: {}",
+            refined.iter().map(|(s, f)| format!("{s:?} {:.1}", f.score)).collect::<Vec<_>>().join("、")
+        );
+    }
+    // 同じ点なら最初に採った形
+    let k = (0..refined.len()).min_by(|&i, &j| refined[i].1.score.total_cmp(&refined[j].1.score).then(i.cmp(&j))).unwrap();
+    let (chosen, f) = refined.swap_remove(k);
+    if chosen != lut {
+        log::info!("磨いて比べ直し、ALU にせず LUT で作る加減算・比較を {chosen:?} にする");
+    }
+    let Finished { score, worst, met, design, .. } = f;
     if std::env::var("GOWIN_SYNTH_TIME").is_ok() {
         eprintln!("採った形の点 {score:.1}、最長の到着 {worst}、制約に間に合う {met}");
     }
