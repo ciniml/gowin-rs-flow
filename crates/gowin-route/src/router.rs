@@ -368,9 +368,12 @@ fn pip_usable(arch: &Arch, p: PipId) -> u8 {
     // 専用ピン以外のクロックは、一般配線からゲート（SPINE につながる、端のタイルの CLK など）を通って網に入る
     let dcs = s == "CLKOUT" || d == "CLKOUT";
     let gate = !is_global_wire(d) && arch.downhill(pp.to).iter().any(|&q| arch.pips[q as usize].kind == PipKind::Clock);
+    // HCLK の入口（ロジックから HCLK へのワイヤ。CLK0〜2・LSR2 と同じノード）も、CLK と同じく GB からだけ
+    // （PLL の一般配線向けの出力から一般配線を通って LSR2 に入ると、810 MHz の FCLK が一般配線を走る）
+    let hclk_entry = arch.downhill(pp.to).iter().any(|&q| arch.pips[q as usize].kind == PipKind::Hclk);
     let ok = if gate {
         !is_global_wire(s)
-    } else if is_clk_pin(d) {
+    } else if is_clk_pin(d) || hclk_entry {
         is_num(s, "GB")
     } else {
         !is_global_wire(s) || is_global_wire(d)
