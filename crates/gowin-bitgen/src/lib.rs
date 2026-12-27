@@ -493,6 +493,8 @@ struct Slice {
 struct Packer<'a> {
     /// GW5A-25A: HCLK のクロックの入力と対になる IO。
     hclk_pair_ios: HashSet<(usize, usize)>,
+    /// HCLK の MUX のうち、同じノードのヒューズが複数のタイルに分かれているもの: (row, col, 行き先) → 他のタイル (row, col)。
+    hclk_twins: HashMap<(u32, u32, String), Vec<(u32, u32)>>,
     db: &'a ChipDb,
     locked: &'static [i64],
     shared_vccio: &'static [&'static [i64]],
@@ -500,6 +502,29 @@ struct Packer<'a> {
     fuses: Fuses,
     slices: BTreeMap<(usize, usize, usize), Slice>,
     banks: BTreeMap<i64, Bank>,
+}
+
+/// HCLK の PIP の行き先のうち、同じノード（`nodes`）に属し、別のタイルの `hclk_pips` にも同じ名前で載っているもの。
+/// GOWIN の表では 1 つの MUX のヒューズが隣り合うタイルに分かれることがあり、Apicula はタイルごとに別の PIP として載せる。
+fn hclk_twins(db: &ChipDb) -> HashMap<(u32, u32, String), Vec<(u32, u32)>> {
+    let mut out: HashMap<(u32, u32, String), Vec<(u32, u32)>> = HashMap::new();
+    for (_, locs) in &db.dev.nodes {
+        let with_fuses: Vec<(u32, u32, &String)> = locs
+            .iter()
+            .filter(|(r, c, w)| {
+                db.dev.hclk_pips.get(&(*r, *c)).and_then(|h| h.get(w)).is_some_and(|m| m.values().any(|b| !b.is_empty()))
+            })
+            .map(|(r, c, w)| (*r, *c, w))
+            .collect();
+        for &(r, c, w) in &with_fuses {
+            let others: Vec<(u32, u32)> =
+                with_fuses.iter().filter(|o| (o.0, o.1) != (r, c) && o.2 == w).map(|o| (o.0, o.1)).collect();
+            if !others.is_empty() {
+                out.entry((r, c, w.clone())).or_default().extend(others);
+            }
+        }
+    }
+    out
 }
 
 /// 配置配線済みネットリストからビットマップを作る。
@@ -510,6 +535,8 @@ pub fn pack(db: &ChipDb, pnr: &PnrNetlist) -> Result<Fuses> {
     }
     let mut p = Packer {
         hclk_pair_ios: HashSet::new(),
+        // GW1N・GW2A の HCLK は表の作り方が違い、確かめていないので GW5A 系だけ
+        hclk_twins: if series == Series::Gw5a { hclk_twins(db) } else { HashMap::new() },
         db,
         locked: locked_3v3_banks(&pnr.partno),
         shared_vccio: shared_vccio_banks(&pnr.partno),
@@ -666,6 +693,13 @@ impl Packer<'_> {
                     bail!("未対応の HCLK の PIP: X{}Y{}/{}/{}", pip.x, pip.y, pip.dest, pip.src);
                 }
                 self.fuses.set(db, pip.x, pip.y, bits.iter().copied());
+                // 同じ MUX の残りのヒューズ（GW5A-25A の左の HCLK_MUX_BETA22 は X0Y0 と X0Y1 に分かれ、
+                // L2HCLK22 などは X0Y1 の (10,4) も要る。立てないと X0Y0 の分だけで別の入力 HCLK_UNK374 を選んでしまう）
+                for &(r, c) in self.hclk_twins.get(&(pip.y as u32, pip.x as u32, pip.dest.clone())).into_iter().flatten() {
+                    if let Some(bits) = db.dev.hclk_pips[&(r, c)].get(&pip.dest).and_then(|m| m.get(&pip.src)) {
+                        self.fuses.set(db, c as usize, r as usize, bits.iter().copied());
+                    }
+                }
             } else if let Some(srcs) = tile.clock_pips.get(&pip.dest) {
                 if let Some(bits) = srcs.get(&pip.src) {
                     self.fuses.set(db, pip.x, pip.y, bits.iter().copied());
@@ -1702,4 +1736,26 @@ pub fn generate(db: &ChipDb, pnr_json: &serde_json::Value) -> Result<String> {
         return Ok(bitstream::write_fs_gw5a(&t, &hdr, &db.dev.cmd_ftr, 0, &f.slots, &f.bsram_init, &f.bsram_cols));
     }
     Ok(write_fs(&f.bits, &f.bsram_init, &db.dev.cmd_hdr, &db.dev.cmd_ftr, 0))
+}
+
+#[cfg(test)]
+mod hclk_twin_tests {
+    use super::*;
+
+    /// GW5A-25A の左の HCLK_MUX_BETA22 は X0Y0 と X0Y1 にヒューズが分かれる。L2HCLK22 を選ぶには両方が要る。
+    /// インストール済みの Apicula があるときだけ。
+    #[test]
+    fn gw5a25_beta22_split() {
+        let Ok(dir) = gowin_chipdb::find_apycula_dir() else {
+            eprintln!("Apicula が無いので省略");
+            return;
+        };
+        let db = ChipDb::load(&dir, "GW5A-25A").unwrap();
+        let twins = hclk_twins(&db);
+        assert_eq!(twins.get(&(0, 0, "HCLK_MUX_BETA22".to_string())), Some(&vec![(1, 0)]));
+        let x0y1 = &db.dev.hclk_pips[&(1, 0)]["HCLK_MUX_BETA22"];
+        assert!(x0y1["L2HCLK22"].contains(&(10, 4)));
+        // 1 つのタイルにしか載っていない MUX は対象外
+        assert!(!twins.contains_key(&(1, 0, "HCLK_MUX_BETA21".to_string())));
+    }
 }
