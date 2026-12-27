@@ -13,7 +13,7 @@ top = "Top"                                   # top module
 device = "GW2A-LV18PG256C8/I7"                # part number (package and speed grade)
 family = "GW2A-18C"                           # Apicula's family name
 constraints = ["constraints/pins.cst", "constraints/timing.sdc"]
-sv_sources = ["ip/crc8.v"]                    # optional: SystemVerilog IP synthesized with Yosys
+sv_sources = ["ip/crc8.v"]                    # optional: SystemVerilog IP
 gpio_pins = ["SSPI", "READY", "DONE"]         # optional: dual-purpose pins used as ordinary IO
 serdes_csr = "ip/serdes.csr"                  # optional: CSR file of the SerDes (GW5AT-60B; see SerDes below)
 bsram_collision = "forward"                   # optional: exact read-before-write on SDPB (see Memories below)
@@ -39,22 +39,33 @@ sv_sources = ["rtl/top.sv", "rtl/uart.sv"]
 constraints = ["top.cst", "top.sdc"]
 ```
 
-`build`, `synth`, `front` and `estimate` then read the sources with Yosys (yosys-slang if it is available, otherwise
-`read_verilog -sv`) and stop after `proc`, `flatten` and `memory -nomap`. The word-level netlist goes through the
-same synthesis as a Veryl design, so ALUs, DSPs, BSRAM and SSRAM are inferred in the same way. A memory whose shape
-cannot be imported (wide ports, as Yosys makes from a shift register written as an array, and similar) is built from
-flip-flops by Yosys; only that memory, the others are still inferred. As in Gowin EDA, the macro `SYNTHESIS` is not
-defined, and an identifier may be used before its declaration. `estimate --sv <file>`
+`build`, `synth`, `front` and `estimate` then read the sources with the tool's own SystemVerilog front end (no Yosys
+is needed). The word-level netlist goes through the same synthesis as a Veryl design, so ALUs, DSPs, BSRAM and SSRAM
+are inferred in the same way. An array becomes a memory when it is always used one element at a time, and is written
+with nonblocking assignments at a variable address in a clocked `always`, or only initialized and read at a variable
+address (a ROM). Other arrays, such as a shift register written as an array or an array that a reset clears, are
+flip-flops. All files are one compilation unit: a macro defined in one file is visible in the files after it. As in
+Gowin EDA, the macro `SYNTHESIS` is not defined, and an identifier may be used before its declaration. Relative
+`$readmemh` paths are looked up in the project directory, then next to the source files. `estimate --sv <file>`
 (repeatable) does the same without any project file.
 
+The front end reads the synthesizable part of the language: parameters (also `parameter type`), `generate`, packages,
+interfaces (modport directions are not checked), packed and unpacked structs, unions and arrays, enums, functions and
+tasks (also recursive ones), assignment patterns, streaming operators, loops whose number of iterations is constant,
+`defparam`, and `initial` for the initial values. Classes and events inside a procedure are errors. Delays,
+assertions, `$display` and code between `// synthesis translate_off` and `translate_on` are ignored.
+
+Setting the environment variable `VERYL_GOWIN_SV=yosys` reads the sources with Yosys instead (yosys-slang if it is
+available, otherwise `read_verilog -sv`). It is there to compare the two front ends, and is never chosen automatically.
+
 Gowin primitives (rPLL, OSER10, IOBUF, the DSP blocks and so on) can be instantiated directly, with the parameters
-and ports of the `lib/gowin` wrappers and of Yosys's Gowin cell library. The wrappers themselves also work, as the
+and ports of the `lib/gowin` wrappers and of Yosys's Gowin cell library (its declarations are built into the tool). The wrappers themselves also work, as the
 SystemVerilog that `veryl build` writes for them.
 
 On the examples, the SystemVerilog that `veryl build` writes was checked to be equivalent to the netlist from the
 Veryl front end, and its synthesized size was within a few percent of it in most cases. Not supported: latches,
-flip-flops with a set and a reset per bit, asynchronous loads of a non-constant value, and `$divfloor`/`$modfloor`
-or `**` with non-constant operands.
+flip-flops with both an asynchronous set and an asynchronous reset, asynchronous loads of a non-constant value, and
+`**` with a non-constant exponent (except when the base is a power of two).
 
 ## Constraints
 
@@ -205,8 +216,9 @@ multiplexers faster (up to 1.7 times), because their wires get longer in placeme
 | Variable | Meaning |
 |---|---|
 | `APYCULA_DIR` | Directory of the installed `apycula` package |
-| `OSS_CAD_SUITE` | OSS CAD Suite directory (used to find Apicula and Yosys) |
-| `YOSYS` | Yosys executable (for `sv_sources` and SystemVerilog projects) |
+| `OSS_CAD_SUITE` | OSS CAD Suite directory (used to find Apicula, and Yosys for `VERYL_GOWIN_SV=yosys`) |
+| `YOSYS` | Yosys executable (only for `VERYL_GOWIN_SV=yosys`) |
+| `VERYL_GOWIN_SV` | `yosys` reads SystemVerilog with Yosys instead of the built-in front end, for comparison |
 | `GOWIN_LOG` | Print informational messages (any value; `debug` also prints debug messages) |
 | `GOWIN_SYNTH_OPTS`, `GOWIN_PLACE_OPTS`, `GOWIN_ROUTE_OPTS` | Tuning knobs for experiments, e.g. `GOWIN_SYNTH_OPTS="ssram=0,dsp=0"` |
 

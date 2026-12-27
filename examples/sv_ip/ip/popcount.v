@@ -1,4 +1,4 @@
-// 1 のビットの数（組合せ回路）。sv_ip の例で Yosys に合成させる IP。
+// 1 のビットの数（組合せ回路）。sv_ip の例で取り込む IP。
 module popcount #(
     parameter W = 32
 ) (

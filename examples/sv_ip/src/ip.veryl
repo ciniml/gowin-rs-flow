@@ -1,5 +1,5 @@
 /// SystemVerilog の IP のラッパー。プリミティブのラッパーと同じく、本体は `$sv::<IP>` のインスタンス 1 個だけ。
-/// veryl-gowin は `[metadata.gowin] sv_sources` のファイルにあるモジュールを Yosys で合成して取り込む。
+/// veryl-gowin は `[metadata.gowin] sv_sources` のファイルにあるモジュールの中身で置き換える。
 
 /// CRC-8（ip/crc8.v）
 pub module crc8 #(

@@ -6,7 +6,7 @@
 Veryl sources
   │  veryl-analyzer (elaborated IR)
   ▼
-gowin-front ──▶ WIR (word-level netlist)            ◀── SystemVerilog IP via Yosys (optional)
+gowin-front ──▶ WIR (word-level netlist)            ◀── gowin-sv (SystemVerilog, optional)
   │
   ▼
 gowin-synth ──▶ Gowin cells (LUT1-4, MUX2_LUT5-8, ALU, DFF*, BSRAM, SSRAM, DSP, IO, IO logic, PLL)
@@ -32,6 +32,7 @@ These exchange points are how each stage was checked against the existing open-s
 |---|---|
 | `wir` | Word-level netlist: cells whose values are bundles of nets. Yosys JSON reader and writer |
 | `gowin-front` | Lowers the elaborated IR of the Veryl analyzer to WIR: expressions, `always_ff`/`always_comb`, memories, instances, primitive wrappers |
+| `gowin-sv` | SystemVerilog front end: preprocessor, parser, elaboration, and symbolic execution of the processes to WIR |
 | `gowin-synth` | Synthesis: IO buffers, clock enables, memory mapping, multipliers and DSP registers, FF optimizations, ALU chains, AIG-based LUT mapping |
 | `gowin-chipdb` | Reads Apicula's chip database and builds the routing graph, the BELs and the fuse tables |
 | `gowin-place` | Packing (LUT+FF, ALU chains, wide multiplexers, SSRAM, BSRAM, DSP, IO and IO logic) and simulated-annealing placement |
@@ -71,6 +72,7 @@ These exchange points are how each stage was checked against the existing open-s
 | What | How |
 |---|---|
 | Front end | Formal equivalence against Yosys's own reading of the SystemVerilog that Veryl emits (`scripts/equiv_front.sh`) |
+| SystemVerilog front end | Bounded model checking, register-by-register equivalence and random simulation against the netlist that Yosys (yosys-slang) reads from the same sources (`VERYL_GOWIN_SV=yosys`) |
 | Synthesis | Equivalence and bounded model checking between the front-end netlist and the synthesized netlist (`scripts/equiv_synth.sh`, `scripts/bmc_synth.sh`) |
 | Routing | `veryl-gowin check-route` checks every routed path against the routing model |
 | Packing | `scripts/check_pack.py` checks the packing rules of the placed netlist |

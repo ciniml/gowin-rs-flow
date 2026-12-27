@@ -13,7 +13,7 @@ top = "Top"                                   # トップのモジュール
 device = "GW2A-LV18PG256C8/I7"                # 型番（パッケージとスピードグレード）
 family = "GW2A-18C"                           # Apicula のファミリ名
 constraints = ["constraints/pins.cst", "constraints/timing.sdc"]
-sv_sources = ["ip/crc8.v"]                    # 任意: Yosys で合成する SystemVerilog の IP
+sv_sources = ["ip/crc8.v"]                    # 任意: SystemVerilog の IP
 gpio_pins = ["SSPI", "READY", "DONE"]         # 任意: 普通の IO に使う兼用ピン
 serdes_csr = "ip/serdes.csr"                  # 任意: SerDes の CSR ファイル（GW5AT-60B。下の SerDes を参照）
 bsram_collision = "forward"                   # 任意: SDPB で書き込む前の値を正しく読む（下のメモリを参照）
@@ -40,20 +40,30 @@ sv_sources = ["rtl/top.sv", "rtl/uart.sv"]
 constraints = ["top.cst", "top.sdc"]
 ```
 
-`build`・`synth`・`front`・`estimate` は、ソースを Yosys で読みます（yosys-slang があればそれで、なければ
-`read_verilog -sv`）。Yosys では `proc`・`flatten`・`memory -nomap` までにとどめ、語レベルのネットリストを Veryl の
-設計と同じ合成にかけるので、ALU・DSP・BSRAM・SSRAM の推論も同じです。取り込めない形のメモリ（配列で書いた
-シフトレジスタから Yosys が作るワイドポートなど）は、そのメモリだけを Yosys で FF にし、ほかのメモリは推論します。Gowin EDA と同じく、マクロ `SYNTHESIS` は定義せず、
-宣言より前に使った識別子も受け付けます。`estimate --sv <ファイル>`（何度でも）なら、
+`build`・`synth`・`front`・`estimate` は、ソースを本ツールの SystemVerilog フロントエンドで読みます（Yosys は
+要りません）。語レベルのネットリストを Veryl の設計と同じ合成にかけるので、ALU・DSP・BSRAM・SSRAM の推論も同じです。
+配列は、いつも要素 1 つずつ使い、クロックの `always` のノンブロッキング代入で変数の番地に書くか、初期値だけを与えて
+変数の番地で読むとき（ROM）に、メモリになります。それ以外の配列（配列で書いたシフトレジスタや、リセットで消す配列など）は
+FF になります。すべてのファイルが 1 つのコンパイル単位で、あるファイルで定義したマクロは後のファイルでも使えます。
+Gowin EDA と同じく、マクロ `SYNTHESIS` は定義せず、宣言より前に使った識別子も受け付けます。`$readmemh` の相対パスは、
+プロジェクトのディレクトリ、ソースのファイルの隣の順に探します。`estimate --sv <ファイル>`（何度でも）なら、
 プロジェクトのファイルなしで同じことをします。
 
+読めるのは、言語のうち合成できる部分です: パラメータ（`parameter type` も）、`generate`、パッケージ、インターフェース
+（modport の向きは調べません）、パックした・しない構造体・共用体・配列、列挙、関数とタスク（再帰も）、代入パターン、
+ストリーム演算子、回数が定数のループ、`defparam`、初期値のための `initial`。クラスと手続きの途中のイベントは
+エラーにします。遅延・アサーション・`$display` と、`// synthesis translate_off`〜`translate_on` の間は無視します。
+
+環境変数 `VERYL_GOWIN_SV=yosys` を設定すると、代わりに Yosys で読みます（yosys-slang があればそれで、なければ
+`read_verilog -sv`）。2 つのフロントエンドを比べるためのもので、自動で切り替わることはありません。
+
 Gowin のプリミティブ（rPLL・OSER10・IOBUF・DSP など）は、そのままインスタンスできます。パラメータとポートは
-`lib/gowin` のラッパーと、Yosys の Gowin のセルのライブラリのものです。ラッパーも、`veryl build` が出した
+`lib/gowin` のラッパーと、Yosys の Gowin のセルのライブラリのものです（宣言は本ツールに入っています）。ラッパーも、`veryl build` が出した
 SystemVerilog として使えます。
 
 例では、`veryl build` が出した SystemVerilog が Veryl のフロントエンドのネットリストと等価なことを確かめました。
-合成した規模も、多くは数 % 以内でした。使えないもの: ラッチ、ビットごとにセットとリセットを持つ FF、定数でない値の
-非同期ロード、定数でない `$divfloor`・`$modfloor`・`**`。
+合成した規模も、多くは数 % 以内でした。使えないもの: ラッチ、非同期のセットとリセットの両方を持つ FF、定数でない値の
+非同期ロード、指数が定数でない `**`（底が 2 のべき乗のときを除く）。
 
 ## 制約
 
@@ -199,8 +209,9 @@ Apicula の DB にあれば使えます。
 | 変数 | 意味 |
 |---|---|
 | `APYCULA_DIR` | インストールした `apycula` パッケージの場所 |
-| `OSS_CAD_SUITE` | OSS CAD Suite の場所（Apicula と Yosys を探すのに使う） |
-| `YOSYS` | Yosys の実行ファイル（`sv_sources` と SystemVerilog のプロジェクトに使う） |
+| `OSS_CAD_SUITE` | OSS CAD Suite の場所（Apicula と、`VERYL_GOWIN_SV=yosys` のときの Yosys を探すのに使う） |
+| `YOSYS` | Yosys の実行ファイル（`VERYL_GOWIN_SV=yosys` のときだけ使う） |
+| `VERYL_GOWIN_SV` | `yosys` なら、SystemVerilog を組み込みのフロントエンドでなく Yosys で読む（比較用） |
 | `GOWIN_LOG` | 情報のメッセージも出す（値は何でもよい。`debug` ならデバッグのメッセージも） |
 | `GOWIN_SYNTH_OPTS`、`GOWIN_PLACE_OPTS`、`GOWIN_ROUTE_OPTS` | 試験用の調整（例: `GOWIN_SYNTH_OPTS="ssram=0,dsp=0"`） |
 

@@ -6,7 +6,7 @@
 Veryl のソース
   │  veryl-analyzer（elaborate 済みの IR）
   ▼
-gowin-front ──▶ WIR（語レベルのネットリスト）       ◀── SystemVerilog の IP を Yosys で（任意）
+gowin-front ──▶ WIR（語レベルのネットリスト）       ◀── gowin-sv（SystemVerilog、任意）
   │
   ▼
 gowin-synth ──▶ Gowin のセル（LUT1〜4、MUX2_LUT5〜8、ALU、DFF 系、BSRAM、SSRAM、DSP、IO、IO ロジック、PLL）
@@ -32,6 +32,7 @@ gowin-bitgen ──▶ .fs のビットストリーム
 |---|---|
 | `wir` | 語レベルのネットリスト（値がネットの束のセル）。Yosys JSON の読み書き |
 | `gowin-front` | Veryl の解析器の elaborate 済みの IR を WIR にする: 式、`always_ff`・`always_comb`、メモリ、インスタンス、プリミティブのラッパー |
+| `gowin-sv` | SystemVerilog のフロントエンド: 前処理、構文解析、階層の展開、手続きの記号実行による WIR への変換 |
 | `gowin-synth` | 論理合成: IO バッファ、クロックイネーブル、メモリの割り当て、乗算と DSP のレジスタ、FF の最適化、ALU のチェーン、AIG による LUT マップ |
 | `gowin-chipdb` | Apicula のチップのデータベースを読み、配線グラフ・BEL・ヒューズの表を作る |
 | `gowin-place` | パッキング（LUT＋FF、ALU のチェーン、幅の広いマルチプレクサ、SSRAM、BSRAM、DSP、IO と IO ロジック）と焼きなましの配置 |
@@ -68,6 +69,7 @@ gowin-bitgen ──▶ .fs のビットストリーム
 | 対象 | 方法 |
 |---|---|
 | フロントエンド | Veryl が出す SystemVerilog を Yosys で読んだものとの、形式的な等価性（`scripts/equiv_front.sh`） |
+| SystemVerilog のフロントエンド | 同じソースを Yosys（yosys-slang）で読んだネットリスト（`VERYL_GOWIN_SV=yosys`）との、有界モデル検査・レジスタごとの等価性・乱数シミュレーション |
 | 論理合成 | フロントエンドのネットリストと合成後のネットリストの、等価性と有界モデル検査（`scripts/equiv_synth.sh`、`scripts/bmc_synth.sh`） |
 | 配線 | `veryl-gowin check-route` で、配線のすべての経路を配線モデルで検査 |
 | パッキング | `scripts/check_pack.py` で、配置済みのネットリストのパッキングの規則を検査 |

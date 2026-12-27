@@ -34,7 +34,7 @@ def pop_tree():
         w = nw
     return '\n'.join(lines)
 
-src = f'''/// SystemVerilog の IP（ip/crc8.v、ip/popcount.v、ip/delay_line.v）を Yosys で合成して取り込む例（Yosys との混在モード）。実機確認用の自己検査。
+src = f'''/// SystemVerilog の IP（ip/crc8.v、ip/popcount.v、ip/delay_line.v）を取り込む例。実機確認用の自己検査。
 /// このファイルは gen.py で作る。
 ///
 /// LFSR で作るデータを IP に入れ、Veryl で書いた（展開した）同じ計算と毎クロック比べる。一度でも違えばその LED を消す。

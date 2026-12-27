@@ -1,4 +1,8 @@
-//! SystemVerilog で書かれた IP を Yosys で合成して取り込む（Yosys との混在モード）。
+//! SystemVerilog で書かれた IP を Veryl の設計に取り込む。
+//!
+//! IP のモジュールの Target セルを、`gowin-sv` で WIR にした IP の中身で置き換える（[`inline_sv_ip`]）。合成の前に行うので、
+//! IP の中の論理・メモリ・乗算も Veryl で書いたものと同じ合成になる。環境変数 `VERYL_GOWIN_SV=yosys` のときだけ、比較のために
+//! Yosys で合成して取り込む（[`inline_sv_ip_yosys`]）。以下は Yosys を使うときの説明:
 //!
 //! - Veryl 側では、IP のモジュールをプリミティブと同じく「本体が `$sv::<IP>` のインスタンス 1 個だけ」のラッパーで使う。
 //!   フロントエンドはそれを Target セル（prim = IP のモジュール名、パラメータはラッパーの param）にする
@@ -165,8 +169,115 @@ pub(crate) fn yosys_family(family: &str) -> &'static str {
     }
 }
 
+/// `sv_sources` のモジュールの Target セルを、IP の中身に置き換える。置き換えた数を返す。
+pub fn inline_sv_ip(d: &mut Design, files: &[PathBuf], family: &str, dir: &Path) -> Result<usize> {
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let src = crate::svfront::read_sources(files, family, dir)?;
+    let names: HashSet<&str> = src.module_names().collect();
+    let mut cache: HashMap<(String, u64), Design> = HashMap::new();
+    let mut replace: HashMap<Net, Net> = HashMap::new();
+    let mut count = 0;
+    for i in 0..d.cells.len() {
+        let CellKind::Target { prim, params, inputs, outputs } = d.cells[i].kind.clone() else { continue };
+        if !names.contains(prim.as_str()) {
+            continue;
+        }
+        let ip = match cache.entry((prim.clone(), hash(&params))) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(src.elaborate(&prim, &params).with_context(|| format!("SV の IP {prim} を読めない"))?)
+            }
+        };
+        let inst = d.cells[i].name.clone().unwrap_or_else(|| format!("{prim}$c{i}"));
+        let old = d.output(CellId(i as u32));
+        let new = import_design(d, ip, &inst, &inputs, &outputs)?;
+        replace.extend(old.0.into_iter().zip(new.0));
+        d.cells[i].kind = CellKind::Buf(Value::default());
+        count += 1;
+    }
+    // IP の出力が別の IP の入力や出力にそのままつながることがあるので、たどる
+    let resolve = |mut n: Net| {
+        for _ in 0..=replace.len() {
+            match replace.get(&n) {
+                Some(x) => n = *x,
+                None => return n,
+            }
+        }
+        // 出力が自分の入力に戻るだけの輪
+        Net::Undef
+    };
+    d.map_all_nets(resolve);
+    wir::clean::clean(d);
+    if let Some(c) = wir::check::find_comb_loop(d) {
+        let name = d.names.iter().find(|(_, v)| v.iter().any(|n| matches!(n, Net::Cell(i, _) if c.contains(i)))).map_or("?", |x| x.0);
+        bail!("SV の IP をつないだら組合せループになった（{name} など）");
+    }
+    Ok(count)
+}
+
+/// IP の WIR のセルを `d` に写し、出力ポートの値（`outputs` の順に連結）を返す。
+fn import_design(d: &mut Design, ip: &Design, inst: &str, inputs: &[(String, Value)], outputs: &[(String, usize)]) -> Result<Value> {
+    if let Some(p) = ip.ports.iter().find(|p| p.tristate || p.dir == wir::PortDir::Inout) {
+        bail!("{inst}: IP のポート {} は 3 ステート（未対応）", p.name);
+    }
+    let have = |n: &str| ip.ports.iter().any(|p| p.name == n);
+    if let Some((n, _)) = inputs.iter().find(|x| !have(&x.0)) {
+        bail!("{inst}: IP にラッパーの入力ポート {n} がない");
+    }
+    let base = d.cells.len() as u32;
+    let map = |n: Net| match n {
+        Net::Cell(c, b) => Net::Cell(CellId(c.0 + base), b),
+        n => n,
+    };
+    for c in &ip.cells {
+        let mut c = c.clone();
+        if let CellKind::Input { port } = c.kind {
+            // 入力ポートは、つなぐ値の仮配線にする
+            let p = &ip.ports[port];
+            let mut v = match inputs.iter().find(|x| x.0 == p.name) {
+                Some((_, v)) => v.clone(),
+                None => {
+                    log::warn!("{inst}: IP の入力ポート {} がラッパーでつながっていない（x にする）", p.name);
+                    Value::undef(p.width)
+                }
+            };
+            if v.width() != p.width {
+                bail!("{inst}: IP の入力ポート {} の幅が {}（ラッパーは {}）", p.name, p.width, v.width());
+            }
+            v.0.shrink_to_fit();
+            c.kind = CellKind::Buf(v);
+        } else {
+            c.kind.map_inputs(map);
+        }
+        if let CellKind::Mem(m) = &mut c.kind {
+            m.name = format!("{inst}.{}", m.name);
+        }
+        c.name = c.name.map(|n| format!("{inst}.{n}"));
+        d.cells.push(c);
+    }
+    let copy = |v: &Value| Value(v.iter().map(|n| map(*n)).collect());
+    for (n, v) in &ip.names {
+        d.names.entry(format!("{inst}.{n}")).or_insert_with(|| copy(v));
+    }
+    d.instances.extend(ip.instances.iter().map(|(n, m)| (format!("{inst}.{n}"), m.clone())));
+    d.inner_inputs.extend(ip.inner_inputs.iter().map(|n| format!("{inst}.{n}")));
+    d.inner_inputs.extend(ip.ports.iter().filter(|p| p.dir == wir::PortDir::Input).map(|p| format!("{inst}.{}", p.name)));
+    let mut out = Vec::new();
+    for (n, w) in outputs {
+        let k = ip.ports.iter().position(|p| p.name == *n && p.dir == wir::PortDir::Output);
+        let v = k.and_then(|k| ip.outputs.get(&k)).ok_or_else(|| anyhow!("{inst}: IP にラッパーの出力ポート {n} がない"))?;
+        if v.width() != *w {
+            bail!("{inst}: IP の出力ポート {n} の幅が {}（ラッパーは {w}）", v.width());
+        }
+        out.extend(copy(v).0);
+    }
+    Ok(Value(out))
+}
+
 /// `sv_sources` のモジュールの Target セルを、Yosys で合成したセルに置き換える。置き換えた数を返す。
-pub fn inline_sv_ip(d: &mut Design, files: &[PathBuf], family: &str, yosys: &Path, work: &Path) -> Result<usize> {
+pub fn inline_sv_ip_yosys(d: &mut Design, files: &[PathBuf], family: &str, yosys: &Path, work: &Path) -> Result<usize> {
     if files.is_empty() {
         return Ok(0);
     }
@@ -500,4 +611,59 @@ pub(crate) fn mem_ports(c: &J, get: &dyn Fn(&str) -> Result<Value>) -> Result<Me
         reads.push(MemRead { clk: Some(clk), posedge: rpol[r] != Some(false), en: rd_en.bit(r), addr, transparent, reset });
     }
     Ok(Memory { name: String::new(), width, depth, init, writes, reads })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// IP の中身がラッパーのつなぎ方のとおりに入り、IP から別の IP へ、入力から出力への素通しもつながる。
+    #[test]
+    fn inline_ips() {
+        let dir = std::env::temp_dir().join(format!("veryl-gowin-svip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("ip.sv");
+        std::fs::write(
+            &f,
+            "module pass(input [1:0] a, output [1:0] y); assign y = {a[0], a[1]}; endmodule
+             module cnt #(parameter W = 2)(input clk, input [W-1:0] d, output logic [W-1:0] q); always_ff @(posedge clk) q <= q + d; endmodule",
+        )
+        .unwrap();
+        let mut d = Design::new("top");
+        let clk = d.add_input("clk", 1);
+        let a = d.add_input("a", 2);
+        let mut ip = |prim: &str, name: &str, inputs: Vec<(&str, Value)>, out: &str, w: usize, params: BTreeMap<String, Param>| {
+            let id = d.add_named(
+                CellKind::Target {
+                    prim: prim.into(),
+                    params,
+                    inputs: inputs.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
+                    outputs: vec![(out.into(), w)],
+                },
+                name,
+            );
+            d.output(id)
+        };
+        let p = ip("pass", "u_p", vec![("a", a.clone())], "y", 2, BTreeMap::new());
+        let p2 = ip("pass", "u_p2", vec![("a", p)], "y", 2, BTreeMap::new());
+        let q = ip("cnt", "u_c", vec![("clk", clk), ("d", p2.concat(&p2))], "q", 4, BTreeMap::from([("W".into(), Param::Int(4))]));
+        d.add_output("q", q);
+        d.add_output("y", p2);
+        let n = inline_sv_ip(&mut d, &[f], "GW1N-9C", &dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(n, 3);
+        // 2 回入れ替えると元に戻る
+        let CellKind::Input { port: 1 } = d.cells[match d.outputs[&3].bit(0) {
+            Net::Cell(c, 0) => c.index(),
+            n => panic!("{n:?}"),
+        }]
+        .kind
+        else {
+            panic!("素通しの出力が入力につながっていない")
+        };
+        let ff = d.cells.iter().find_map(|c| if let CellKind::Dff(f) = &c.kind { Some(f) } else { None }).unwrap();
+        assert_eq!(ff.d.width(), 4);
+        assert!(d.names.contains_key("u_c.q"));
+        assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Target { .. })));
+    }
 }
