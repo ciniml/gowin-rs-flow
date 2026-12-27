@@ -284,7 +284,7 @@ fn finish(mut d: Design, opts: &SynthOptions, lut: &BTreeSet<ArithClass>, memo: 
         None => {
             let met = !opts.clock_periods.is_empty();
             let est = lutmap::Estimate { worst: 0, worst_tight: 0, met };
-            let area = arith::area_estimate(&d) as f64;
+            let area = arith::area_estimate(&d, opts.gw5a_ffs) as f64;
             Finished { score: est.score(area, opts), area, worst: 0, tight: 0, met, design: d }
         }
     }
@@ -303,7 +303,7 @@ fn emit(d: &Design, m: &lutmap::Mapped, opts: &SynthOptions, memo: &lutpack::Mem
     // わずかな深さの差で、小さい形を捨てていた（DisplayPort の aux_ch_inst の読み出しのマルチプレクサで ±250 LUT）。
     // 加減算の作り方を選ぶとき（strict でない）は、どの経路が遅いかで決まるので、全部のクロックの最長で比べる
     let est = if strict { tight_estimate(&m.est) } else { lutmap::Estimate { met: true, ..m.est } };
-    let area = arith::area_estimate(&t) as f64;
+    let area = arith::area_estimate(&t, opts.gw5a_ffs) as f64;
     Finished { score: est.score(area, opts), area, worst: m.est.worst, tight: m.est.worst_tight, met: m.est.met, design: t }
 }
 

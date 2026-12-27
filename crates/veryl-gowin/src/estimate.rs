@@ -156,7 +156,8 @@ fn prim(c: &wir::Cell) -> Option<&str> {
 }
 
 /// 規模の表（モジュールごとの内訳つき）。
-pub fn size_report(d: &Design) -> String {
+/// `cin_mux` は GW5A（鎖の先頭に ALU を足さない。[`gowin_synth::arith::area`]）。
+pub fn size_report(d: &Design, cin_mux: bool) -> String {
     let scopes = cell_scopes(d);
     let mut own: BTreeMap<String, Counts> = BTreeMap::new();
     let mut total = Counts::default();
@@ -179,6 +180,16 @@ pub fn size_report(d: &Design) -> String {
     }
     s.push('\n');
     row(&mut s, "全体", &total);
+    let a = gowin_synth::arith::area(d, cin_mux);
+    let _ = writeln!(
+        s,
+        "  配置の見込み: LUT の位置 {}（論理の LUT {} + ALU {} + 鎖に足す ALU {} + FF への素通し {}）",
+        a.total(),
+        a.lut,
+        a.alu,
+        a.chain,
+        a.pass
+    );
     let others: usize = d.cells.iter().filter_map(prim).filter(|p| column(p) == Some(7)).count();
     if others > 0 {
         let mut m: BTreeMap<&str, usize> = BTreeMap::new();

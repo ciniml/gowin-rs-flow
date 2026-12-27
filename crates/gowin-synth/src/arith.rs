@@ -455,46 +455,73 @@ pub fn map_arith(d: &mut Design, opts: &SynthOptions, lut: &BTreeSet<(ArithOp, u
     d.map_all_nets(|n| *replace.get(&n).unwrap_or(&n));
 }
 
-/// 合成を終えた設計の大きさの見積もり（配置で使う LUT の位置の数）。
+/// 合成を終えた設計の大きさの見積もり（配置で使う LUT の位置の数）。[`Area::total`]
+pub fn area_estimate(d: &Design, cin_mux: bool) -> usize {
+    area(d, cin_mux).total()
+}
+
+/// 配置で使う LUT の位置の内訳（[`area`]）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Area {
+    /// 論理の LUT
+    pub lut: usize,
+    /// 論理の ALU
+    pub alu: usize,
+    /// 配置で足す ALU（鎖の先頭のキャリー生成と、COUT を論理で使う鎖の末尾）
+    pub chain: usize,
+    /// FF の D に入れる素通しの LUT
+    pub pass: usize,
+}
+
+impl Area {
+    pub fn total(&self) -> usize {
+        self.lut + self.alu + self.chain + self.pass
+    }
+}
+
+/// 合成を終えた設計で配置に使う LUT の位置の内訳。
 ///
 /// LUT と ALU の数に、配置で足されるものを加える: 鎖ごとの先頭の ALU、COUT を論理で使う鎖の末尾の ALU、
 /// FF の D に入れる素通しの LUT（D が、まだ FF を受けていない LUT の F か ALU の SUM でないとき）。
-pub fn area_estimate(d: &Design) -> usize {
-    let mut n = 0;
-    let mut alu_cout: HashSet<Net> = HashSet::new();
+/// `cin_mux`（GW5A）なら鎖の先頭はスライスの CIN のマルチプレクサで作るので、先頭の ALU は足さない。
+pub fn area(d: &Design, cin_mux: bool) -> Area {
+    let mut a = Area::default();
     let mut f_out: HashSet<Net> = HashSet::new();
+    // ALU の COUT → (ALU, 次の ALU)
+    let mut cout_of: HashMap<CellId, Net> = HashMap::new();
+    let mut alus: Vec<CellId> = Vec::new();
     for (i, c) in d.cells.iter().enumerate() {
         let CellKind::Target { prim, outputs, .. } = &c.kind else { continue };
         let id = CellId(i as u32);
         if prim.starts_with("LUT") {
-            n += 1;
+            a.lut += 1;
             f_out.insert(Net::Cell(id, 0));
         } else if prim == "ALU" {
-            n += 1;
+            a.alu += 1;
             let k = outputs.iter().position(|(p, _)| p == "COUT").unwrap_or(0);
-            alu_cout.insert(Net::Cell(id, k as u32));
+            cout_of.insert(id, Net::Cell(id, k as u32));
             f_out.insert(Net::Cell(id, 1 - k as u32));
+            alus.push(id);
         }
     }
-    // 鎖の先頭（CIN が ALU の COUT でない）と末尾（COUT を ALU 以外が使う）
+    let alu_cout: HashSet<Net> = cout_of.values().copied().collect();
+    // COUT の使い手: ALU の CIN と、それ以外（論理・出力）
+    let mut next: HashMap<Net, Vec<CellId>> = HashMap::new();
     let mut used_cout: HashSet<Net> = HashSet::new();
     let mut claimed: HashSet<Net> = HashSet::new();
-    for c in &d.cells {
+    for (i, c) in d.cells.iter().enumerate() {
         let mut is_alu = false;
         if let CellKind::Target { prim, inputs, .. } = &c.kind {
             is_alu = prim == "ALU";
-            if is_alu
-                && let Some((_, v)) = inputs.iter().find(|(p, _)| p == "CIN")
-                && !alu_cout.contains(&v.bit(0))
-            {
-                n += 1;
+            if is_alu && let Some((_, v)) = inputs.iter().find(|(p, _)| p == "CIN") {
+                next.entry(v.bit(0)).or_default().push(CellId(i as u32));
             }
             if prim.starts_with("DFF")
                 && let Some((_, v)) = inputs.iter().find(|(p, _)| p == "D")
             {
                 let dn = v.bit(0);
                 if !(f_out.contains(&dn) && claimed.insert(dn)) {
-                    n += 1;
+                    a.pass += 1;
                 }
             }
         }
@@ -513,7 +540,44 @@ pub fn area_estimate(d: &Design) -> usize {
             }
         }
     }
-    n + used_cout.len()
+    // 鎖ごと（配置のパッキングと同じ）: 先頭のキャリー生成（GW5A は CIN のマルチプレクサで、足さない）、COUT を論理で使う末尾の
+    // 取り出し、長さをそろえる詰め物（GW5A は奇数の鎖ごと、ほかは奇数の鎖を 2 本ずつ続けて、余った 1 本だけ）
+    let follows = |c: &Net| next.get(c).is_some_and(|v| v.len() == 1);
+    let mut odd = 0;
+    for &h in &alus {
+        let cin = match &d.cells[h.0 as usize].kind {
+            CellKind::Target { inputs, .. } => inputs.iter().find(|(p, _)| p == "CIN").map(|(_, v)| v.bit(0)),
+            _ => None,
+        };
+        if cin.is_some_and(|c| alu_cout.contains(&c) && follows(&c)) {
+            continue;
+        }
+        let mut len = usize::from(!cin_mux);
+        let mut cur = h;
+        loop {
+            len += 1;
+            let co = cout_of[&cur];
+            if follows(&co) && !used_cout.contains(&co) {
+                cur = next[&co][0];
+                continue;
+            }
+            if used_cout.contains(&co) {
+                len += 1;
+                a.chain += 1;
+            }
+            break;
+        }
+        a.chain += usize::from(!cin_mux);
+        if len % 2 == 1 {
+            if cin_mux {
+                a.chain += 1;
+            } else {
+                odd += 1;
+            }
+        }
+    }
+    a.chain += odd % 2;
+    a
 }
 
 /// ALU のチェーンを作る。戻り値は (SUM の並び, 最後の COUT)。

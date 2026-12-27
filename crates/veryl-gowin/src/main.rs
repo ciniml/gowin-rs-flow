@@ -870,7 +870,7 @@ fn main() -> Result<()> {
             if let Some(o) = output {
                 std::fs::write(&o, wir::yosys_json::to_string(&d))?;
             }
-            print!("{}", estimate::size_report(&d));
+            print!("{}", estimate::size_report(&d, cfg.family.as_deref().is_some_and(|f| f.starts_with("GW5A"))));
             let sdc = constraints(&cfg, &dir)?.1;
             let (arch, mut dm) = model;
             let froms = false_path_froms(&cfg, &dir)?;
