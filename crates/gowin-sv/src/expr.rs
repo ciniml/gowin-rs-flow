@@ -143,7 +143,7 @@ impl<'a> Elab<'a> {
         })
     }
 
-    fn sym(&mut self, s: ScopeId, e: &'a Expr) -> Result<Option<Sym<'a>>> {
+    pub fn sym(&mut self, s: ScopeId, e: &'a Expr) -> Result<Option<Sym<'a>>> {
         self.pos = e.pos;
         match &e.k {
             EK::Id(n) => match self.lookup(s, n) {
@@ -481,6 +481,9 @@ impl<'a> Elab<'a> {
     /// 自己決定の型。
     pub fn tyof(&mut self, s: ScopeId, e: &'a Expr, env: &mut Env) -> Result<Ty> {
         let bit = || Ty::bits(1, false);
+        if let Some((c, e)) = self.let_call(s, e, env)? {
+            return self.tyof(c, e, env);
+        }
         Ok(match &e.k {
             EK::Num(n) => Ty::bits(n.bits.len(), n.signed),
             EK::Unbased(_) => bit(),
@@ -904,6 +907,9 @@ impl<'a> Elab<'a> {
 
     /// 文脈の幅 `w` と符号 `sg` での評価。
     pub fn ev(&mut self, s: ScopeId, e: &'a Expr, w: usize, sg: bool, env: &mut Env) -> Result<Bz> {
+        if let Some((c, e)) = self.let_call(s, e, env)? {
+            return self.ev(c, e, w, sg, env);
+        }
         Ok(match &e.k {
             EK::Unbased(b) => lits(&vec![*b; w]),
             EK::Un(op, x) if !is_reduce(op) => {
