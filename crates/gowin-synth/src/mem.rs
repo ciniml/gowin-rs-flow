@@ -22,6 +22,7 @@
 //! 4. それ以外は FF と マルチプレクサにする（[`map_ffs`]）。
 //!
 //! 読み出しポートが 2 個以上でも、ポート 1 個ずつなら BSRAM にできるメモリは、ポートごとの写しに分けてから上を行う（[`split_reads`]）。
+//! 番地・クロックが同じで、それぞれ BSRAM にするメモリは、幅を足した 1 つのメモリにまとめてから上を行う（[`merge_memories`]）。
 //!
 //! BSRAM のビット幅は 1/2/4/8/16/32 と X9 の 9/18/36（SPX9・SDPX9B・pROMX9。1 個 18432 ビット）から、語数が入る中で
 //! 個数が最小になるものを選ぶ（GW1N-9C の SP は 16、SPX9 は 18 まで）。
@@ -47,6 +48,7 @@ pub fn map_memories(d: &mut Design, opts: &SynthOptions) -> Result<(), String> {
     absorb_read_addr(d, opts);
     wir::clean::clean(d);
     split_reads(d, opts);
+    merge_memories(d, opts);
     let n = d.cells.len();
     let mut replace: HashMap<Net, Net> = HashMap::new();
     for i in 0..n {
@@ -153,6 +155,147 @@ fn split_reads(d: &mut Design, opts: &SynthOptions) {
     }
     d.map_all_nets(|x| *replace.get(&x).unwrap_or(&x));
     wir::clean::clean(d);
+}
+
+/// 番地・クロック・読み出しの許可とリセットが同じで、それぞれ BSRAM にするメモリを、幅を足した 1 つのメモリにまとめる
+/// （`mem_r[a] <= x[23:16]; mem_g[a] <= x[15:8]; …` のように色ごとに分けた FIFO が BSRAM 1 個になる。書き込みの許可は
+/// ビットごとなので違ってよい）。出力レジスタ（[`pipeline_ff`]）は、どれにもないか、どれにもあって CE・リセットが同じときだけ
+/// まとめ、FF も 1 つにする。
+fn merge_memories(d: &mut Design, opts: &SynthOptions) {
+    if d.cells.iter().filter(|c| matches!(c.kind, CellKind::Mem(_))).count() < 2 {
+        return;
+    }
+    // 番地は読み出しの FF の取り込み（absorb_read_addr）でメモリごとに作るので、同じ論理をまとめてから比べる
+    wir::clean::cse(d);
+    // リセットは Not（absorb_read_ffs がメモリごとに作る）なら、その入力で比べる
+    let rst = |n: Net| match n {
+        Net::Cell(c, 0) => match &d.cells[c.index()].kind {
+            CellKind::Not(a) if a.width() == 1 => (a.bit(0), true),
+            _ => (n, false),
+        },
+        _ => (n, false),
+    };
+    // 書き込みのデータ・許可と読み出しのリセットの値を除いた形
+    let shape = |m: &Memory| {
+        let w: Vec<_> = m.writes.iter().map(|w| (w.clk, w.posedge, w.addr.clone())).collect();
+        let r: Vec<_> = m
+            .reads
+            .iter()
+            .map(|r| (r.clk, r.posedge, r.en, r.addr.clone(), r.transparent, r.reset.as_ref().map(|x| (rst(x.net), x.active_high, x.asynchronous))))
+            .collect();
+        (m.depth, m.init.is_some(), w, r)
+    };
+    let mut groups: Vec<(_, Vec<usize>)> = Vec::new();
+    for (i, c) in d.cells.iter().enumerate() {
+        let CellKind::Mem(m) = &c.kind else { continue };
+        let small = use_ssram(m, opts) && m.width * m.depth <= opts.ssram_pref_max_bits;
+        if small || !use_bsram(m, opts) {
+            continue;
+        }
+        let k = shape(m);
+        match groups.iter_mut().find(|(g, _)| *g == k) {
+            Some((_, v)) => v.push(i),
+            None => groups.push((k, vec![i])),
+        }
+    }
+    let mut replace: HashMap<Net, Net> = HashMap::new();
+    for (_, ids) in groups.into_iter().filter(|(_, v)| v.len() > 1) {
+        let mems: Vec<Memory> = ids
+            .iter()
+            .map(|&i| match &d.cells[i].kind {
+                CellKind::Mem(m) => (**m).clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        let outs: Vec<Value> = ids.iter().map(|&i| d.output(CellId(i as u32))).collect();
+        let pipes: Vec<Option<(CellId, Net)>> = mems.iter().zip(&outs).map(|(m, o)| pipeline_ff(d, m, o)).collect();
+        let ffs: Vec<FlipFlop> = pipes
+            .iter()
+            .filter_map(|p| match p.map(|(c, _)| &d.cells[c.index()].kind) {
+                Some(CellKind::Dff(ff)) => Some(ff.clone()),
+                _ => None,
+            })
+            .collect();
+        let same_ff = |a: &FlipFlop, b: &FlipFlop| {
+            a.clk == b.clk
+                && a.posedge == b.posedge
+                && a.ce == b.ce
+                && a.reset.as_ref().map(|r| (r.net, r.active_high, r.asynchronous)) == b.reset.as_ref().map(|r| (r.net, r.active_high, r.asynchronous))
+        };
+        if !(ffs.is_empty() || (ffs.len() == mems.len() && ffs.iter().all(|f| same_ff(f, &ffs[0])))) {
+            continue;
+        }
+        let m0 = &mems[0];
+        let width: usize = mems.iter().map(|m| m.width).sum();
+        let cat = |f: &dyn Fn(&Memory) -> Value| Value(mems.iter().flat_map(|m| f(m).0).collect());
+        let writes = (0..m0.writes.len())
+            .map(|j| wir::MemWrite { en: cat(&|m| m.writes[j].en.clone()), data: cat(&|m| m.writes[j].data.clone()), ..m0.writes[j].clone() })
+            .collect();
+        let reads = (0..m0.reads.len())
+            .map(|j| MemRead {
+                reset: m0.reads[j].reset.as_ref().map(|r| FfReset {
+                    value: mems.iter().flat_map(|m| m.reads[j].reset.as_ref().expect("同じ形").value.clone()).collect(),
+                    ..r.clone()
+                }),
+                ..m0.reads[j].clone()
+            })
+            .collect();
+        // 初期値: 語 i は、各メモリの語 i を順に並べたもの
+        let init = m0.init.as_ref().map(|_| {
+            (0..m0.depth)
+                .flat_map(|i| mems.iter().flat_map(move |m| m.init.as_ref().expect("同じ形")[i * m.width..(i + 1) * m.width].to_vec()))
+                .collect()
+        });
+        let name = mems.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join("+");
+        log::info!("メモリ {name} を 1 つにまとめる（{} 語 × {width} ビット）", m0.depth);
+        let nr = m0.reads.len();
+        let merged = Memory { name, width, depth: m0.depth, init, writes, reads };
+        let mv = d.add_value(CellKind::Mem(Box::new(merged)));
+        // 読み出しポート j のデータ: 各メモリのポート j のデータを順に並べたもの
+        let mut off = 0;
+        for (m, o) in mems.iter().zip(&outs) {
+            for j in 0..nr {
+                for k in 0..m.width {
+                    replace.insert(o.bit(j * m.width + k), mv.bit(j * width + off + k));
+                }
+            }
+            off += m.width;
+        }
+        for &i in &ids {
+            d.cells[i].kind = CellKind::Buf(Value::default());
+        }
+        if !ffs.is_empty() {
+            // 出力レジスタも 1 つにする（D は上で付け替える読み出しのデータ）
+            let ff = FlipFlop {
+                d: Value(ffs.iter().flat_map(|f| f.d.0.clone()).collect()),
+                reset: ffs[0].reset.as_ref().map(|r| FfReset { value: ffs.iter().flat_map(|f| f.reset.as_ref().expect("同じ形").value.clone()).collect(), ..r.clone() }),
+                init: ffs.iter().any(|f| f.init.is_some()).then(|| ffs.iter().flat_map(|f| f.init.clone().unwrap_or(vec![false; f.d.width()])).collect()),
+                ..ffs[0].clone()
+            };
+            let q = d.add_value(CellKind::Dff(ff));
+            let mut off = 0;
+            for p in &pipes {
+                let (c, _) = p.expect("どれにもある");
+                let old = d.output(c);
+                for k in 0..old.width() {
+                    replace.insert(old.bit(k), q.bit(off + k));
+                }
+                off += old.width();
+                d.cells[c.index()].kind = CellKind::Buf(Value::default());
+            }
+        }
+    }
+    if !replace.is_empty() {
+        // 1 回では、付け替えた先がさらに付け替えるネットのことがある（FF の D = 古いメモリの出力）
+        d.map_all_nets(|x| {
+            let mut x = x;
+            while let Some(&y) = replace.get(&x) {
+                x = y;
+            }
+            x
+        });
+        wir::clean::clean(d);
+    }
 }
 
 /// ネットの参照数（セルの入力と出力ポート。名前は数えない）。
