@@ -93,6 +93,93 @@ fn invert(d: &mut Design, v: &Value) -> Value {
     }).collect())
 }
 
+/// 値の定数（すべてのビットが定数で、64 ビットまで）。
+fn const_u64(v: &Value) -> Option<u64> {
+    if v.width() > 64 {
+        return None;
+    }
+    v.iter().enumerate().try_fold(0u64, |a, (k, n)| Some(a | (n.as_const()? as u64) << k))
+}
+
+/// `v` = `x + (sel ? ct : cf)`（2^w を法として）の形: (x, sel, cf, ct, 加減算の数)。sel がなければ cf = ct。
+fn affine(d: &Design, v: &Value, depth: usize) -> (Value, Option<Net>, u64, u64, usize) {
+    let w = v.width();
+    let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+    let leaf = (v.clone(), None, 0, 0, 0);
+    let Some(Net::Cell(c, 0)) = v.iter().next().copied() else { return leaf };
+    if depth > 8 || w > 64 || !v.iter().enumerate().all(|(k, n)| *n == Net::Cell(c, k as u32)) {
+        return leaf;
+    }
+    let add = |(x, s, f, t, n): (Value, Option<Net>, u64, u64, usize), k: u64| (x, s, f.wrapping_add(k) & mask, t.wrapping_add(k) & mask, n + 1);
+    match &d.cell(c).kind {
+        CellKind::Add(a, b) if a.width() == w && b.width() == w => match (const_u64(a), const_u64(b)) {
+            (_, Some(k)) => add(affine(d, a, depth + 1), k),
+            (Some(k), _) => add(affine(d, b, depth + 1), k),
+            _ => leaf,
+        },
+        CellKind::Sub(a, b) if a.width() == w && b.width() == w => match const_u64(b) {
+            Some(k) => add(affine(d, a, depth + 1), k.wrapping_neg()),
+            None => leaf,
+        },
+        CellKind::Mux { sel, f, t } if f.width() == w => {
+            let (xf, sf, ff, _, nf) = affine(d, f, depth + 1);
+            let (xt, st, ft, _, nt) = affine(d, t, depth + 1);
+            if sf.is_some() || st.is_some() || xf != xt || nf + nt == 0 {
+                return leaf;
+            }
+            (xf, Some(*sel), ff, ft, nf + nt)
+        }
+        _ => leaf,
+    }
+}
+
+/// 定数を足し引きした値の選択と、さらに定数を足すもの（`K + (s ? x - 1 : x + 1)` など）を、
+/// `x + (s ? K - 1 : K + 1)` の 1 つの加算にする。定数の選択はビットごとに定数か s か ~s なので、LUT も要らない。
+/// 跳ねるロゴの位置（test_pattern_generator の `logo_x_next = dx ? x - 1 : x + 1` と、それに定数を足した 3 つの境界）で、
+/// 加算が軸ごとに 5 つから 4 つになり、境界までの鎖が 1 本になる。加減算を 2 つ以上まとめられるときだけ。
+pub fn fold_const_select(d: &mut Design) -> usize {
+    let mut replace: HashMap<Net, Net> = HashMap::new();
+    let n_orig = d.cells.len();
+    for i in 0..n_orig {
+        let id = CellId(i as u32);
+        let w = match &d.cells[i].kind {
+            CellKind::Add(a, _) | CellKind::Sub(a, _) => a.width(),
+            CellKind::Mux { f, .. } => f.width(),
+            _ => continue,
+        };
+        if w < 2 || w > 64 {
+            continue;
+        }
+        let out = Value((0..w).map(|k| Net::Cell(id, k as u32)).collect());
+        let (x, sel, cf, ct, n) = affine(d, &out, 0);
+        if n < 2 || is_const(&x) {
+            continue;
+        }
+        let k = match sel {
+            None => Value((0..w).map(|b| Net::from_bool((cf >> b) & 1 == 1)).collect()),
+            Some(s) => {
+                let ns = d.add_value(CellKind::Not(s.into())).bit(0);
+                Value((0..w).map(|b| match ((cf >> b) & 1, (ct >> b) & 1) {
+                    (0, 0) => Net::Zero,
+                    (1, 1) => Net::One,
+                    (0, _) => s,
+                    _ => ns,
+                }).collect())
+            }
+        };
+        log::debug!("定数の選択をまとめる: 加減算 {n} 個を 1 つにする（{w} ビット、{:?}）", d.cells[i].name);
+        let r = if cf == 0 && ct == 0 { x } else { d.add_value(CellKind::Add(x, k)) };
+        for b in 0..w {
+            replace.insert(Net::Cell(id, b as u32), r.bit(b));
+        }
+    }
+    let n = replace.len();
+    if n > 0 {
+        d.map_all_nets(|n| *replace.get(&n).unwrap_or(&n));
+    }
+    n
+}
+
 /// 鎖を短くする書き換え（[`share_sub_lt`] より前に行う）。
 ///
 /// - `(p + q) + 1`（内側の加算の使い道がこれだけ）は `p - ~q` にする（1 本の鎖。先頭の CIN = 1 を使う）。
@@ -408,6 +495,10 @@ mod tests {
             CellKind::Or(a, b) => val(d, ins, a) | val(d, ins, b),
             CellKind::Not(a) => !val(d, ins, a) & m(a),
             CellKind::ReduceOr(a) => (val(d, ins, a) != 0) as u64,
+            CellKind::Mux { sel, f, t } => match val(d, ins, &Value::from(*sel)) {
+                0 => val(d, ins, f),
+                _ => val(d, ins, t),
+            },
             CellKind::Lt { a, b, signed } => {
                 let w = a.width();
                 let sx = |x: u64| if *signed && x >> (w - 1) & 1 == 1 { x as i64 - (1 << w) } else { x as i64 };
@@ -445,6 +536,32 @@ mod tests {
         assert_eq!(before, eval(&d));
         assert!(d.cells.iter().filter(|c| matches!(c.kind, CellKind::Sub(..))).count() == 1);
         assert!(d.cells.iter().any(|c| matches!(&c.kind, CellKind::Lt { a, .. } if a.width() == 3)));
+    }
+
+    /// `K + (s ? x - 1 : x + 3)` と、さらに定数を引いたものは、x に定数の選択を足す 1 つの加算になる
+    #[test]
+    fn fold_constant_select_into_one_add() {
+        let mut d = Design::new("t");
+        let x = d.add_input("x", 4);
+        let s = d.add_input("s", 1);
+        let k = |c: u64| Value::new((0..4).map(|b| Net::from_bool((c >> b) & 1 == 1)).collect());
+        let xm = d.add_value(CellKind::Sub(x.clone(), k(1)));
+        let xp = d.add_value(CellKind::Add(x.clone(), k(3)));
+        let xn = d.add_value(CellKind::Mux { sel: s.bit(0), f: xp, t: xm });
+        let l = d.add_value(CellKind::Add(k(9), xn.clone()));
+        let r = d.add_value(CellKind::Sub(l.clone(), k(5)));
+        d.add_output("n", xn);
+        d.add_output("l", l);
+        d.add_output("r", r);
+        let eval = |d: &Design| -> Vec<Vec<u64>> {
+            (0..32u64).map(|v| d.outputs.values().map(|o| val(d, &[v & 15, v >> 4], o)).collect()).collect()
+        };
+        let before = eval(&d);
+        assert_eq!(fold_const_select(&mut d), 3 * 4);
+        wir::clean::clean(&mut d);
+        assert_eq!(before, eval(&d));
+        let adds = d.cells.iter().filter(|c| matches!(c.kind, CellKind::Add(..) | CellKind::Sub(..))).count();
+        assert_eq!(adds, 3);
     }
 
     /// 桁上げが決まっている下位の桁は ALU にしない

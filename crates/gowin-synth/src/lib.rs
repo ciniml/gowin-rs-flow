@@ -9,7 +9,8 @@
 //! 3. [`mem`]: メモリを BSRAM（SDPB・SP・pROM）、SSRAM（RAM16SDP4）か FF にする
 //! 4. [`mul`]: 乗算を DSP の乗算器（MULT9X9・MULT18X18）か部分積の加算にする
 //!    [`dspreg`]: 乗算器の前後の FF を乗算器の中のレジスタに取り込む
-//! 5. [`arith::shorten_arith`] で `(p + q) + 1` を 1 本の引き算に、上位が片方 0 の比較を狭い比較にする。
+//! 5. [`arith::fold_const_select`] で `K + (s ? x - 1 : x + 1)` を `x + (s ? K - 1 : K + 1)` の 1 つの加算に、
+//!    [`arith::shorten_arith`] で `(p + q) + 1` を 1 本の引き算に、上位が片方 0 の比較を狭い比較にする。
 //!    [`arith::trim_arith`] で加減算の下位の、計算のいらないビットを外す
 //!    [`ffopt::const_ffs`] で値の変わらない FF（D が電源投入時の値の定数か自分の Q）を定数にする
 //!    [`ffmap`] で FF を Gowin の DFF 系プリミティブにする（1 ビットずつ）
@@ -235,6 +236,7 @@ pub fn synthesize(design: &mut Design, opts: &SynthOptions) -> Result<bool, Stri
         }
         wir::clean::clean(design);
     }
+    arith::fold_const_select(design);
     arith::shorten_arith(design);
     arith::share_sub_lt(design);
     arith::trim_arith(design);
