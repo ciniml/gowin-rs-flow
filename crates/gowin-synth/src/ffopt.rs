@@ -100,39 +100,88 @@ fn conj_false(g: &aig::Aig, l: Lit) -> bool {
 
 /// 同じ FF（ffmap のあとの Gowin の DFF 系で、種類・パラメータが同じ、入力が AIG で同じ）を 1 つにまとめる。
 /// 複数の部品に同じ信号のパイプラインがあるとき（hdmi_hw の 3 チャネルの `de_r` など）に効く。
-/// まとめた FF の次の段も同じになりうるので、変わらなくなるまで繰り返す。
+///
+/// 入力を比べるときは、FF の出力を組の代表の出力とみなす（自分や互いの出力を入力に使う FF もまとまる）。
+/// 種類・パラメータごとに 1 つの組から始め、入力の違う FF を別の組に分けることを、分かれなくなるまで繰り返す。
+/// 分かれなくなった組の FF は、初期値が同じで、毎クロック同じ値を入力に受けるので、いつも同じ値になる。
+/// 値を保持する FF（`d1 <= v` を条件つきで行う 24 ビットのレジスタなど、D に自分の出力を選ぶ mux がある）でも、
+/// 入力のビットが同じならまとまる: tpg_to_axis の 2 段の d0・d1（24 ビットずつ）は、色の値がバイトごとに
+/// 同じビットなので 3 ビットずつになる。
 pub fn merge_ffs(d: &mut Design) {
+    let ffs: Vec<usize> = d
+        .cells
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(&c.kind, CellKind::Target { prim, .. } if prim.starts_with("DFF")))
+        .map(|(i, _)| i)
+        .collect();
+    if ffs.is_empty() {
+        return;
+    }
+    // 組の番号（FF ごと）。最初は種類・パラメータで分ける
+    let mut class: Vec<usize> = {
+        let mut ids: HashMap<(String, String), usize> = HashMap::new();
+        ffs.iter()
+            .map(|&i| {
+                let CellKind::Target { prim, params, .. } = &d.cells[i].kind else { unreachable!() };
+                let n = ids.len();
+                *ids.entry((prim.clone(), format!("{params:?}"))).or_insert(n)
+            })
+            .collect()
+    };
+    let mut n_class = class.iter().max().map_or(0, |m| m + 1);
+    // 分かれなくなるまで（組の数は FF の数を超えないので、必ず終わる）
     loop {
-        let mut replace: HashMap<Net, Net> = HashMap::new();
         let mut bl = Blaster::new(d);
-        let mut seen: HashMap<FfKey, Net> = HashMap::new();
-        for (i, cell) in d.cells.iter().enumerate() {
-            let CellKind::Target { prim, params, inputs, .. } = &cell.kind else { continue };
-            if !prim.starts_with("DFF") {
-                continue;
-            }
-            // 入力はどれも AIG のリテラルで比べる（リセットの反転の Not は元の FF ごとに別のセルになっている）
-            let mut ins: Vec<(String, Lit)> = inputs.iter().map(|(p, v)| (p.clone(), bl.lit(v.bit(0)))).collect();
-            ins.sort();
-            let key = (prim.clone(), format!("{params:?}"), ins);
+        // 組の代表の出力を外部入力にして、FF の出力をそれにつなぐ
+        let mut rep_lit: Vec<Option<Lit>> = vec![None; n_class];
+        for (k, &i) in ffs.iter().enumerate() {
             let q = Net::Cell(CellId(i as u32), 0);
-            match seen.get(&key) {
-                Some(&first) => {
-                    replace.insert(q, first);
-                }
-                None => {
-                    seen.insert(key, q);
-                }
-            }
+            let l = *rep_lit[class[k]].get_or_insert_with(|| bl.aig.add_pi(q));
+            bl.bind(q, l);
         }
-        if !map_nets(d, &replace) {
+        // 1 つだけの組はもう分かれないので、入力を見ない
+        let mut size = vec![0usize; n_class];
+        for &c in &class {
+            size[c] += 1;
+        }
+        let mut ids: HashMap<(usize, Vec<(String, Lit)>), usize> = HashMap::new();
+        let next: Vec<usize> = ffs
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| {
+                let n = ids.len();
+                if size[class[k]] == 1 {
+                    return *ids.entry((class[k], Vec::new())).or_insert(n);
+                }
+                let CellKind::Target { inputs, .. } = &d.cells[i].kind else { unreachable!() };
+                // 入力はどれも AIG のリテラルで比べる（リセットの反転の Not は元の FF ごとに別のセルになっている）
+                let mut ins: Vec<(String, Lit)> = inputs.iter().map(|(p, v)| (p.clone(), bl.lit(v.bit(0)))).collect();
+                ins.sort();
+                *ids.entry((class[k], ins)).or_insert(n)
+            })
+            .collect();
+        let n = ids.len();
+        class = next;
+        if n == n_class {
             break;
         }
+        n_class = n;
     }
+    if n_class == ffs.len() {
+        return;
+    }
+    let mut rep: Vec<Option<Net>> = vec![None; n_class];
+    let mut replace: HashMap<Net, Net> = HashMap::new();
+    for (k, &i) in ffs.iter().enumerate() {
+        let q = Net::Cell(CellId(i as u32), 0);
+        let r = *rep[class[k]].get_or_insert(q);
+        if r != q {
+            replace.insert(q, r);
+        }
+    }
+    map_nets(d, &replace);
 }
-
-/// FF の種類・パラメータ（の文字列）・入力のリテラル。
-type FfKey = (String, String, Vec<(String, Lit)>);
 
 /// ネットをつなぎ替える。つなぎ替えたものがあれば true。
 fn map_nets(d: &mut Design, replace: &HashMap<Net, Net>) -> bool {
@@ -489,5 +538,46 @@ pub fn fold_ce(d: &mut Design) {
         let CellKind::Dff(ff) = &mut d.cells[i].kind else { unreachable!() };
         ff.d = nd;
         ff.ce = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// 自分の出力を保持する FF（`if s { q <= x }`）は、入力が同じならまとまる。入力が違えばまとめない
+    #[test]
+    fn merge_ffs_that_hold_their_own_value() {
+        let mut d = Design::new("t");
+        let clk = d.add_input("clk", 1).bit(0);
+        let s = d.add_input("s", 1).bit(0);
+        let x = d.add_input("x", 1).bit(0);
+        let nx = d.add_value(CellKind::Not(x.into())).bit(0);
+        let ff = |d: &mut Design, v: Net| {
+            let q = d
+                .add_value(CellKind::Target {
+                    prim: "DFF".into(),
+                    params: BTreeMap::new(),
+                    inputs: vec![("CLK".into(), clk.into()), ("D".into(), Net::Zero.into())],
+                    outputs: vec![("Q".into(), 1)],
+                })
+                .bit(0);
+            let dn = d.add_value(CellKind::Mux { sel: s, f: q.into(), t: v.into() }).bit(0);
+            let Net::Cell(c, _) = q else { unreachable!() };
+            let CellKind::Target { inputs, .. } = &mut d.cells[c.index()].kind else { unreachable!() };
+            inputs[1].1 = dn.into();
+            q
+        };
+        let (a, b, c) = (ff(&mut d, x), ff(&mut d, x), ff(&mut d, nx));
+        d.add_output("a", a.into());
+        d.add_output("b", b.into());
+        d.add_output("c", c.into());
+        merge_ffs(&mut d);
+        // 出力ポートの順（a, b, c）
+        let mut o: Vec<(usize, Net)> = d.outputs.iter().map(|(k, v)| (*k, v.bit(0))).collect();
+        o.sort();
+        assert_eq!(o[0].1, o[1].1);
+        assert_ne!(o[0].1, o[2].1);
     }
 }
