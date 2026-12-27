@@ -1,6 +1,6 @@
-// 遅延線（メモリ 1 個。同じ番地に書きながら、書く前の値を読む）。sv_ip の例で Yosys に合成させる IP。
+// 遅延線（メモリ 1 個。同じ番地に書きながら、書く前の値を読む）。sv_ip の例で取り込む IP。
 // dout は din の 2**AW + 1 クロック前の値（書き始めてから 2**AW クロックの間は不定）。
-// veryl-gowin は Yosys に `memory -nomap` までを任せ、残ったメモリ（$mem_v2）を取り込んで BSRAM（SP）にする。
+// veryl-gowin はメモリとして読み取り、BSRAM（SP）にする。
 module delay_line #(
     parameter W  = 16,
     parameter AW = 9

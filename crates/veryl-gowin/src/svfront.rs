@@ -1,4 +1,7 @@
-//! SystemVerilog のトップを Yosys で読んで WIR にする（SV だけのプロジェクト、`gowin.toml` か `estimate --sv`）。
+//! SystemVerilog のトップを WIR にする（SV だけのプロジェクト、`gowin.toml` か `estimate --sv`）。
+//!
+//! 読むのは本ツールの SV フロントエンド（`gowin-sv`）。環境変数 `VERYL_GOWIN_SV=yosys` のときだけ、比較のために Yosys で読む
+//! （[`via_yosys`]。自動では切り替えない）。以下は Yosys で読むときの説明:
 //!
 //! - Yosys では読むところまで（`proc; flatten; memory -nomap` の後の語レベルの `$add`・`$mux`・`$dff`・`$mem_v2` など）
 //!   にとどめ、論理の割り当て・メモリの割り当て・DSP は本ツールの合成に任せる（Veryl から通したときと同じ合成になる）
@@ -17,8 +20,43 @@ use wir::{CellId, CellKind, Design, FfReset, FlipFlop, Net, Value};
 
 use crate::svip::{mem_ports, param_of, pbits, pint, unsupported_mem, unsupported_mems, yosys_family};
 
-/// SV のファイルを読み、`top` を平坦にした WIR を返す。`work` に Yosys の JSON とログを置く。
-pub fn lower_sv(files: &[PathBuf], top: &str, family: &str, yosys: &Path, work: &Path) -> Result<Design> {
+/// SV を Yosys で読むか（`VERYL_GOWIN_SV=yosys`。フロントエンドどうしの比較のため）。
+pub fn via_yosys() -> Result<bool> {
+    match std::env::var("VERYL_GOWIN_SV").as_deref() {
+        Err(_) | Ok("" | "rust") => Ok(false),
+        Ok("yosys") => Ok(true),
+        Ok(x) => bail!("VERYL_GOWIN_SV は rust か yosys（{x}）"),
+    }
+}
+
+/// SV のファイルを読む（構文木まで）。Gowin のプリミティブは、lib/gowin のラッパーから作った宣言（gowin_prims.v）と、
+/// それにないものは Yosys のセルのライブラリから作った宣言（gowin_prims_yosys.v）を使う。
+pub fn read_sources(files: &[PathBuf], family: &str, dir: &Path) -> Result<gowin_sv::Sources> {
+    let ours = include_str!("gowin_prims.v");
+    let have: HashSet<String> = module_blocks(ours).into_iter().map(|(n, _)| n).collect();
+    let mut text = format!("`define PRIM_{}\n{ours}\n", yosys_family(family).to_uppercase());
+    let mut skip = false;
+    for line in include_str!("gowin_prims_yosys.v").split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("module ") {
+            skip = rest.split_whitespace().next().is_some_and(|n| have.contains(n));
+        }
+        if !skip {
+            text.push_str(line);
+        }
+        if line.starts_with("endmodule") {
+            skip = false;
+        }
+    }
+    gowin_sv::Sources::read(files, &text, dir)
+}
+
+/// SV のファイルを読み、`top` を平坦にした WIR を返す。`dir` はプロジェクトの場所（`$readmemh` の相対パスの基準）。
+pub fn lower_sv(files: &[PathBuf], top: &str, family: &str, dir: &Path) -> Result<Design> {
+    read_sources(files, family, dir)?.elaborate(top, &std::collections::BTreeMap::new())
+}
+
+/// [`lower_sv`] と同じことを Yosys で行う。`work` に Yosys の JSON とログを置く。
+pub fn lower_sv_yosys(files: &[PathBuf], top: &str, family: &str, yosys: &Path, work: &Path) -> Result<Design> {
     std::fs::create_dir_all(work)?;
     let (m, hier) = run_yosys(files, top, family, yosys, work, &[])?;
     let bad = unsupported_mems(&m);
@@ -888,70 +926,9 @@ fn convert(m: &J, hier: &J, top: &str) -> Result<Design> {
     }
     let mut d = cv.d;
     wir::clean::clean(&mut d);
-    trim_unused_msbs(&mut d);
+    wir::clean::trim_unused_msbs(&mut d);
     wir::clean::clean(&mut d);
     Ok(d)
-}
-
-/// 和・差・積・ビット演算・Mux の出力の、使わない上位のビットを切る（入力も同じ幅に切る。下位のビットは入力の下位だけで
-/// 決まる）。SV の式は文脈の幅（`acc + a * b` を 36 ビットの FF に入れても 64 ビットなど）で来るが、Veryl からは使う幅で来る。
-/// 合成の積和の認識（同じ幅の和の木、54 ビットまで）などは Veryl の形を前提にしているので、それに合わせる。
-/// 変わらなくなるまで繰り返す（切った演算の入力の演算も使う幅が減る）。名前だけが使う上位のビットは x にする。
-fn trim_unused_msbs(d: &mut Design) {
-    for _ in 0..64 {
-        let mut used: HashMap<CellId, usize> = HashMap::new();
-        let mut f = |n: Net| {
-            if let Net::Cell(c, b) = n {
-                let e = used.entry(c).or_default();
-                *e = (*e).max(b as usize + 1);
-            }
-        };
-        for c in &d.cells {
-            c.kind.for_each_input(&mut f);
-        }
-        for v in d.outputs.values() {
-            v.iter().for_each(|n| f(*n));
-        }
-        let mut cut: HashMap<CellId, usize> = HashMap::new();
-        for (i, c) in d.cells.iter_mut().enumerate() {
-            let id = CellId(i as u32);
-            let u = used.get(&id).copied().unwrap_or(0);
-            let w = match &c.kind {
-                CellKind::Add(a, _) | CellKind::Sub(a, _) | CellKind::Mul(a, _) => a.width(),
-                CellKind::And(a, _) | CellKind::Or(a, _) | CellKind::Xor(a, _) | CellKind::Not(a) => a.width(),
-                CellKind::Mux { f, .. } => f.width(),
-                _ => continue,
-            };
-            if u == 0 || u >= w {
-                continue;
-            }
-            let t = |v: &Value| v.slice(0, u);
-            c.kind = match &c.kind {
-                CellKind::Add(a, b) => CellKind::Add(t(a), t(b)),
-                CellKind::Sub(a, b) => CellKind::Sub(t(a), t(b)),
-                CellKind::Mul(a, b) => CellKind::Mul(t(a), t(b)),
-                CellKind::And(a, b) => CellKind::And(t(a), t(b)),
-                CellKind::Or(a, b) => CellKind::Or(t(a), t(b)),
-                CellKind::Xor(a, b) => CellKind::Xor(t(a), t(b)),
-                CellKind::Not(a) => CellKind::Not(t(a)),
-                CellKind::Mux { sel, f, t: tv } => CellKind::Mux { sel: *sel, f: t(f), t: t(tv) },
-                _ => unreachable!(),
-            };
-            cut.insert(id, u);
-        }
-        if cut.is_empty() {
-            return;
-        }
-        for v in d.names.values_mut() {
-            for n in v.0.iter_mut() {
-                if let Net::Cell(c, b) = *n
-                    && cut.get(&c).is_some_and(|u| b as usize >= *u)
-                {
-                    *n = Net::Undef;
-                }
-            }
-        }
-    }
 }
 
 fn p_map(p: &J) -> std::collections::BTreeMap<String, wir::Param> {

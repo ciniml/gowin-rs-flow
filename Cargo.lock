@@ -753,6 +753,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gowin-sv"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "wir",
+]
+
+[[package]]
 name = "gowin-synth"
 version = "0.1.0"
 dependencies = [
@@ -2300,6 +2309,7 @@ dependencies = [
  "gowin-place",
  "gowin-route",
  "gowin-sta",
+ "gowin-sv",
  "gowin-synth",
  "log",
  "regex",

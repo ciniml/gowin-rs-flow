@@ -1,4 +1,4 @@
-// CRC-8（多項式 POLY、MSB ファースト、1 クロックに 1 バイト）。sv_ip の例で Yosys に合成させる IP。
+// CRC-8（多項式 POLY、MSB ファースト、1 クロックに 1 バイト）。sv_ip の例で取り込む IP。
 // veryl-gowin のフロントエンドが扱えない function と for を使っている。
 module crc8 #(
     parameter [7:0] POLY = 8'h07,

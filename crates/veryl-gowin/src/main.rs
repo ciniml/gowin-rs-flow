@@ -52,7 +52,7 @@ enum Cmd {
         dir: PathBuf,
         #[arg(long)]
         top: Option<String>,
-        /// SystemVerilog のファイル（何度でも。渡すと dir の Veryl.toml は読まず、このファイルを Yosys で読む）
+        /// SystemVerilog のファイル（何度でも。渡すと dir の Veryl.toml は読まず、このファイルを読む）
         #[arg(long)]
         sv: Vec<PathBuf>,
         /// デバイス（Apicula の名前。省略時は [metadata.gowin] family）
@@ -286,7 +286,7 @@ fn tag_false_paths(mapped: &mut serde_json::Value, froms: &[(String, usize, Stri
 }
 
 /// プロジェクトを WIR に下ろす。`sv` を渡すか、Veryl.toml がなく gowin.toml があれば SV のプロジェクトとして
-/// Yosys で読む（[`svfront`]。`sv` を渡したときは gowin.toml の sv_sources の代わりにそのファイル）。
+/// 読む（[`svfront`]。`sv` を渡したときは gowin.toml の sv_sources の代わりにそのファイル）。
 /// `family` はデバイスの上書き（SV では読むときに Gowin のプリミティブの宣言を選ぶのに使う）。
 fn load(
     dir: &std::path::Path,
@@ -315,7 +315,11 @@ fn load(
         .or_else(|| cfg.top.clone())
         .ok_or_else(|| anyhow::anyhow!("トップモジュールを --top か gowin.toml の top で指定する"))?;
     let family = cfg.family.clone().unwrap_or_else(|| "GW1N-9C".into());
-    let d = svfront::lower_sv(&files, &top, &family, &yosys_path(), &dir.join("build/gowin/sv"))?;
+    let d = if svfront::via_yosys()? {
+        svfront::lower_sv_yosys(&files, &top, &family, &yosys_path(), &dir.join("build/gowin/sv"))?
+    } else {
+        svfront::lower_sv(&files, &top, &family, dir)?
+    };
     // SV はもう全部取り込んだ（合成の前に IP として取り込み直さない）
     cfg.sv_sources.clear();
     cfg.top = Some(top);
@@ -323,7 +327,7 @@ fn load(
 }
 
 /// 戻り値: 制約に余裕があり、小ささを優先したか。
-/// 合成（SV の IP があれば Yosys で合成して取り込む）。
+/// 合成（SV の IP があれば先に取り込む）。
 /// `default_period`（ps）: SDC で制約していない 1 ビットの入力ポートを、この周期のクロックとみなす（estimate の --mhz）。
 fn synth_all(
     d: &mut wir::Design,
@@ -332,12 +336,17 @@ fn synth_all(
     goal: Goal,
     default_period: Option<i64>,
 ) -> Result<bool> {
-    // SV の IP は先に Yosys で合成して取り込む（IP の中のメモリも本ツールの合成で BSRAM にするため）
+    // SV の IP は合成の前に取り込む（IP の中の論理やメモリも本ツールで合成するため）
     if !cfg.sv_sources.is_empty() {
         let files: Vec<PathBuf> = cfg.sv_sources.iter().map(|f| dir.join(f)).collect();
         let family = cfg.family.clone().unwrap_or_else(|| "GW1N-9C".into());
-        let n = svip::inline_sv_ip(d, &files, &family, &yosys_path(), &dir.join("build/gowin/svip"))?;
-        eprintln!("SV の IP: {n} 個を Yosys で合成して取り込んだ");
+        if svfront::via_yosys()? {
+            let n = svip::inline_sv_ip_yosys(d, &files, &family, &yosys_path(), &dir.join("build/gowin/svip"))?;
+            eprintln!("SV の IP: {n} 個を Yosys で合成して取り込んだ");
+        } else {
+            let n = svip::inline_sv_ip(d, &files, &family, dir)?;
+            eprintln!("SV の IP: {n} 個を取り込んだ");
+        }
     }
     let family = cfg.family.as_deref().unwrap_or("GW1N-9C");
     let mut opts = gowin_synth::SynthOptions { dsp_mult9_slots: mult9_slots(family), ..Default::default() };

@@ -22,8 +22,8 @@
   IO ロジック（OSER・IDES・IODELAY）、PLL（rPLL）、差動 IO、JTAG にも対応しています。
 - **静的タイミング解析**: Apicula のタイミングの表から作った遅延モデルで、クロックごとの最大周波数を出します。
 - **ビットストリーム生成**: `openFPGALoader` で書き込める `.fs` を出します。
-- **SystemVerilog（任意）**: `sv_sources` に並べたモジュールを Yosys で合成して取り込みます
-  （yosys-slang があれば先にそれで読みます）。すべて SystemVerilog で書いた設計も、`gowin.toml` から作れます
+- **SystemVerilog（任意）**: `sv_sources` に並べたモジュールを、本ツールの SystemVerilog フロントエンドで読み、
+  Veryl の設計と一緒に合成します。すべて SystemVerilog で書いた設計も、`gowin.toml` から作れます
   （[使い方](doc/usage.ja.md#systemverilog-のプロジェクト)）。
 
 ## 対応デバイス
@@ -46,7 +46,7 @@ GW5AT-60B（Tang Mega 60K、Tang Console 60K）も、実機ではまだ試して
   `OSS_CAD_SUITE`、`~/opt/oss-cad-suite*`、`PATH` の `python3` の順です。Apicula 0.36（OSS CAD Suite 2026-11-21 に
   入っているもの、または `pip install apycula==0.36`）で確かめています。
 - 任意:
-  - **Yosys**（OSS CAD Suite のもの）: SystemVerilog（`sv_sources` と SystemVerilog のプロジェクト）と検証用のスクリプトに使います。
+  - **Yosys**（OSS CAD Suite のもの）: 検証用のスクリプトに使います。
   - `openFPGALoader`: ビットストリームの書き込みに使います。
 
 ## ビルドと使い方
@@ -65,7 +65,7 @@ top = "Top"
 device = "GW1NR-LV9QN88PC6/I5"
 family = "GW1N-9C"
 constraints = ["constraints/tangnano9k.cst", "constraints/tangnano9k.sdc"]
-# sv_sources = ["ip/foo.v"]   # Yosys で合成する SystemVerilog の IP
+# sv_sources = ["ip/foo.v"]   # SystemVerilog の IP
 ```
 
 Gowin のプリミティブ（rPLL、BSRAM、OSER10 など）は、`lib/gowin` の Veryl のラッパーを通して使います。

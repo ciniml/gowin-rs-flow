@@ -192,3 +192,65 @@ pub fn cse(design: &mut Design) {
         }
     }
 }
+
+/// 和・差・積・ビット演算・Mux の出力の、使わない上位のビットを切る（入力も同じ幅に切る。下位のビットは入力の下位だけで
+/// 決まる）。SV の式は文脈の幅（`acc + a * b` を 36 ビットの FF に入れても 64 ビットなど）で来るが、Veryl からは使う幅で来る。
+/// 合成の積和の認識（同じ幅の和の木、54 ビットまで）などは Veryl の形を前提にしているので、それに合わせる。
+/// 変わらなくなるまで繰り返す（切った演算の入力の演算も使う幅が減る）。名前だけが使う上位のビットは x にする。
+pub fn trim_unused_msbs(d: &mut Design) {
+    use crate::Value;
+    for _ in 0..64 {
+        let mut used: HashMap<CellId, usize> = HashMap::default();
+        let mut f = |n: Net| {
+            if let Net::Cell(c, b) = n {
+                let e = used.entry(c).or_default();
+                *e = (*e).max(b as usize + 1);
+            }
+        };
+        for c in &d.cells {
+            c.kind.for_each_input(&mut f);
+        }
+        for v in d.outputs.values() {
+            v.iter().for_each(|n| f(*n));
+        }
+        let mut cut: HashMap<CellId, usize> = HashMap::default();
+        for (i, c) in d.cells.iter_mut().enumerate() {
+            let id = CellId(i as u32);
+            let u = used.get(&id).copied().unwrap_or(0);
+            let w = match &c.kind {
+                CellKind::Add(a, _) | CellKind::Sub(a, _) | CellKind::Mul(a, _) => a.width(),
+                CellKind::And(a, _) | CellKind::Or(a, _) | CellKind::Xor(a, _) | CellKind::Not(a) => a.width(),
+                CellKind::Mux { f, .. } => f.width(),
+                _ => continue,
+            };
+            if u == 0 || u >= w {
+                continue;
+            }
+            let t = |v: &Value| v.slice(0, u);
+            c.kind = match &c.kind {
+                CellKind::Add(a, b) => CellKind::Add(t(a), t(b)),
+                CellKind::Sub(a, b) => CellKind::Sub(t(a), t(b)),
+                CellKind::Mul(a, b) => CellKind::Mul(t(a), t(b)),
+                CellKind::And(a, b) => CellKind::And(t(a), t(b)),
+                CellKind::Or(a, b) => CellKind::Or(t(a), t(b)),
+                CellKind::Xor(a, b) => CellKind::Xor(t(a), t(b)),
+                CellKind::Not(a) => CellKind::Not(t(a)),
+                CellKind::Mux { sel, f, t: tv } => CellKind::Mux { sel: *sel, f: t(f), t: t(tv) },
+                _ => unreachable!(),
+            };
+            cut.insert(id, u);
+        }
+        if cut.is_empty() {
+            return;
+        }
+        for v in d.names.values_mut() {
+            for n in v.0.iter_mut() {
+                if let Net::Cell(c, b) = *n
+                    && cut.get(&c).is_some_and(|u| b as usize >= *u)
+                {
+                    *n = Net::Undef;
+                }
+            }
+        }
+    }
+}

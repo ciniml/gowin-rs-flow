@@ -23,8 +23,8 @@ in Rust, with no vendor tools and no Yosys or nextpnr on the main path.
   network, and IO logic (OSER/IDES/IODELAY), PLL (rPLL), differential IO and JTAG.
 - **Static timing analysis.** Delay models built from Apicula's timing tables. It reports fmax per clock.
 - **Bitstream generation.** Writes `.fs` files that `openFPGALoader` can load.
-- **SystemVerilog, optional.** Modules listed in `sv_sources` are synthesized with Yosys (yosys-slang if
-  it is available) and imported. A design written entirely in SystemVerilog can also be built, from a
+- **SystemVerilog, optional.** Modules listed in `sv_sources` are read by the tool's own SystemVerilog front end
+  and synthesized together with the Veryl design. A design written entirely in SystemVerilog can also be built, from a
   `gowin.toml` ([usage](doc/usage.md#systemverilog-projects)).
 
 ## Supported devices
@@ -47,7 +47,7 @@ GW5AT-60B (Tang Mega 60K, Tang Console 60K) is also untested on hardware. `build
   `OSS_CAD_SUITE`, then `~/opt/oss-cad-suite*`, then the `python3` on `PATH`. It is tested with Apicula 0.36:
   the version shipped in OSS CAD Suite 2026-11-21, or `pip install apycula==0.36`.
 - Optional:
-  - **Yosys** (from OSS CAD Suite) for SystemVerilog (`sv_sources` and SystemVerilog projects) and for the verification scripts.
+  - **Yosys** (from OSS CAD Suite) for the verification scripts.
   - `openFPGALoader` to load bitstreams.
 
 ## Build and use
@@ -66,7 +66,7 @@ top = "Top"
 device = "GW1NR-LV9QN88PC6/I5"
 family = "GW1N-9C"
 constraints = ["constraints/tangnano9k.cst", "constraints/tangnano9k.sdc"]
-# sv_sources = ["ip/foo.v"]   # SystemVerilog IP synthesized with Yosys
+# sv_sources = ["ip/foo.v"]   # SystemVerilog IP
 ```
 
 Gowin primitives (rPLL, BSRAM, OSER10, ...) are instantiated through the Veryl wrappers in `lib/gowin`.

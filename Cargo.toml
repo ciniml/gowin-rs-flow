@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 wir = { path = "crates/wir" }
 gowin-front = { path = "crates/gowin-front" }
+gowin-sv = { path = "crates/gowin-sv" }
 gowin-synth = { path = "crates/gowin-synth" }
 gowin-chipdb = { path = "crates/gowin-chipdb" }
 gowin-bitgen = { path = "crates/gowin-bitgen" }
