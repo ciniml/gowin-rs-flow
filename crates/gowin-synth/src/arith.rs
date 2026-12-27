@@ -5,6 +5,7 @@
 //! - 加算: I3=1、先頭の CIN=0
 //! - 減算・比較: I3=0、先頭の CIN=1（a + ~b + 1）。最後の COUT は a >= b（符号なし）
 //! - 符号付き比較は最上位ビットを反転して符号なし比較にする
+//! - `s ? a - b : a + b`（`s ? -x : x` も）は I3 を s から作って 1 本の鎖にする（[`map_addsub`]）
 //!
 //! ALU にしないもの（LUT の論理にする。Gowin の公式ツールも、定数との比較や小さな加算に ALU を使わない）:
 //! - 片方が定数の大小比較（`h < 1280` など）。定数との比較は LUT のほうが小さく、遅延も短い
@@ -322,8 +323,104 @@ pub fn alu_classes(d: &Design, opts: &SynthOptions) -> BTreeSet<(ArithOp, usize)
     d.cells.iter().filter_map(|c| alu_class(&c.kind, opts)).collect()
 }
 
+/// `s ? a - b : a + b` を、I3 で加減算を切り替える 1 本の ALU の鎖にする（公式ツールと同じ）。
+///
+/// 加算の側は `a + b` のほか、`a` が定数 0 なら `b` そのもの（`s ? -x : x`）でもよい。加算・減算のセルの出力を
+/// この Mux のほかが使わず、`alu_lut_max_width` より広く、減算を LUT にすると決めていない（`lut`）ときだけ行う。減算は CIN = 1 で始まるので、先頭に s から CIN を作る ALU を置く
+/// （I0 = 0・I1 = s・CIN = 1 で、I3 = 1 なら COUT = s、I3 = 0 なら COUT = ~s）。戻り値はまとめた数。
+pub fn map_addsub(d: &mut Design, opts: &SynthOptions, lut: &BTreeSet<(ArithOp, usize)>) -> usize {
+    let mut users: HashMap<CellId, usize> = HashMap::new();
+    for c in &d.cells {
+        let mut seen: HashSet<CellId> = HashSet::new();
+        c.kind.for_each_input(|n| {
+            if let Net::Cell(id, _) = n
+                && seen.insert(id)
+            {
+                *users.entry(id).or_default() += 1;
+            }
+        });
+    }
+    for v in d.outputs.values() {
+        for n in v.iter() {
+            if let Net::Cell(id, _) = n {
+                *users.entry(*id).or_default() += 2;
+            }
+        }
+    }
+    let whole = |d: &Design, v: &Value| -> Option<CellId> {
+        let Net::Cell(id, 0) = v.bit(0) else { return None };
+        let ok = v.iter().enumerate().all(|(k, n)| *n == Net::Cell(id, k as u32));
+        (ok && d.cells[id.0 as usize].output_width(d) == v.width()).then_some(id)
+    };
+    let mut n_done = 0;
+    let mut replace: HashMap<Net, Net> = HashMap::new();
+    for i in 0..d.cells.len() {
+        let CellKind::Mux { sel, f, t } = d.cells[i].kind.clone() else { continue };
+        let w = f.width();
+        // LUT にするかを選ぶ幅（`alu_lut_max_width` 以下）は、選ぶ見積もり（磨く前の LUT マップ）が ALU に偏るので触らない
+        if w <= opts.alu_min_width.max(opts.alu_lut_max_width) {
+            continue;
+        }
+        // (減算の側が t か, a, b)
+        let mut found = None;
+        for (sub_t, sv, av) in [(true, &t, &f), (false, &f, &t)] {
+            let Some(sid) = whole(d, sv) else { continue };
+            let CellKind::Sub(a, b) = &d.cells[sid.0 as usize].kind else { continue };
+            if users.get(&sid) != Some(&1) || alu_class(&d.cells[sid.0 as usize].kind, opts).is_none_or(|c| lut.contains(&c)) {
+                continue;
+            }
+            let add_ok = match whole(d, av) {
+                Some(aid) => match &d.cells[aid.0 as usize].kind {
+                    CellKind::Add(x, y) => {
+                        users.get(&aid) == Some(&1) && ((x == a && y == b) || (x == b && y == a))
+                    }
+                    _ => false,
+                },
+                None => false,
+            } || (a.iter().all(|n| *n == Net::Zero) && av == b);
+            if add_ok {
+                found = Some((sub_t, a.clone(), b.clone()));
+                break;
+            }
+        }
+        let Some((sub_t, a, b)) = found else { continue };
+        // 加算のとき I3 = 1。sub_t なら s = 1 で減算なので I3 = ~s
+        let i3 = if sub_t { d.add_value(CellKind::Not(sel.into())).bit(0) } else { sel };
+        let alu = |d: &mut Design, i0: Net, i1: Net, i3: Net, cin: Net| -> Value {
+            let mut params = BTreeMap::new();
+            params.insert("ALU_MODE".into(), Param::Int(2));
+            d.add_value(CellKind::Target {
+                prim: "ALU".into(),
+                params,
+                inputs: vec![
+                    ("I0".to_string(), Value::from(i0)),
+                    ("I1".into(), Value::from(i1)),
+                    ("I3".into(), Value::from(i3)),
+                    ("CIN".into(), Value::from(cin)),
+                ],
+                outputs: vec![("COUT".into(), 1), ("SUM".into(), 1)],
+            })
+        };
+        let mut c = alu(d, Net::Zero, sel, Net::from_bool(sub_t), Net::One).bit(0);
+        for k in 0..w {
+            let out = alu(d, a.bit(k), b.bit(k), i3, c);
+            c = out.bit(0);
+            replace.insert(Net::Cell(CellId(i as u32), k as u32), out.bit(1));
+        }
+        log::debug!("加減算の切り替え: {w} ビット（{:?}）", d.cells[i].name);
+        n_done += 1;
+    }
+    if n_done > 0 {
+        d.map_all_nets(|n| *replace.get(&n).unwrap_or(&n));
+        wir::clean::clean(d);
+        log::debug!("加減算の切り替えを 1 本の鎖に: {n_done} 個");
+    }
+    n_done
+}
+
 /// 加減算・比較を ALU の鎖にする。`lut` にある (種類, 幅) は ALU にせず、あとの LUT マップに任せる。
 pub fn map_arith(d: &mut Design, opts: &SynthOptions, lut: &BTreeSet<(ArithOp, usize)>) {
+    map_addsub(d, opts, lut);
     let mut replace: HashMap<Net, Net> = HashMap::new();
     for i in 0..d.cells.len() {
         let id = CellId(i as u32);
@@ -504,6 +601,13 @@ mod tests {
                 let sx = |x: u64| if *signed && x >> (w - 1) & 1 == 1 { x as i64 - (1 << w) } else { x as i64 };
                 (sx(val(d, ins, a)) < sx(val(d, ins, b))) as u64
             }
+            CellKind::Target { prim, inputs, .. } if prim == "ALU" => {
+                let pin = |p: &str| val(d, ins, &inputs.iter().find(|(q, _)| q == p).unwrap().1);
+                let (i0, i1, i3, cin) = (pin("I0"), pin("I1"), pin("I3"), pin("CIN"));
+                let s = if i3 == 1 { i0 ^ i1 } else { i0 ^ i1 ^ 1 };
+                let cout = if s == 1 { cin } else { i0 };
+                cout | (s ^ cin) << 1
+            }
             k => panic!("{k:?}"),
         }
     }
@@ -562,6 +666,33 @@ mod tests {
         assert_eq!(before, eval(&d));
         let adds = d.cells.iter().filter(|c| matches!(c.kind, CellKind::Add(..) | CellKind::Sub(..))).count();
         assert_eq!(adds, 3);
+    }
+
+    /// `s ? a - b : a + b`・`s ? b + a : a - b`・`s ? -x : x` は 1 本の加減算の鎖になり、値は変わらない
+    #[test]
+    fn addsub_mux_becomes_one_chain() {
+        let mut d = Design::new("t");
+        let a = d.add_input("a", 8);
+        let b = d.add_input("b", 8);
+        let s = d.add_input("s", 1);
+        let sub = d.add_value(CellKind::Sub(a.clone(), b.clone()));
+        let add = d.add_value(CellKind::Add(a.clone(), b.clone()));
+        let m1 = d.add_value(CellKind::Mux { sel: s.bit(0), f: add, t: sub });
+        let sub = d.add_value(CellKind::Sub(a.clone(), b.clone()));
+        let add = d.add_value(CellKind::Add(b.clone(), a.clone()));
+        let m2 = d.add_value(CellKind::Mux { sel: s.bit(0), f: sub, t: add });
+        let neg = d.add_value(CellKind::Sub(Value::new(vec![Net::Zero; 8]), b.clone()));
+        let m3 = d.add_value(CellKind::Mux { sel: s.bit(0), f: b.clone(), t: neg });
+        d.add_output("m1", m1);
+        d.add_output("m2", m2);
+        d.add_output("m3", m3);
+        let eval = |d: &Design| -> Vec<Vec<u64>> {
+            (0..1u64 << 17).map(|v| d.outputs.values().map(|o| val(d, &[v & 255, (v >> 8) & 255, v >> 16], o)).collect()).collect()
+        };
+        let before = eval(&d);
+        assert_eq!(map_addsub(&mut d, &SynthOptions::default(), &BTreeSet::new()), 3);
+        assert_eq!(before, eval(&d));
+        assert!(!d.cells.iter().any(|c| matches!(c.kind, CellKind::Add(..) | CellKind::Sub(..) | CellKind::Mux { .. })));
     }
 
     /// 桁上げが決まっている下位の桁は ALU にしない
