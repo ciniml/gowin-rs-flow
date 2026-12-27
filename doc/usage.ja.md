@@ -201,6 +201,6 @@ Apicula の DB にあれば使えます。
 
 ## 制限
 
-- GW5A-25A の PLLA のクロック入力: CLKIN が PLL の専用入力のピン（ピンの機能名が `xPLLn_T_INm`・`LPLL1_C_IN1` のものと、その対の T 側の IOB12A）から直接来ていれば、`INS_LOC` のない PLLA はその PLL に置き、専用の入力を使います（公式ツールと同じ）。この表は、ピンごとに公式ツールでビルドして測ったものです。それ以外は、グローバルのクロック網を通します。
+- GW5A-25A の PLLA のクロック入力: CLKIN が PLL の専用入力のピン（ピンの機能名が `xPLLn_T_INm`・`LPLL1_C_IN1` のものと、その対の T 側の IOB12A）から直接来ていれば、`INS_LOC` のない PLLA はその PLL に置き、専用の入力を使います（公式ツールと同じ）。この表は、ピンごとに公式ツールでビルドして測ったものです。それ以外は、グローバルのクロック網を通します。`INS_LOC` のないほかの PLLA は、空いている PLL のうち中央の列のもの（上、次に下）を、四隅のものより先に使います。Primer 25K の DisplayPort のデザインで、シリアルのクロックの PLL を R1C46 に置くと動き、R1C1・R1C92 ではリンクを保てなかったためです。
 - ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA・OSCA・IO ロジック・CLKDIV と、DSP（インスタンスしたものと、`*` から推論したもの）なら `build` が通ります（パッドの隣の FF は、ほかのファミリと同じく IO の中に入れます。GW5A には GW_JTAG がありません。DB に遅延がないので、STA は IO ロジックと DSP を調べません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。GW5AT-60B は、LUT・FF・ALU・IO・BSRAM・SSRAM・PLLA・OSCA・DSP なら `build` が通ります（DSP は GW5A-25A と同じ。Apicula の DB に DSP のタイルの種類がないので、DSP の BEL があるタイルを使います。パッドの隣の FF は IO の中に入れます）。CLKDIV と HCLK を使う IO ロジックも通ります（Apicula の DB に HCLK がないので、本ツールの HCLK の補助データを使います。高速クロックは同じ辺の GCLK のピンから。ロジックやほかの辺の HCLK からは未対応）。SerDes のクアッド（`GTR12_QUADA`・`GTR12_UPARA`）と `GW_JTAG` も、本ツールの補助データで使えます（実機では未確認）。入力だけのバンクは GW5A-25A と同じ扱いです。
 - SDC: `create_clock` だけです（`set_clock_groups` は受け付けますが、結果は変わりません）。クロックをまたぐ経路は、同じ PLL の出力どうしのような関係のあるクロックの間でも検査しません。

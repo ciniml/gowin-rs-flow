@@ -348,8 +348,13 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
             plla_at.insert(c, i);
         }
     }
+    // 残りは中央の列の PLL（上・下）から、四隅の PLL は後に使う。Primer 25K の DisplayPort（OSER10 の FCLK をこの PLL から
+    // 左と上のバンクに配る）では、上の中央（R1C46）に置くと動き、左上（R1C1）・右上（R1C92）では誤りが増えてリンクを保てなかった
     let taken: Vec<usize> = plla_at.values().copied().collect();
-    let mut plla_sites = (0..dev.plla.len()).filter(|&i| usable(i) && !taken.contains(&i));
+    let mid = dev.cols() as i64 / 2;
+    let mut order: Vec<usize> = (0..dev.plla.len()).filter(|&i| usable(i) && !taken.contains(&i)).collect();
+    order.sort_by_key(|&i| ((dev.plla[i].col as i64 - mid).abs(), dev.plla[i].row, dev.plla[i].col));
+    let mut plla_sites = order.into_iter();
     for &c in &pllas {
         let i = match plla_at.get(&c) {
             Some(&i) => i,
