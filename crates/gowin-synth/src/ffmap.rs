@@ -32,6 +32,15 @@ pub fn map_flipflops(d: &mut Design, gw5a: bool) {
                 (Some(r.asynchronous), net, r.value.clone())
             }
         };
+        // 電源投入時の値は、FF の種類（SET・PRESET なら 1）で決まる。リセットのない FF の初期値 1 は、SET を 0 にした
+        // 同期セットの FF にする。リセットのある FF は、リセットの値と違う初期値を表せない（リセットの値を使う）
+        let init = |b: usize| ff.init.as_ref().is_some_and(|v| v.get(b).copied().unwrap_or(false));
+        if ff.reset.as_ref().is_some_and(|r| (0..ff.d.width()).any(|b| ff.init.as_ref().is_some_and(|v| v.get(b) == Some(&!r.value[b])))) {
+            log::warn!("FF {} の初期値がリセットの値と違う（Gowin の FF は電源投入時にリセットの値になる）", name.as_deref().unwrap_or("?"));
+        }
+        let any_init = ff.reset.is_none() && (0..ff.d.width()).any(init);
+        let (sr_port, rst_net, vals) =
+            if any_init { (Some(false), Net::Zero, (0..ff.d.width()).map(init).collect()) } else { (sr_port, rst_net, vals) };
         // GW5A: CE かリセットのある FF は、立ち上がりエッジの CE つきの FF にする
         let full = gw5a && (ff.ce.is_some() || sr_port.is_some());
         let (sr_port, rst_net) = if full && sr_port.is_none() { (Some(false), Net::Zero) } else { (sr_port, rst_net) };

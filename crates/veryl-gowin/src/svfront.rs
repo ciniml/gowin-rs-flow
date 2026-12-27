@@ -7,7 +7,7 @@
 //!   見積もり（estimate）の内訳に使う
 //! - 読み込みは slang（yosys-slang）を先に試し、読めなければ `read_verilog -sv`（svip と同じ）
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -70,8 +70,9 @@ fn run_yosys(files: &[PathBuf], top: &str, family: &str, yosys: &Path, work: &Pa
     );
     let files_str: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
     // 公式ツールと同じく SYNTHESIS を定義しない（`ifndef SYNTHESIS の中に合成するモジュールを置いた設計もある）。
-    // 宣言より前に使った識別子も公式ツールと同じく受け付ける
-    let slang = "--no-synthesis-define --allow-use-before-declare";
+    // 宣言より前に使った識別子も公式ツールと同じく受け付ける。全部のファイルを 1 つのコンパイル単位にする（前のファイルで
+    // `define したマクロを後のファイルで使う設計がある。公式ツールも同じ）
+    let slang = "--no-synthesis-define --allow-use-before-declare --single-unit";
     let tries = [
         // --keep-hierarchy（モジュールの内訳のため）は「試験的」とあるので、だめなら階層なしで
         (
@@ -569,6 +570,22 @@ fn convert(m: &J, hier: &J, top: &str) -> Result<Design> {
     let netnames = m["netnames"].as_object().ok_or_else(|| anyhow!("netnames がない"))?;
     let neg_of = cells.values().filter(|c| c["type"] == "$neg").map(|c| (c["connections"]["Y"].to_string(), c)).collect();
     let mut cv = Conv { d: Design::new(top), bit: HashMap::new(), undriven: BTreeSet::new(), cells, neg_of };
+    // セル（3 ステートのバッファとプリミティブの IO を除く）の出力が駆動するビット。inout のポートのビットをこれで駆動して
+    // いれば（`assign pad = x;`）、いつも駆動する出力にする
+    let driven: HashSet<i64> = cells
+        .values()
+        .filter(|c| c["type"] != "$tribuf")
+        .flat_map(|c| {
+            let dirs = c["port_directions"].as_object();
+            c["connections"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(move |(pn, _)| dirs.and_then(|d| d.get(*pn)).and_then(|v| v.as_str()) == Some("output"))
+                .flat_map(|(_, b)| b.as_array().cloned().unwrap_or_default())
+        })
+        .filter_map(|b| b.as_i64())
+        .collect();
     // 入力と inout のポート（inout はパッドから読む値）
     for (pname, p) in ports {
         let bits = p["bits"].as_array().cloned().unwrap_or_default();
@@ -577,8 +594,11 @@ fn convert(m: &J, hier: &J, top: &str) -> Result<Design> {
             Some("inout") => cv.d.add_inout(pname, bits.len()),
             _ => continue,
         };
+        let inout = p["direction"] == "inout";
         for (j, b) in bits.iter().enumerate() {
-            if let Some(id) = b.as_i64() {
+            if let Some(id) = b.as_i64()
+                && !(inout && driven.contains(&id))
+            {
                 cv.bit.insert(id, v.bit(j));
             }
         }
@@ -652,8 +672,19 @@ fn convert(m: &J, hier: &J, top: &str) -> Result<Design> {
     // 2. 中身を作る
     // 双方向の差動バッファ（TLVDS_IOBUF・ELVDS_IOBUF）。IO・IOB はトップの inout ポートに直接つなぐ
     let mut diff_iobufs: Vec<&J> = Vec::new();
+    // 片側の IOBUF: O はパッドの値、パッドは I と OEN の 3 ステート（あとで IO バッファを入れる）
+    let mut iobufs: Vec<&J> = Vec::new();
     for (cname, c, id) in todo {
         let typ = c["type"].as_str().unwrap_or("");
+        if typ == "IOBUF" {
+            let v = cv.bits(&c["connections"]["IO"]);
+            if v.width() != 1 || !matches!(v.bit(0), Net::Cell(i, _) if matches!(cv.d.cells[i.index()].kind, CellKind::Input { .. })) {
+                bail!("{cname}（IOBUF）: IO はトップの inout ポートの 1 ビットに直接つなぐ");
+            }
+            cv.d.cells[id.index()].kind = CellKind::Buf(v);
+            iobufs.push(c);
+            continue;
+        }
         if typ == "$mem_v2" {
             let mut vals: HashMap<String, Value> = HashMap::new();
             for k in ["WR_CLK", "WR_EN", "WR_ADDR", "WR_DATA", "RD_CLK", "RD_EN", "RD_ADDR", "RD_ARST", "RD_SRST"] {
@@ -715,6 +746,16 @@ fn convert(m: &J, hier: &J, top: &str) -> Result<Design> {
         };
         cv.d.cells[id.index()].kind = CellKind::Buf(a);
     }
+    for c in iobufs {
+        let i = cv.port(c, "I").bit(0);
+        let oen = cv.port(c, "OEN").bit(0);
+        let oe = cv.d.add_value(CellKind::Not(Value::from(oen))).bit(0);
+        if let Some(bid) = c["connections"]["IO"][0].as_i64()
+            && tri.insert(bid, (i, oe)).is_some()
+        {
+            bail!("IO のパッドを 2 か所から駆動している");
+        }
+    }
     // 双方向の差動バッファ: P・N のパッドを I と OEN の 3 ステートにする（N 側の値は合成で外す）
     for c in diff_iobufs {
         let i = cv.port(c, "I").bit(0);
@@ -742,24 +783,27 @@ fn convert(m: &J, hier: &J, top: &str) -> Result<Design> {
     }
     if !init.is_empty() {
         let by_net: HashMap<Net, bool> = init.iter().filter_map(|(id, v)| cv.bit.get(id).map(|n| (*n, *v))).collect();
-        // Buf（仮配線）の出力 → FF の出力
+        // Buf（仮配線）の出力のビットごとに、もとの FF のビットへ。Yosys は FF をまとめたり分けたりするので、Buf と FF の
+        // ビットの並びは同じとは限らない（`logic [3:0] rs = 4'hf;` の FF が 1 ビットずつに分かれていて、初期値が消えていた）
+        let mut sets: Vec<(CellId, usize, bool)> = Vec::new();
         for i in 0..cv.d.cells.len() {
             let CellKind::Buf(v) = &cv.d.cells[i].kind else { continue };
-            let Some(Net::Cell(ff, _)) = v.0.first().copied() else { continue };
-            if !matches!(cv.d.cells[ff.index()].kind, CellKind::Dff(_)) {
-                continue;
+            for (j, n) in v.iter().enumerate() {
+                if let Net::Cell(ff, k) = *n
+                    && matches!(cv.d.cells[ff.index()].kind, CellKind::Dff(_))
+                    && let Some(&b) = by_net.get(&Net::Cell(CellId(i as u32), j as u32)).or_else(|| by_net.get(n))
+                {
+                    sets.push((ff, k as usize, b));
+                }
             }
-            let ph = cv.d.output(CellId(i as u32));
-            let vals: Vec<Option<bool>> = ph.iter().map(|n| by_net.get(n).copied()).collect();
-            if vals.iter().all(|x| x.is_none()) {
-                continue;
-            }
-            let v = v.clone();
-            if let CellKind::Dff(f) = &mut cv.d.cells[ff.index()].kind
-                && v.iter().enumerate().all(|(j, n)| *n == Net::Cell(ff, j as u32))
-                && v.width() == f.d.width()
-            {
-                f.init = Some(vals.iter().map(|x| x.unwrap_or(false)).collect());
+        }
+        for (ff, k, b) in sets {
+            if let CellKind::Dff(f) = &mut cv.d.cells[ff.index()].kind {
+                let w = f.d.width();
+                let init = f.init.get_or_insert_with(|| vec![false; w]);
+                if k < w {
+                    init[k] = b;
+                }
             }
         }
     }
@@ -779,7 +823,7 @@ fn convert(m: &J, hier: &J, top: &str) -> Result<Design> {
                     data.push(*a);
                     oe.push(*e);
                 }
-                None if dir == "inout" => {
+                None if dir == "inout" && !b.as_i64().is_some_and(|id| driven.contains(&id)) => {
                     data.push(Net::Undef);
                     oe.push(Net::Zero);
                 }
