@@ -26,10 +26,23 @@ fn eq_const(d: &Design, n: Net) -> Option<(Value, Vec<bool>)> {
     }
 }
 
-/// `v` がセル `c` の出力をそのまま全部並べたものなら c を返す。
-fn whole_output(v: &Value) -> Option<CellId> {
-    let Net::Cell(c, 0) = v.bit(0) else { return None };
-    v.iter().enumerate().all(|(i, n)| *n == Net::Cell(c, i as u32)).then_some(c)
+/// 連鎖の次の Mux: `f` が Mux `m`（同じ幅）の出力を同じ位置に並べたものなら m を返す。
+/// 定数のビットもよい。そのビットで m の両方の入力が同じ定数なら m の出力もその定数で、`clean` が置き換えただけ
+/// （SV から通すと、どの腕でも 0 の上位のビットがこうなる）。
+fn chain_next(d: &Design, f: &Value) -> Option<CellId> {
+    let m = f.iter().find_map(|n| match *n {
+        Net::Cell(c, _) => Some(c),
+        _ => None,
+    })?;
+    let CellKind::Mux { f: mf, t: mt, .. } = &d.cells[m.index()].kind else { return None };
+    if mf.width() != f.width() {
+        return None;
+    }
+    f.iter().enumerate().all(|(i, n)| {
+        *n == Net::Cell(m, i as u32)
+            || n.as_const().is_some_and(|c| mt.bit(i).as_const() == Some(c) && mf.bit(i).as_const() == Some(c))
+    })
+    .then_some(m)
 }
 
 /// 変えた連鎖の数を返す。
@@ -64,14 +77,15 @@ pub fn parallel_mux(d: &mut Design) -> usize {
             }
             arms.push((*sel, t.clone()));
             members.push(cur);
-            match whole_output(f) {
-                Some(m) if matches!(&d.cells[m.index()].kind, CellKind::Mux { f: f2, .. } if f2.width() == f.width()) => cur = m,
-                _ => break f.clone(),
+            match chain_next(d, f) {
+                Some(m) => cur = m,
+                None => break f.clone(),
             }
         };
         if arms.len() < MIN_ARMS {
             continue;
         }
+        log::debug!("pmux: {} 本の腕の連鎖（幅 {}）を並列の選択にする", arms.len(), default.width());
         used.extend(&members);
         // 既定値が連鎖の途中のセル自身（連鎖に入らなかった Mux）を指すことがある。その Mux は残る
         let w = default.width();
@@ -178,6 +192,41 @@ mod tests {
         for (m, b) in before.iter().enumerate() {
             let ins: Vec<bool> = (0..nin).map(|i| m >> i & 1 == 1).collect();
             assert_eq!(&eval(&d, &ins), b, "入力 {m:#x}");
+        }
+    }
+
+    /// 上位のビットがどの腕でも 0 で、`clean` が外側の Mux の入力を定数 0 に置き換えた連鎖も並列にする。
+    /// `bad` なら内側の 1 つの腕だけ上位のビットを 1 にする（外側の 0 とは違うので、そこで連鎖を切る）。
+    fn const_bits_chain(bad: bool) -> (Design, usize) {
+        let mut d = Design::new("t");
+        let x = d.add_input("x", 3);
+        let v: Vec<Value> = (0..4).map(|i| d.add_input(format!("v{i}"), 2)).collect();
+        let dflt = d.add_input("d", 2);
+        let ext = |v: &Value, top: Net| Value::new(vec![v.bit(0), v.bit(1), top]);
+        let mut acc = ext(&dflt, Net::Zero);
+        for (i, k) in [5u64, 1, 6, 2].into_iter().enumerate() {
+            let sel = d.add_value(CellKind::Eq(x.clone(), Value::from_u64(k, 3))).bit(0);
+            let top = if bad && i == 1 { Net::One } else { Net::Zero };
+            let m = d.add(CellKind::Mux { sel, f: acc.clone(), t: ext(&v[i], top) });
+            acc = Value::new(vec![Net::Cell(m, 0), Net::Cell(m, 1), Net::Zero]);
+        }
+        d.add_output("o", Value::new(vec![acc.bit(0), acc.bit(1)]));
+        let nin: usize = d.ports.iter().filter(|p| p.dir == wir::PortDir::Input).map(|p| p.width).sum();
+        (d, nin)
+    }
+
+    #[test]
+    fn chain_with_const_bits() {
+        for bad in [false, true] {
+            let (mut d, nin) = const_bits_chain(bad);
+            let before: Vec<Vec<bool>> =
+                (0..1u32 << nin).map(|m| eval(&d, &(0..nin).map(|i| m >> i & 1 == 1).collect::<Vec<_>>())).collect();
+            // bad: 外側の 2 つの腕（6・2）は 3 つに満たないので変えない
+            assert_eq!(parallel_mux(&mut d), if bad { 0 } else { 1 }, "bad={bad}");
+            for (m, b) in before.iter().enumerate() {
+                let ins: Vec<bool> = (0..nin).map(|i| m >> i & 1 == 1).collect();
+                assert_eq!(&eval(&d, &ins), b, "bad={bad} 入力 {m:#x}");
+            }
         }
     }
 }
