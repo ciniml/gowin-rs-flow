@@ -239,6 +239,22 @@ fn false_path_froms(cfg: &gowin_front::GowinConfig, dir: &std::path::Path) -> Re
     Ok(res)
 }
 
+/// 合成の前の設計で、`set_false_path -from` の対象に合う名前とビット（[`tag_false_paths`] と同じ合わせ方。合成の
+/// LUT マップの遅延の見積もりで、そこから出る経路を見ないため）。
+fn false_path_names(d: &wir::Design, froms: &[(String, usize, String)]) -> Vec<(String, Option<usize>)> {
+    let mut res = Vec::new();
+    for (_, _, pat) in froms {
+        for (p, bit) in gowin_sta::sdc::vendor_name_patterns(pat) {
+            let found: Vec<_> = d.names.keys().filter(|n| gowin_sta::sdc::glob_match(&p, n)).map(|n| (n.clone(), bit)).collect();
+            if !found.is_empty() {
+                res.extend(found);
+                break;
+            }
+        }
+    }
+    res
+}
+
 /// 合成したネットリスト（Yosys の JSON）で、`set_false_path -from` の対象の FF に属性 FALSE_PATH_FROM を付ける。
 /// パターンは公式ツールの名前なので、ネットの名前（別名をすべて含む）に合わせ、そのネットを Q に出す FF を選ぶ。
 fn tag_false_paths(mapped: &mut serde_json::Value, froms: &[(String, usize, String)]) {
@@ -341,8 +357,9 @@ fn synth_all(
     }
     let family = cfg.family.as_deref().unwrap_or("GW1N-9C");
     let mut opts = gowin_synth::SynthOptions { dsp_mult9_slots: mult9_slots(family), ..Default::default() };
-    // 見積もりの 1 単位の ps。配置配線の結果では GW2A-18 C8 で 41〜47、GW1N-9C C6 で 67〜108 だったので、余裕を見る
-    opts.unit_ps = if family.starts_with("GW2A") { 60.0 } else { 120.0 };
+    // 見積もりの 1 単位の ps。配置配線の結果では GW2A-18 C8 で 41〜47、GW1N-9C C6 で 67〜108、GW5A-25A C1/I0 で 34〜41
+    // （DisplayPort の clock_27・clock_byte）だったので、余裕を見る
+    opts.unit_ps = if family.starts_with("GW2A") || family.starts_with("GW5A") { 60.0 } else { 120.0 };
     let db = gowin_chipdb::find_apycula_dir().and_then(|dir| gowin_chipdb::ChipDb::load(&dir, family)).ok();
     if family.starts_with("GW5A") {
         // GW5A の DSP は乗算だけを MULT12X12・MULTALU27X18 にする（DB のタイルの数だけ。DB が読めなければ推論しない）。
@@ -350,6 +367,8 @@ fn synth_all(
         opts.dsp5a_tiles = db.as_ref().map_or(0, |db| db.dev.dsp5a_tiles());
         opts.dsp = opts.dsp5a_tiles > 0;
         opts.gw5a_ffs = true;
+        // ALU に入る経路は LUT 1 段より遅い（[`gowin_synth::SynthOptions::alu_in_extra`]。1 単位は約 27 ps）
+        opts.alu_in_extra = 10;
     }
     // M タイルのないデバイス（GW1NS-4 など）では SSRAM を推論しない（配置できない）。DB が読めなければ既定のまま
     if let Some(db) = &db
@@ -361,6 +380,7 @@ fn synth_all(
     match goal {
         Goal::Auto => {
             opts.clock_periods = constraints(cfg, dir)?.1;
+            opts.false_path_from = false_path_names(d, &false_path_froms(cfg, dir)?);
             if let Some(p) = default_period {
                 for port in d.ports.iter().filter(|p| p.dir != wir::PortDir::Output && p.width == 1) {
                     opts.clock_periods.entry(port.name.clone()).or_insert(p);
@@ -849,7 +869,8 @@ fn main() -> Result<()> {
             print!("{}", estimate::size_report(&d));
             let sdc = constraints(&cfg, &dir)?.1;
             let (arch, mut dm) = model;
-            print!("{}", estimate::timing_report(&d, &fam, &arch, &mut dm, &sdc, period, paths)?);
+            let froms = false_path_froms(&cfg, &dir)?;
+            print!("{}", estimate::timing_report(&d, &fam, &arch, &mut dm, &sdc, period, paths, &froms)?);
             eprintln!("合成 {t_synth:.1} 秒、全体 {:.1} 秒", t0.elapsed().as_secs_f64());
         }
         Cmd::CheckRoute { netlist, family } => {

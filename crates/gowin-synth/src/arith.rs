@@ -80,6 +80,83 @@ pub fn trim_arith(d: &mut Design) {
     d.map_all_nets(|n| *replace.get(&n).unwrap_or(&n));
 }
 
+/// 値の各ビットを反転する（定数はそのまま反転し、`Not` の出力は `Not` の入力に戻す）。
+fn invert(d: &mut Design, v: &Value) -> Value {
+    Value(v.iter().map(|&n| match n {
+        Net::Zero => Net::One,
+        Net::One => Net::Zero,
+        Net::Cell(c, k) => match &d.cell(c).kind {
+            CellKind::Not(x) => x.bit(k as usize),
+            _ => d.add_value(CellKind::Not(n.into())).bit(0),
+        },
+        Net::Undef => d.add_value(CellKind::Not(n.into())).bit(0),
+    }).collect())
+}
+
+/// 鎖を短くする書き換え（[`share_sub_lt`] より前に行う）。
+///
+/// - `(p + q) + 1`（内側の加算の使い道がこれだけ）は `p - ~q` にする（1 本の鎖。先頭の CIN = 1 を使う）。
+///   FemtoRV の `{1'b1, ~b} + {1'b0, a} + 33'b1` は `{0, a} - {0, b}` になる
+/// - 符号なしの `a < b` で、片方の上位のビットがすべて定数 0 なら、上位は OR の木にして下位だけを比べる:
+///   a の上位が 0 なら `|b_hi | (a_lo < b_lo)`、b の上位が 0 なら `~|a_hi & (a_lo < b_lo)`。
+///   割り算の 1 歩の `divisor <= {31'b0, dividend}`（63 ビット）は 32 ビットの比較になり、同じ値の引き算とまとまる
+pub fn shorten_arith(d: &mut Design) {
+    let refs = crate::mul::ref_counts(d);
+    let mut replace: HashMap<Net, Net> = HashMap::new();
+    let one = |v: &Value| v.width() > 0 && v.bit(0) == Net::One && v.iter().skip(1).all(|n| *n == Net::Zero);
+    for i in 0..d.cells.len() {
+        let id = CellId(i as u32);
+        match d.cells[i].kind.clone() {
+            CellKind::Add(a, b) if one(&a) || one(&b) => {
+                let x = if one(&b) { a } else { b };
+                let Some(Net::Cell(c, _)) = x.iter().next().copied() else { continue };
+                let whole = x.iter().enumerate().all(|(k, n)| *n == Net::Cell(c, k as u32));
+                if !whole || refs.get(&c) != Some(&x.width()) {
+                    continue;
+                }
+                let CellKind::Add(p, q) = d.cell(c).kind.clone() else { continue };
+                if p.width() != x.width() {
+                    continue;
+                }
+                // 定数の多い方を引く側にする（反転が定数で済む）
+                let (p, q) = if q.iter().filter(|n| n.as_const().is_none()).count() > p.iter().filter(|n| n.as_const().is_none()).count() { (q, p) } else { (p, q) };
+                let nq = invert(d, &q);
+                log::debug!("鎖を短くする: (p + q) + 1 → p - ~q（{} ビット、{:?}）", x.width(), d.cells[i].name);
+                let s = d.add_value(CellKind::Sub(p, nq));
+                for k in 0..x.width() {
+                    replace.insert(Net::Cell(id, k as u32), s.bit(k));
+                }
+            }
+            CellKind::Lt { a, b, signed: false } => {
+                let w = a.width();
+                let top0 = |v: &Value| (0..w).rev().take_while(|&k| v.bit(k) == Net::Zero).count();
+                let (za, zb) = (top0(&a), top0(&b));
+                let (z, a_zero) = if za >= zb { (za, true) } else { (zb, false) };
+                // 両方が 0 の上位は比べなくてよい。片方だけ 0 の上位が 2 ビット以上あるときだけ（1 ビットなら鎖のままでよい）
+                let both = za.min(zb);
+                let lo = w - z;
+                if z - both < 2 || lo == 0 {
+                    continue;
+                }
+                log::debug!("鎖を短くする: {w} ビットの比較を {lo} ビットにする（{:?}）", d.cells[i].name);
+                let other = if a_zero { &b } else { &a };
+                let hi = other.slice(lo, w - both - lo);
+                let any = d.add_value(CellKind::ReduceOr(hi)).bit(0);
+                let lt = d.add_value(CellKind::Lt { a: a.slice(0, lo), b: b.slice(0, lo), signed: false }).bit(0);
+                let r = if a_zero {
+                    d.add_value(CellKind::Or(any.into(), lt.into())).bit(0)
+                } else {
+                    let none = d.add_value(CellKind::Not(any.into())).bit(0);
+                    d.add_value(CellKind::And(none.into(), lt.into())).bit(0)
+                };
+                replace.insert(Net::Cell(id, 0), r);
+            }
+            _ => {}
+        }
+    }
+    d.map_all_nets(|n| *replace.get(&n).unwrap_or(&n));
+}
+
 /// 同じ 2 つの値の引き算と大小比較（`a - b`、`a < b` の符号なし・符号付き）を 1 つの引き算にまとめる。
 /// 1 ビット広げた `{0, a} - {0, b}` の最上位が借り（符号なしの `a < b`）、
 /// 符号付きの `a < b` はそれに `a`・`b` の最上位を XOR したもの（最上位が同じなら順序は同じ、違えば逆）。
@@ -325,7 +402,12 @@ mod tests {
         match &d.cell(c).kind {
             CellKind::Input { port } => ins[*port],
             CellKind::Sub(a, b) => val(d, ins, a).wrapping_sub(val(d, ins, b)) & m(a),
+            CellKind::Add(a, b) => val(d, ins, a).wrapping_add(val(d, ins, b)) & m(a),
             CellKind::Xor(a, b) => val(d, ins, a) ^ val(d, ins, b),
+            CellKind::And(a, b) => val(d, ins, a) & val(d, ins, b),
+            CellKind::Or(a, b) => val(d, ins, a) | val(d, ins, b),
+            CellKind::Not(a) => !val(d, ins, a) & m(a),
+            CellKind::ReduceOr(a) => (val(d, ins, a) != 0) as u64,
             CellKind::Lt { a, b, signed } => {
                 let w = a.width();
                 let sx = |x: u64| if *signed && x >> (w - 1) & 1 == 1 { x as i64 - (1 << w) } else { x as i64 };
@@ -333,6 +415,36 @@ mod tests {
             }
             k => panic!("{k:?}"),
         }
+    }
+
+    /// `(p + q) + 1` は 1 本の引き算に、上位が片方 0 の比較は狭い比較になり、値は変わらない
+    #[test]
+    fn shorten_add_one_and_zero_top_lt() {
+        let mut d = Design::new("t");
+        let a = d.add_input("a", 3);
+        let b = d.add_input("b", 3);
+        // {1, ~b} + {0, a} + 1（4 ビット）
+        let nb = d.add_value(CellKind::Not(b.clone()));
+        let p = Value::new(nb.iter().copied().chain([Net::One]).collect());
+        let q = a.resize(4, false);
+        let s = d.add_value(CellKind::Add(p, q));
+        let sum = d.add_value(CellKind::Add(s, Value::new(vec![Net::One, Net::Zero, Net::Zero, Net::Zero])));
+        // {0, 0, 0, a} < {b, a}（6 ビット）と、その逆
+        let wide_a = a.resize(6, false);
+        let ba = Value::new(a.iter().chain(b.iter()).copied().collect());
+        let lt1 = d.add_value(CellKind::Lt { a: wide_a.clone(), b: ba.clone(), signed: false });
+        let lt2 = d.add_value(CellKind::Lt { a: ba, b: wide_a, signed: false });
+        d.add_output("s", sum);
+        d.add_output("l1", lt1);
+        d.add_output("l2", lt2);
+        let eval = |d: &Design| -> Vec<Vec<u64>> {
+            (0..64u64).map(|x| d.outputs.values().map(|o| val(d, &[x & 7, x >> 3], o)).collect()).collect()
+        };
+        let before = eval(&d);
+        shorten_arith(&mut d);
+        assert_eq!(before, eval(&d));
+        assert!(d.cells.iter().filter(|c| matches!(c.kind, CellKind::Sub(..))).count() == 1);
+        assert!(d.cells.iter().any(|c| matches!(&c.kind, CellKind::Lt { a, .. } if a.width() == 3)));
     }
 
     /// 桁上げが決まっている下位の桁は ALU にしない

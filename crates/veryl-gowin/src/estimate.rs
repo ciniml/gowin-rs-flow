@@ -319,6 +319,7 @@ pub fn timing_report(
     clocks: &HashMap<String, i64>,
     default_period: Option<i64>,
     paths: usize,
+    false_from: &[(String, usize, String)],
 ) -> anyhow::Result<String> {
     // LUT の入力は配置配線で入れ替わり、遅い経路の信号は速いピン（I3）に入るので、どの入力もいちばん速いピンの遅延にする
     for (k, ct) in dm.cells.iter_mut() {
@@ -328,7 +329,9 @@ pub fn timing_report(
             ct.comb.iter_mut().for_each(|x| x.2 = min);
         }
     }
-    let json = wir::yosys_json::to_json(d);
+    let mut json = wir::yosys_json::to_json(d);
+    // set_false_path -from の FF から出る経路は見ない（配置配線のあとの STA と同じ）
+    crate::tag_false_paths(&mut json, false_from);
     let mut t = gowin_sta::pnr::load(arch, dm, &json, &|c, p| gowin_route::bel_pin(c, p))?;
     let g = &t.graph;
     let clk_nets: std::collections::HashSet<usize> = g.domains.iter().map(|x| x.net).collect();

@@ -9,7 +9,8 @@
 //! 3. [`mem`]: メモリを BSRAM（SDPB・SP・pROM）、SSRAM（RAM16SDP4）か FF にする
 //! 4. [`mul`]: 乗算を DSP の乗算器（MULT9X9・MULT18X18）か部分積の加算にする
 //!    [`dspreg`]: 乗算器の前後の FF を乗算器の中のレジスタに取り込む
-//! 5. [`arith::trim_arith`] で加減算の下位の、計算のいらないビットを外す
+//! 5. [`arith::shorten_arith`] で `(p + q) + 1` を 1 本の引き算に、上位が片方 0 の比較を狭い比較にする。
+//!    [`arith::trim_arith`] で加減算の下位の、計算のいらないビットを外す
 //!    [`ffopt::const_ffs`] で値の変わらない FF（D が電源投入時の値の定数か自分の Q）を定数にする
 //!    [`ffmap`] で FF を Gowin の DFF 系プリミティブにする（1 ビットずつ）
 //! 6. [`arith`]: 加減算・大小比較を ALU のキャリーチェーンにする（そのあと `const_ffs` をもう一度、`merge_ffs` で同じ FF をまとめる）。
@@ -74,6 +75,12 @@ pub struct SynthOptions {
     ///
     /// 全部のクロックが見積もりで制約に間に合うなら、遅い経路の作り直しをやめ、制約まで遅くしてよいものとして小さくする。
     pub clock_periods: HashMap<String, i64>,
+    /// `set_false_path -from` の FF の出力の名前（`Design::names` のキーと、ビット。None なら全ビット）。LUT マップの遅延の
+    /// 見積もりで、ここから出る経路を見ない（[`lutmap`]）。
+    pub false_path_from: Vec<(String, Option<usize>)>,
+    /// LUT マップの遅延の見積もりで、ALU の I0・I1 から SUM・COUT までに足す遅延（LUT 1 段 = 20 の単位）。GW5A では
+    /// ALU を 1 個通る経路が LUT を 1 段通る経路より 0.28 ns 遅い（GW1N・GW2A では逆に 0.2 ns 速い。STA の遅延の表）。
+    pub alu_in_extra: u32,
     /// 見積もりの時刻の 1 単位（LUT 1 段 = 20）を何 ps と見るか。制約に間に合うかどうかは、余裕を見た値で判断する。
     pub unit_ps: f64,
     /// LUT マップで、制約に余裕のある経路を遅くしてよい（[`synthesize`] が決める）。
@@ -134,6 +141,8 @@ impl Default for SynthOptions {
             sop_rounds: 2,
             delay_weight: 1.0,
             clock_periods: HashMap::new(),
+            false_path_from: Vec::new(),
+            alu_in_extra: 0,
             unit_ps: 100.0,
             relax: false,
             lut_pack_rounds: 4,
@@ -221,6 +230,7 @@ pub fn synthesize(design: &mut Design, opts: &SynthOptions) -> Result<bool, Stri
         }
         wir::clean::clean(design);
     }
+    arith::shorten_arith(design);
     arith::share_sub_lt(design);
     arith::trim_arith(design);
     ffopt::const_ffs(design);

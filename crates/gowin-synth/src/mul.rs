@@ -274,6 +274,43 @@ fn dsp5a_mul(
         let prod = mult27x36_prim(d, &ops, format!("$mul{n}"));
         return Some((0..w).map(|i| prod[i.min(62)]).collect());
     }
+    // 広い方が 36 ビットに収まり、狭い方が 27 ビットを超えるなら、狭い方を 26 ビットずつに分けて MULT27X36 を並べる
+    // （FemtoRV の 33x33: MULTALU27X18 の 4 組を 3 回足すより、MULT27X36 の 2 組を 1 回足す方が ALU が少ない。タイルは同じ）
+    let k36 = (ny - usize::from(sy)).div_ceil(26);
+    if sx_w <= 36 && sy_w > 27 && 2 * k36 <= need && 2 * k36 <= *left {
+        *left -= 2 * k36;
+        let ext = |v: &[Net], s: bool, k: usize| -> Value {
+            Value((0..k).map(|i| if i < v.len() { v[i] } else if s { v[v.len() - 1] } else { Net::Zero }).collect())
+        };
+        let xb = ext(&(0..nx).map(|i| x.bit(i)).collect::<Vec<_>>(), sx, 36);
+        let mut acc: Option<Vec<Net>> = None;
+        for j in 0..k36 {
+            let off = 26 * j;
+            if off >= w {
+                break;
+            }
+            let last = j + 1 == k36;
+            let hi = if last { ny } else { off + 26 };
+            let limb: Vec<Net> = (off..hi).map(|i| y.bit(i)).collect();
+            // 下位の切れ端は符号なし（27 ビットの符号付きの A に 0 を足して入れる）、最上位だけ y の符号に従う
+            let s = sy && last;
+            let ops = Ops5a { a: ext(&limb, s, 27), b: xb.clone(), pre: None };
+            let name = if j == 0 { format!("$mul{n}") } else { format!("$mul{n}_{j}") };
+            let prod = mult27x36_prim(d, &ops, name);
+            let pp: Vec<Net> = (0..w - off).map(|i| prod[i.min(62)]).collect();
+            acc = Some(match acc {
+                None => pp,
+                Some(mut v) => {
+                    let s = d.add_value(CellKind::Add(Value(v[off..].to_vec()), Value(pp)));
+                    for i in off..w {
+                        v[i] = s.bit(i - off);
+                    }
+                    v
+                }
+            });
+        }
+        return acc;
+    }
     if need > *left {
         return None;
     }

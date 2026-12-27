@@ -164,7 +164,14 @@ struct Timing {
     budget: Vec<Option<u32>>,
     /// 調べる用: 終点のセルの名前（ログが debug のときだけ）
     end_names: Vec<String>,
+    /// 到着時刻の下駄（[`FALSE_PATH_OFFSET`]。`set_false_path -from` がなければ 0）。
+    offset: u32,
 }
+
+/// `set_false_path -from` の FF があるときの、ほかの始点の到着時刻の下駄。見ない FF の到着を 0、ほかをこれだけ遅くすると、
+/// 見ない FF だけから届くノードの到着は下駄より小さいまま、ほかの始点から届くノードの到着は下駄 + 本来の値になる
+/// （到着は max と + だけで決まるので）。目標・予算と比べるときは下駄を引く。
+const FALSE_PATH_OFFSET: u32 = 1 << 24;
 
 /// LUT マップの見積もり。
 #[derive(Clone, Copy, Debug)]
@@ -185,6 +192,10 @@ impl Estimate {
     }
 }
 
+
+/// 速さ優先の LUT マップで、間に合うクロックの深さの目標をゆるめる上限（予算に対する割合。配置配線の遅延は見積もりより
+/// 大きくなりうるので、予算いっぱいにはしない）。
+const SLACK_RELAX: f64 = 0.8;
 impl Timing {
     /// AIG だけで見る（外部入力の到着は 0、終点は全部同じクロック）。
     fn plain(g: &Aig, pos: &[Lit]) -> Timing {
@@ -196,6 +207,7 @@ impl Timing {
             clocks: 1,
             budget: vec![None],
             end_names: Vec::new(),
+            offset: 0,
         }
     }
 
@@ -215,6 +227,11 @@ impl Timing {
         // Gate の出力のネットに番号を付け、ほかのセルの出力の到着時刻を決める
         let mut gate_of: HashMap<Net, u32> = HashMap::default();
         let mut source: HashMap<Net, u32> = HashMap::default();
+        let false_from: std::collections::HashSet<Net> = opts.false_path_from.iter()
+            .filter_map(|(name, bit)| d.names.get(name).map(|v| (v, bit)))
+            .flat_map(|(v, bit)| v.iter().enumerate().filter(move |(i, _)| bit.is_none_or(|b| b == *i)).map(|(_, n)| *n))
+            .collect();
+        let offset = if false_from.is_empty() { 0 } else { FALSE_PATH_OFFSET };
         for (i, c) in d.cells.iter().enumerate() {
             let CellKind::Target { prim, params, inputs, outputs } = &c.kind else { continue };
             let comb = comb_dsp(prim, inputs);
@@ -228,15 +245,17 @@ impl Timing {
                         gate_of.insert(net, n);
                     } else {
                         let bsram = ["SP", "SDP", "DP", "pROM"].iter().any(|p| prim.starts_with(p));
-                        let a = if prim.starts_with("DFF") {
-                            delay::FF_Q
+                        let a = if prim.starts_with("DFF") && false_from.contains(&net) {
+                            0
+                        } else if prim.starts_with("DFF") {
+                            offset + delay::FF_Q
                         } else if bsram {
                             let reg = params.iter().any(|(k, v)| k.starts_with("READ_MODE") && *v == Param::Int(1));
-                            if reg { delay::FF_Q } else { delay::BSRAM }
+                            offset + if reg { delay::FF_Q } else { delay::BSRAM }
                         } else if is_dsp(prim) {
-                            delay::DSP_OUT
+                            offset + delay::DSP_OUT
                         } else {
-                            0
+                            offset
                         };
                         source.insert(net, a);
                     }
@@ -276,8 +295,8 @@ impl Timing {
                         let dl = match (ip == "CIN", port == "COUT") {
                             (true, true) => delay::ALU_CIN_COUT,
                             (true, false) => delay::ALU_CIN_SUM,
-                            (false, true) => delay::ALU_I_COUT,
-                            (false, false) => delay::ALU_I_SUM,
+                            (false, true) => delay::ALU_I_COUT + opts.alu_in_extra,
+                            (false, false) => delay::ALU_I_SUM + opts.alu_in_extra,
                         };
                         for n in v.iter() {
                             add(&mut gates, gate_of[&out], *n, dl);
@@ -357,7 +376,7 @@ impl Timing {
                     });
                 gates[o as usize].pi = Some((node, if cout { delay::ALU_TAIL } else { 0 }));
             } else {
-                arrival.push((node, source.get(net).copied().unwrap_or(0)));
+                arrival.push((node, source.get(net).copied().unwrap_or(offset)));
             }
         }
         let pi_gate: HashMap<u32, u32> = gates.iter().enumerate().filter_map(|(i, g)| g.pi.map(|(n, _)| (n, i as u32))).collect();
@@ -367,7 +386,10 @@ impl Timing {
             // 同じ ALU の入力に戻る見かけのループになる。ループの辺だけを見ないで、ほかの経路の遅延は見る
             log::debug!("LUT マップ: ALU・SSRAM を通るループの辺 {cut} 本を遅延の見積もりから外した");
         }
-        Timing { order, gates, arrival, ends, clocks: clock_of.len() + 1, budget, end_names }
+        if offset > 0 {
+            log::debug!("LUT マップ: set_false_path -from の FF の出力 {} 本から出る経路を見ない", false_from.len());
+        }
+        Timing { order, gates, arrival, ends, clocks: clock_of.len() + 1, budget, end_names, offset }
     }
 }
 
@@ -413,7 +435,8 @@ impl Timing {
         let mut po_req = vec![u32::MAX; n];
         let mut gate_req = vec![u32::MAX; self.gates.len()];
         for &(i, c, d) in &self.ends {
-            let q = sub(target[c] * percent / 100, d);
+            let o = self.offset.min(target[c]);
+            let q = sub(o + (target[c] - o) * percent / 100, d);
             for r in [&mut req[i as usize], &mut po_req[i as usize]] {
                 *r = (*r).min(q);
             }
@@ -802,14 +825,16 @@ impl<'a> Mapper<'a> {
 
     fn run(mut self) -> (Mapping, Estimate) {
         self.optimize();
-        let t = self.targets();
+        // 下駄を引いた到着（見ない FF だけから届く終点は 0）
+        let off = self.timing.offset;
+        let t: Vec<u32> = self.targets().into_iter().map(|t| t.saturating_sub(off)).collect();
         // 終点のないクロックと、クロックのない終点（0 番）は見ない
         let met = t.iter().zip(&self.timing.budget).skip(1).all(|(&t, b)| t == 0 || b.is_some_and(|b| t <= b));
         if !self.timing.end_names.is_empty() {
             log::debug!("LUT マップの見積もり: 間に合う {met}、クロックごとの最長 {t:?}、予算 {:?}", self.timing.budget);
             for c in 1..t.len() {
                 let mut w: Vec<(u32, &str)> = self.timing.ends.iter().enumerate().filter(|(_, e)| e.1 == c)
-                    .map(|(i, &(n, _, dl))| (self.depth[n as usize] + self.pass(n as usize, self.wide[n as usize].is_some()) + dl, self.timing.end_names.get(i).map_or("", |s| s.as_str()))).collect();
+                    .map(|(i, &(n, _, dl))| ((self.depth[n as usize] + self.pass(n as usize, self.wide[n as usize].is_some()) + dl).saturating_sub(off), self.timing.end_names.get(i).map_or("", |s| s.as_str()))).collect();
                 w.sort_by(|a, b| b.0.cmp(&a.0));
                 w.dedup_by(|a, b| a.1.split('[').next() == b.1.split('[').next());
                 log::debug!("  クロック {c} の遅い終点: {:?}", &w[..w.len().min(4)]);
@@ -827,7 +852,18 @@ impl<'a> Mapper<'a> {
         if self.opts.relax {
             // 制約に余裕があるクロックは、制約まで遅くしてよい
             for (t, b) in target.iter_mut().zip(&self.timing.budget) {
-                *t = (*t).max(b.unwrap_or(0));
+                *t = (*t).max(self.timing.offset + b.unwrap_or(0));
+            }
+        } else {
+            // 速さ優先（ほかのクロックが間に合わない）でも、深さ優先で予算の SLACK_RELAX 以内に収まるクロックは、そこまで
+            // 遅くしてよい（DisplayPort の clock_27 の CPU・AUX を、間に合わない clock_byte に合わせて速く作っていた）
+            for (t, b) in target.iter_mut().zip(&self.timing.budget) {
+                if let Some(b) = *b {
+                    let lim = self.timing.offset + (b as f64 * SLACK_RELAX) as u32;
+                    if *t <= lim {
+                        *t = lim;
+                    }
+                }
             }
         }
         for _ in 0..self.opts.area_rounds {
@@ -1525,4 +1561,39 @@ fn add_lut(d: &mut Design, tt: u64, ins: &[Net]) -> Net {
     let names = ["I0", "I1", "I2", "I3"];
     let inputs = ins.iter().enumerate().map(|(i, n)| (names[i].to_string(), Value::from(*n))).collect();
     d.add_value(CellKind::Target { prim: format!("LUT{k}"), params, inputs, outputs: vec![("F".into(), 1)] }).bit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `set_false_path -from` の FF から出る経路は、見積もりの最長に入らない
+    #[test]
+    fn false_path_from_is_not_timed() {
+        let mut d = Design::new("t");
+        let clk = d.add_input("clk", 1);
+        let a = d.add_input("a", 16);
+        let dff = |d: &mut Design, x: Net| {
+            let inputs = vec![("D".to_string(), Value::from(x)), ("CLK".into(), clk.clone())];
+            d.add_value(CellKind::Target { prim: "DFF".into(), params: BTreeMap::new(), inputs, outputs: vec![("Q".into(), 1)] }).bit(0)
+        };
+        // 16 ビットの FF f の XOR（LUT 2 段）を g に、入力の a[0] & a[1]（LUT 1 段）を h に
+        let f: Vec<Net> = (0..16).map(|i| dff(&mut d, a.bit(i))).collect();
+        d.names.insert("f".into(), Value::new(f.clone()));
+        let x = d.add_value(CellKind::ReduceXor(Value::new(f))).bit(0);
+        let g = dff(&mut d, x);
+        let y = d.add_value(CellKind::And(Value::from(a.bit(0)), Value::from(a.bit(1)))).bit(0);
+        let h = dff(&mut d, y);
+        d.add_output("g", Value::from(g));
+        d.add_output("h", Value::from(h));
+        let worst = |false_from: Vec<(String, Option<usize>)>| {
+            let mut opts = SynthOptions { false_path_from: false_from, ..Default::default() };
+            opts.clock_periods.insert("clk".into(), 10_000);
+            let p = prepare(&d, &opts, false).expect("LUT にする論理がある");
+            p.map(&d, &opts, &QUICK).est.worst
+        };
+        let (all, cut) = (worst(Vec::new()), worst(vec![("f".into(), None)]));
+        assert!(cut < all, "見ない FF からの経路が最長に入っている: {cut} / {all}");
+        assert!(cut > 0, "入力からの経路まで見なくなった");
+    }
 }
