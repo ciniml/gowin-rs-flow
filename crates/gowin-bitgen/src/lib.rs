@@ -934,6 +934,11 @@ impl Packer<'_> {
             // GW5A 系の PLL。ヒューズはタイルではなく追加スロットにある（`GW5A.common_pll_handler`）
             "PLLA" if self.series == Series::Gw5a => {
                 let av = pll::attrvals_plla(self.db, &c.params)?;
+                if let Some(pi) = c.params.get("GOWIN_CLKIN_IO").and_then(|io| self.db.dev.plla_pin_input(io)) {
+                    for &(x, y, r, col) in pi.fuses {
+                        self.fuses.set(self.db, x as usize, y as usize, [(r, col)]);
+                    }
+                }
                 let idx = *self
                     .db
                     .dev

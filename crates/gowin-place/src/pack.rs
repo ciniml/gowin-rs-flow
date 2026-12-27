@@ -322,16 +322,52 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
             plla_at.insert(c, i);
         }
     }
-    let mut plla_sites =
-        (0..dev.plla.len()).filter(|&i| !dev.disabled_pll.contains(&(dev.plla[i].row, dev.plla[i].col)) && !plla_at.values().any(|&j| j == i));
+    // CLKIN がピンから直接来ていて、そのピンが PLLA の専用の入力なら、INS_LOC がなければその PLLA に置く
+    let (drv, _) = d.net_users();
+    let pin_input = |d: &Design, c: CellId| -> Option<(String, gowin_chipdb::PllaPinInput)> {
+        let (b, port) = drv[d.cells[c].port("CLKIN")?].clone()?;
+        let cell = &d.cells[b];
+        if cell.typ != "IBUF" || port != "O" {
+            return None;
+        }
+        let (x, y, bel) = cell.bel.clone()?;
+        let idx = bel.strip_prefix("IOB")?;
+        let io = dev.io_cfg.iter().find(|n| dev.io_loc_to_xy(n).is_ok_and(|(ix, iy, ii)| (ix, iy) == (x, y) && ii == idx))?;
+        Some((io.clone(), dev.plla_pin_input(io)?))
+    };
+    let usable = |i: usize| !dev.disabled_pll.contains(&(dev.plla[i].row, dev.plla[i].col));
+    for &c in &pllas {
+        if plla_at.contains_key(&c) {
+            continue;
+        }
+        let Some((_, pi)) = pin_input(d, c) else { continue };
+        if let Some(i) = (0..dev.plla.len()).find(|&i| (dev.plla[i].row, dev.plla[i].col) == pi.site)
+            && usable(i)
+            && !plla_at.values().any(|&j| j == i)
+        {
+            plla_at.insert(c, i);
+        }
+    }
+    let taken: Vec<usize> = plla_at.values().copied().collect();
+    let mut plla_sites = (0..dev.plla.len()).filter(|&i| usable(i) && !taken.contains(&i));
     for &c in &pllas {
         let i = match plla_at.get(&c) {
             Some(&i) => i,
             None => plla_sites.next().ok_or_else(|| anyhow!("PLLA が足りない（{} 個）", dev.plla.len()))?,
         };
         let p = &dev.plla[i];
+        // 専用の入力: CLKIN を配線しないポート CLKIN_PAD に付け替え、bitgen が A_CLKIN_SEL と追加のヒューズを書く
+        if let Some((io, pi)) = pin_input(d, c)
+            && pi.site == (p.row, p.col)
+            && let Some(n) = d.cells[c].port("CLKIN")
+        {
+            log::info!("PLLA {} の CLKIN はピン {io} からの専用の入力（CLKIN{}）", d.cells[c].name, pi.clkin_sel);
+            d.cells[c].ports.retain(|q| q.name != "CLKIN");
+            d.connect(c, "CLKIN_PAD", Dir::In, n);
+            d.cells[c].params.insert("GOWIN_CLKIN_IO".into(), json!(io));
+        }
         for (pin, _) in &p.inputs {
-            if d.cells[c].port(pin).is_none() {
+            if d.cells[c].port(pin).is_none() && !(pin == "CLKIN" && d.cells[c].port("CLKIN_PAD").is_some()) {
                 d.connect(c, pin, Dir::In, gnd);
             }
         }

@@ -231,7 +231,7 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
             };
             for (port, mul, div) in plla_ratios(&c["parameters"]) {
                 if let Some(o) = find(&port) {
-                    derived.insert(o, Derived { clkin: find("CLKIN"), fclkin_mhz, mul, div });
+                    derived.insert(o, Derived { clkin: find("CLKIN").or_else(|| find("CLKIN_PAD")), fclkin_mhz, mul, div });
                 }
             }
         }

@@ -367,6 +367,16 @@ impl Device {
         })
     }
 
+    /// GW5A 系の PLLA の専用のクロック入力: IO の位置名から、その IO をつなげる PLLA の場所 (row, col) と、
+    /// `A_CLKIN_SEL` の番号（CLKIN0 は一般の配線）、追加で立てるヒューズ (x, y, 行, 列)。
+    pub fn plla_pin_input(&self, io: &str) -> Option<PllaPinInput> {
+        let table: &[(&str, (u32, u32), u8, &'static [(u32, u32, u16, u16)])] = match self.family.as_str() {
+            "GW5A-25A" => GW5A25_PLLA_PIN_INPUTS,
+            _ => &[],
+        };
+        table.iter().find(|e| e.0 == io).map(|&(_, site, clkin_sel, fuses)| PllaPinInput { site, clkin_sel, fuses })
+    }
+
     /// `IOT2A` → (x, y, "A")。
     pub fn io_loc_to_xy(&self, loc: &str) -> Result<(usize, usize, String)> {
         let b = loc.as_bytes();
@@ -543,3 +553,43 @@ impl ChipDb {
         Ok(table_fuses(av, t.iter().map(|(k, f)| (k.as_slice(), f.as_slice()))))
     }
 }
+
+/// [`Device::plla_pin_input`] の結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PllaPinInput {
+    /// PLLA の場所 (row, col)。
+    pub site: (u32, u32),
+    /// `A_CLKIN_SEL` の番号（`CLKIN{n}`）。
+    pub clkin_sel: u8,
+    /// 追加で立てるヒューズ (x, y, 行, 列)。
+    pub fuses: &'static [(u32, u32, u16, u16)],
+}
+
+/// GW5A-25A の PLLA の専用のクロック入力。Gowin の公式ツールで、ピン → PLLA → FF の回路を PLLA の場所を INS_LOC で決めて
+/// 作り、同じピンを普通の入力にした回路・別のピンから同じ PLLA に入れた回路と比べたもの（MBGA121N と UBGA324）。
+/// ピンの機能名 `xPLLn_T_INm`・`LPLL1_C_IN1` の IO は配線のヒューズを使わず、`A_CLKIN_SEL` だけが変わる。
+/// IOB12A（`LPLL1_C_IN1` の対の T 側）は HCLK を通る: HCLK_GCLK11 → HCLK_UNK344 → HCLK_UNK306 と、
+/// HCLK の機能 PLL0CLK_3（X27Y36 の (30,24)）を立てて CLKIN1。
+const GW5A25_PLLA_PIN_INPUTS: &[(&str, (u32, u32), u8, &[(u32, u32, u16, u16)])] = &[
+    // LPLL1（左下、スロット 6）
+    ("IOL14A", (27, 0), 4, &[]),
+    ("IOB12B", (27, 0), 6, &[]),
+    ("IOB12A", (27, 0), 1, &[(27, 36, 30, 105), (27, 36, 30, 22), (27, 36, 30, 24)]),
+    // LPLL0（左上、スロット 5）
+    ("IOT1A", (0, 0), 2, &[]),
+    ("IOL5A", (0, 0), 3, &[]),
+    ("IOL3A", (0, 0), 4, &[]),
+    // TPLL（上、スロット 4）
+    ("IOT61A", (0, 45), 2, &[]),
+    ("IOT56A", (0, 45), 3, &[]),
+    ("IOT58A", (0, 45), 4, &[]),
+    // BPLL（下、スロット 8）
+    ("IOB89A", (36, 45), 2, &[]),
+    ("IOB33A", (36, 45), 4, &[]),
+    // RPLL0（右上、スロット 3）
+    ("IOT63A", (0, 91), 3, &[]),
+    ("IOT91A", (0, 91), 4, &[]),
+    // RPLL1（右下、スロット 2）
+    ("IOR31A", (27, 91), 3, &[]),
+    ("IOR33A", (27, 91), 4, &[]),
+];

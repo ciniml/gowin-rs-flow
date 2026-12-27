@@ -317,6 +317,12 @@ pub fn attrvals_plla(db: &ChipDb, parms: &BTreeMap<String, String>) -> Result<Ha
         set("A_LPF_RES_SEL", V::S(&format!("R{r}")))?;
     }
     set("FLDCOUNT", V::N(fclkin_idx))?;
+    // ピンからの専用の入力（パッキングで決めた IO の位置名）なら、その入力の番号
+    let clkin_sel = match parms.get("GOWIN_CLKIN_IO") {
+        Some(io) => db.dev.plla_pin_input(io).ok_or_else(|| anyhow!("{io} は PLLA の専用の入力でない"))?.clkin_sel,
+        None => 0,
+    };
+    set("A_CLKIN_SEL", V::S(&format!("CLKIN{clkin_sel}")))?;
     set("A_RESET_I_EN", V::S(get("RESET_I_EN", "FALSE")))?;
     set("A_RESET_O_EN", V::S(get("RESET_O_EN", "FALSE")))?;
     for (a, v) in [
@@ -327,7 +333,6 @@ pub fn attrvals_plla(db: &ChipDb, parms: &BTreeMap<String, String>) -> Result<Ha
         ("FLOCK", V::S("ENABLE")),
         ("FLTOP", V::S("ENABLE")),
         ("A_GMC_SEL", V::N(15)),
-        ("A_CLKIN_SEL", V::S("CLKIN0")),
         ("A_VR_EN", V::S("DISABLE")),
         ("A_SSC_EN", V::S("FALSE")),
         ("A_CLKFBOUT_PE_COARSE", V::N(0)),

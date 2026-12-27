@@ -75,6 +75,8 @@ pub fn bel_pin<'a>(cell_type: &str, port: &'a str) -> Option<&'a str> {
         // ピン名はポート名と同じ（tck_o など。パッドのポートと pause_dr_o はワイヤがないので BEL のピンにない）
         "GW_JTAG" => Some(p),
         // ピン名はポート名と同じ（バスは nextpnr と同じく FBDSEL0 のように番号を付けたもの）
+        // PLLA の CLKIN_PAD: ピンからの専用の入力（パッキングで CLKIN から付け替えたもの）。配線しない
+        "PLLA" if p == "CLKIN_PAD" => None,
         "rPLL" | "PLLA" => Some(p),
         // GW5A 系の内蔵発振器
         "OSCA" => same(&["OSCOUT", "OSCEN"]),

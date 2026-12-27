@@ -72,3 +72,25 @@ fn gw5at60_nodes() {
     eprintln!("ノード {}、出元がない {missing}、分かれている {split}、ほかとつながる {merged}", text.lines().count());
     assert_eq!((split, merged), (0, 0));
 }
+
+/// GW5A-25A の PLLA の専用のクロック入力の表: IO の位置名と PLLA の場所が DB にあるもの。
+#[test]
+fn gw5a25_plla_pin_inputs() {
+    let Ok(dir) = find_apycula_dir() else {
+        eprintln!("Apicula が無いので省略");
+        return;
+    };
+    let db = ChipDb::load(&dir, "GW5A-25A").unwrap();
+    let d = &db.dev;
+    let mut n = 0;
+    for io in &d.io_cfg {
+        let Some(pi) = d.plla_pin_input(io) else { continue };
+        assert!(d.io_loc_to_xy(io).is_ok(), "{io}");
+        assert!(d.plla.iter().any(|p| (p.row, p.col) == pi.site), "{io} → {:?}", pi.site);
+        assert!(pi.clkin_sel >= 1 && pi.clkin_sel <= 6, "{io}");
+        n += 1;
+    }
+    assert_eq!(n, 15);
+    assert_eq!(d.plla_pin_input("IOB12A").unwrap().clkin_sel, 1);
+    assert!(d.plla_pin_input("IOB24A").is_none());
+}
