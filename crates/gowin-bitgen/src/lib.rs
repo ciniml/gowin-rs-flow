@@ -495,6 +495,8 @@ struct Packer<'a> {
     hclk_pair_ios: HashSet<(usize, usize)>,
     /// HCLK の MUX のうち、同じノードのヒューズが複数のタイルに分かれているもの: (row, col, 行き先) → 他のタイル (row, col)。
     hclk_twins: HashMap<(u32, u32, String), Vec<(u32, u32)>>,
+    /// PLLA の専用の入力のうち HCLK を通るもの（IOB12A）の IO の位置。配線には出てこないが、HCLK の GCLK を通る IBUF と同じ扱いにする。
+    plla_hclk_ios: HashSet<(usize, usize)>,
     db: &'a ChipDb,
     locked: &'static [i64],
     shared_vccio: &'static [&'static [i64]],
@@ -537,6 +539,14 @@ pub fn pack(db: &ChipDb, pnr: &PnrNetlist) -> Result<Fuses> {
         hclk_pair_ios: HashSet::new(),
         // GW1N・GW2A の HCLK は表の作り方が違い、確かめていないので GW5A 系だけ
         hclk_twins: if series == Series::Gw5a { hclk_twins(db) } else { HashMap::new() },
+        plla_hclk_ios: pnr
+            .cells
+            .iter()
+            .filter(|c| c.typ == "PLLA")
+            .filter_map(|c| c.params.get("GOWIN_CLKIN_IO"))
+            .filter(|io| db.dev.plla_pin_input(io).is_some_and(|pi| !pi.fuses.is_empty()))
+            .filter_map(|io| db.dev.io_loc_to_xy(io).ok().map(|(x, y, _)| (x, y)))
+            .collect(),
         db,
         locked: locked_3v3_banks(&pnr.partno),
         shared_vccio: shared_vccio_banks(&pnr.partno),
@@ -1103,7 +1113,7 @@ impl Packer<'_> {
             hclk: false,
         };
         let mut bel = bel;
-        if self.db.dev.family == "GW5A-25A" && c.typ == "IBUF" && c.o_via_hclk_gclk
+        if self.db.dev.family == "GW5A-25A" && c.typ == "IBUF" && (c.o_via_hclk_gclk || self.plla_hclk_ios.contains(&(c.x, c.y)))
             && let Some(&(_, pair)) = GW5A_25A_HCLK_IO_PAIRS.iter().find(|(io, _)| *io == (c.x, c.y))
         {
             bel.hclk = true;
