@@ -76,6 +76,16 @@ impl Default for Env {
 
 /// 展開するループの回数の上限。
 const MAX_ITER: usize = 1 << 20;
+/// 回数が実行時に決まるループを展開する回数の上限。
+const MAX_DYN_ITER: usize = 1024;
+
+/// ループを続ける条件。
+enum LoopCond<'a> {
+    Always,
+    While(&'a Expr),
+    /// repeat の回数と、符号つきか。
+    Times(Bits, bool),
+}
 
 /// 同じ場所を指す式か（名前と定数の添字だけ）。
 fn same_place(a: &Expr, b: &Expr) -> bool {
@@ -116,6 +126,9 @@ impl<'a> Elab<'a> {
             (AK::Ff, None | Some(None)) => bail!("always_ff にクロックがない"),
             (_, Some(None)) => self.comb(s, body),
             (_, Some(Some(v))) => {
+                if v.iter().any(|e| e.edge.is_none() && e.iff.is_some()) {
+                    bail!("エッジのないイベントの iff は使えない");
+                }
                 if v.iter().all(|e| e.edge.is_none()) && k != AK::Ff {
                     return self.comb(s, body);
                 }
@@ -159,13 +172,14 @@ impl<'a> Elab<'a> {
             ev.iter().partition(|e| {
                 let mut hit = false;
                 visit_stmt(body, &mut |x| hit |= same_place(x, &e.e));
-                !hit
+                !hit || e.iff.is_some()
             })
         };
         let ([clk], [] | [_]) = (&clk[..], &rst[..]) else {
             bail!("クロックと非同期リセットが見分けられない（クロック 1 本と、本体で調べる非同期リセット 1 本までに対応）");
         };
         let posedge = clk.edge == Some(true);
+        let iff = clk.iff.as_ref();
         let clk = self.eval(s, &clk.e, &mut Env::default())?.v[0];
         let rst = match rst.first() {
             None => None,
@@ -177,7 +191,16 @@ impl<'a> Elab<'a> {
                 e.subst.insert(n, Net::from_bool(l));
             }
             let mut env = Env { mode: Mode::Ff, ..Env::default() };
-            let r = e.exec(s, body, &mut env);
+            // `posedge clk iff c` は、c のときだけクロックが来たのと同じ（非同期リセットの間は関係ない）
+            let r = match iff {
+                Some(c) if rst.is_none_or(|r| level != Some(r.1)) => e.cond(s, c, &mut env).and_then(|c| {
+                    let keep = env.clone();
+                    e.exec(s, body, &mut env)?;
+                    env = e.merge(c, keep, std::mem::take(&mut env));
+                    Ok(())
+                }),
+                _ => e.exec(s, body, &mut env),
+            };
             e.subst.clear();
             r?;
             Ok(env)
@@ -320,7 +343,7 @@ impl<'a> Elab<'a> {
     }
 
     fn block(&mut self, s: ScopeId, v: &'a [Stmt], env: &mut Env) -> Result<()> {
-        if !v.iter().any(|x| matches!(x.k, SK::Var(..) | SK::Param(_) | SK::Typedef(..))) {
+        if !v.iter().any(|x| matches!(x.k, SK::Var(..) | SK::Param(_) | SK::Typedef(..) | SK::Let(_))) {
             for x in v {
                 self.exec(s, x, env)?;
             }
@@ -394,6 +417,10 @@ impl<'a> Elab<'a> {
                 let t = self.dims(s, t, &d.dims, env)?;
                 self.scopes[s].syms.insert(d.name.clone(), Sym::Type(t));
             }
+            SK::Let(f) => {
+                self.lets = true;
+                self.scopes[s].syms.insert(f.name.clone(), Sym::Func(f, s));
+            }
             SK::If(c, t, e) => {
                 let c = self.cond(s, c, env)?;
                 if c.is_const() {
@@ -430,19 +457,16 @@ impl<'a> Elab<'a> {
                     },
                     _ => None,
                 };
-                self.run_loop(c, cond.as_ref(), false, body, step, var, env)?;
+                self.run_loop(c, cond.as_ref().map_or(LoopCond::Always, LoopCond::While), false, body, step, var, env)?;
                 self.drop_locals(first, env);
             }
-            SK::While(c, b) => self.run_loop(s, Some(c), false, b, &[], None, env)?,
-            SK::DoWhile(b, c) => self.run_loop(s, Some(c), true, b, &[], None, env)?,
+            SK::While(c, b) => self.run_loop(s, LoopCond::While(c), false, b, &[], None, env)?,
+            SK::DoWhile(b, c) => self.run_loop(s, LoopCond::While(c), true, b, &[], None, env)?,
             SK::Repeat(n, b) => {
-                let n = self.cint_env(s, n, env)?;
-                let outer = std::mem::replace(&mut env.brk, Net::Zero);
-                for _ in 0..n.max(0) {
-                    self.exec(s, b, env)?;
-                    env.cont = Net::Zero;
-                }
-                env.brk = outer;
+                let n = self.eval(s, n, env)?;
+                let sg = n.ty.signed();
+                let w = n.v.len().max(32) + 1;
+                self.run_loop(s, LoopCond::Times(resize(n.v, w, sg), sg), false, b, &[], None, env)?;
             }
             SK::Foreach(a, vars, b) => {
                 let t = self.tyof(s, a, env)?;
@@ -516,33 +540,50 @@ impl<'a> Elab<'a> {
         Ok(())
     }
 
+    /// ループを展開する。続ける条件が実行時に決まる回は、続けないときの状態を取っておき、最後に選ぶ（続けた側ではループの変数が
+    /// 定数のままなので、条件はいずれ定数になる）。
     #[allow(clippy::too_many_arguments)]
     fn run_loop(
         &mut self,
         s: ScopeId,
-        cond: Option<&'a Expr>,
+        cond: LoopCond<'a>,
         body_first: bool,
         body: &'a Stmt,
         step: &'a [Stmt],
         var: Option<SigId>,
         env: &mut Env,
     ) -> Result<()> {
+        let pos = self.pos;
         let outer = std::mem::replace(&mut env.brk, Net::Zero);
         let mut left: Option<Cv> = None;
+        // (続ける条件, 続けないときの状態)
+        let mut exits: Vec<(Net, Env)> = Vec::new();
         for n in 0.. {
             if n > MAX_ITER {
                 bail!("ループが終わらない（{MAX_ITER} 回を超えた）");
             }
-            if (env.ret, env.brk) == (Net::One, env.brk) || env.brk == Net::One {
+            if env.ret == Net::One || env.brk == Net::One {
                 break;
             }
-            if let (Some(c), true) = (cond, !body_first || n > 0) {
-                let v = self.cond(s, c, env)?;
+            if !body_first || n > 0 {
+                let v = match &cond {
+                    LoopCond::Always => Net::One,
+                    LoopCond::While(c) => self.cond(s, c, env)?,
+                    LoopCond::Times(t, signed) => {
+                        let k: Bits = (0..t.len()).map(|i| Net::from_bool(i < 63 && n >> i & 1 == 1)).collect();
+                        self.b.lt(&k, t, *signed)
+                    }
+                };
                 match v {
                     Net::One => {}
                     Net::Cell(..) => {
-                        self.pos = c.pos;
-                        bail!("ループの条件が定数にならない（展開する回数が決まらない）");
+                        if exits.len() >= MAX_DYN_ITER {
+                            self.pos = pos;
+                            bail!("ループの回数の上限が決まらない（回数が実行時に決まるループは {MAX_DYN_ITER} 回まで展開する）");
+                        }
+                        let mut e = env.clone();
+                        self.leave(var, &left, &mut e);
+                        exits.push((v, e));
                     }
                     _ => break,
                 }
@@ -569,14 +610,23 @@ impl<'a> Elab<'a> {
                 self.stmt(s, x, env)?;
             }
         }
+        self.leave(var, &left, env);
+        for (go, e) in exits.into_iter().rev() {
+            let on = std::mem::take(env);
+            *env = self.merge(go, e, on);
+        }
+        env.brk = outer;
+        Ok(())
+    }
+
+    /// break で抜けていたら、ループの変数を抜けたときの値にする。
+    fn leave(&mut self, var: Option<SigId>, left: &Option<Cv>, env: &mut Env) {
         if let (Some(id), Some(l)) = (var, left)
             && let Some(c) = env.cur.get(&id).cloned()
         {
             let v = self.b.mux(env.brk, &c.v, &l.v);
             env.cur.insert(id, Cv { v: Rc::new(v), ..c });
         }
-        env.brk = outer;
-        Ok(())
     }
 
     fn foreach(&mut self, s: ScopeId, t: &Ty, vars: &'a [Option<Name>], b: &'a Stmt, env: &mut Env) -> Result<()> {
@@ -814,6 +864,10 @@ impl<'a> Elab<'a> {
             _ => None,
         };
         let Some(Sym::Func(f, fs)) = sym else { bail!("関数の定義がない") };
+        if f.is_let {
+            let (c, e) = self.let_scope(s, f, fs, a, env)?;
+            return Ok(Some(self.eval(c, e, env)?));
+        }
         if self.depth > 400 {
             bail!("関数 {} の呼び出しが深すぎる（終わらない再帰）", f.name);
         }
@@ -879,6 +933,56 @@ impl<'a> Elab<'a> {
         self.drop_locals(first, env);
         self.depth -= 1;
         Ok(val)
+    }
+
+    /// `let` の呼び出しなら、引数を値に結び付けたスコープと本体の式を返す。本体は書いた場所の文脈の幅で計算する。
+    /// 引数のない `let` は括弧を省ける。
+    pub fn let_call(&mut self, s: ScopeId, e: &'a Expr, env: &mut Env) -> Result<Option<(ScopeId, &'a Expr)>> {
+        let (f, a): (&'a Expr, &'a [Arg]) = match &e.k {
+            _ if !self.lets => return Ok(None),
+            EK::Call(f, a) => (f, a),
+            EK::Id(_) | EK::Scoped(..) => (e, &[]),
+            _ => return Ok(None),
+        };
+        let sym = match &f.k {
+            // 関数の中では、同じ名前の戻り値の変数を読む
+            EK::Id(n) if matches!(e.k, EK::Id(_)) => self.lookup(s, n),
+            EK::Id(n) => self.lookup_func(s, n),
+            EK::Scoped(..) => self.sym(s, f)?,
+            _ => None,
+        };
+        match sym {
+            Some(Sym::Func(f, fs)) if f.is_let => self.let_scope(s, f, fs, a, env).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn let_scope(&mut self, s: ScopeId, f: &'a Func, fs: ScopeId, a: &'a [Arg], env: &mut Env) -> Result<(ScopeId, &'a Expr)> {
+        let [Stmt { k: SK::Return(Some(body)), .. }] = &f.body[..] else { unreachable!() };
+        if a.len() > f.args.len() {
+            bail!("let {} の引数が多い", f.name);
+        }
+        if let Some(n) = a.iter().filter_map(|x| x.name.as_ref()).find(|n| !f.args.iter().any(|p| p.d.name == **n)) {
+            bail!("let {} に引数 {n} がない", f.name);
+        }
+        let c = self.scope(Some(fs), String::new(), false);
+        for (i, p) in f.args.iter().enumerate() {
+            let arg = a.iter().enumerate().find(|(k, x)| x.name.as_ref().map_or(*k == i, |n| *n == p.d.name)).and_then(|x| x.1.e.as_ref());
+            let (at, e) = match (arg, &p.d.init) {
+                (Some(e), _) => (s, e),
+                (None, Some(e)) => (fs, e),
+                _ => bail!("let {} の引数 {} がない", f.name, p.d.name),
+            };
+            let v = if matches!(p.ty.k, DK::Implicit) && p.ty.packed.is_empty() && p.ty.signed.is_none() && p.d.dims.is_empty() {
+                self.eval(at, e, env)?
+            } else {
+                let t = self.ty_env(fs, &p.ty, env)?;
+                let t = self.dims(fs, t, &p.d.dims, env)?;
+                self.eval_as(at, e, &t, env)?
+            };
+            self.scopes[c].syms.insert(p.d.name.clone(), Sym::Val(Rc::new(v)));
+        }
+        Ok((c, body))
     }
 
     // ---- システムタスク ----
@@ -975,7 +1079,7 @@ fn mem_words(text: &str, digit: usize, start: i64) -> Result<Vec<(i64, Bits)>> {
 pub fn visit_stmt<'a>(st: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
     let decls = |ds: &'a [Decl], f: &mut dyn FnMut(&'a Expr)| ds.iter().filter_map(|d| d.init.as_ref()).for_each(|e| visit(e, f));
     match &st.k {
-        SK::Null | SK::Break | SK::Continue | SK::Typedef(..) | SK::Unsupported(_) => {}
+        SK::Null | SK::Break | SK::Continue | SK::Typedef(..) | SK::Let(_) | SK::Unsupported(_) => {}
         SK::Block(_, v) => v.iter().for_each(|x| visit_stmt(x, f)),
         SK::Var(_, ds, _) => decls(ds, f),
         SK::Param(p) => decls(std::slice::from_ref(&p.d), f),
@@ -1014,7 +1118,10 @@ pub fn visit_stmt<'a>(st: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
         SK::Inc(e, _) | SK::Call(e) => visit(e, f),
         SK::Return(e) => e.iter().for_each(|e| visit(e, f)),
         SK::Event(ev, b) => {
-            ev.iter().flatten().for_each(|e| visit(&e.e, f));
+            ev.iter().flatten().for_each(|e| {
+                visit(&e.e, f);
+                e.iff.iter().for_each(|c| visit(c, f));
+            });
             visit_stmt(b, f);
         }
     }

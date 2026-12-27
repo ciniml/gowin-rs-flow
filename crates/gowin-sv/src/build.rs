@@ -246,9 +246,19 @@ impl Build {
             }
             return Net::Zero;
         }
-        // 符号なしで 0 と比べるもの（x < 0 は偽）
-        if !signed && consts(b).is_some_and(|b| !b.contains(&true)) {
-            return Net::Zero;
+        // 分からないビットがあっても、とりうる範囲で決まるもの（`x < 0`、`8 < {29'b0, i}` など）
+        let bound = |v: &[Net], high: bool| -> Bits {
+            // 符号と、符号拡張で並んだ同じビットは、1 のときに小さい
+            let sign = v[v.len() - 1];
+            v.iter().map(|n| if n.as_const().is_some() { *n } else { Net::from_bool(high != (signed && *n == sign)) }).collect()
+        };
+        if !a.is_empty() {
+            if self.lt(&bound(a, true), &bound(b, false), signed) == Net::One {
+                return Net::One;
+            }
+            if self.lt(&bound(a, false), &bound(b, true), signed) == Net::Zero {
+                return Net::Zero;
+            }
         }
         self.add(CellKind::Lt { a: Value(a.to_vec()), b: Value(b.to_vec()), signed })[0]
     }

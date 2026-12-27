@@ -203,6 +203,8 @@ pub struct Func {
     pub ret: DataType,
     pub args: Vec<Port>,
     pub body: Vec<Stmt>,
+    /// `let`。本体は `return 式` だけで、型の書いていない引数は渡した値の型になる。
+    pub is_let: bool,
     pub pos: Pos,
 }
 
@@ -274,6 +276,8 @@ pub struct Ev {
     /// Some(true): posedge、Some(false): negedge。
     pub edge: Option<bool>,
     pub e: Expr,
+    /// `iff 式`: 式が真のときだけ起きる。
+    pub iff: Option<Expr>,
 }
 
 #[derive(Debug)]
@@ -284,6 +288,7 @@ pub enum SK {
     Var(DataType, Vec<Decl>, bool),
     Param(ParamDecl),
     Typedef(DataType, Decl),
+    Let(Func),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     /// uniq: unique か priority（どれかの腕が必ず選ばれる）。
     Case { kind: CK, uniq: bool, e: Expr, arms: Vec<(Vec<Item2>, Stmt)>, default: Option<Box<Stmt>> },

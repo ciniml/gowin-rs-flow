@@ -635,7 +635,10 @@ impl Parser {
                     self.skip_semi()?;
                     Ok(vec![])
                 }
-                "let" => self.err("let は使えない"),
+                "let" => {
+                    let f = self.let_decl()?;
+                    one(IK::Func(f))
+                }
                 "input" | "output" | "inout" => {
                     self.i += 1;
                     let dir = match k {
@@ -1050,7 +1053,25 @@ impl Parser {
             body.push(self.stmt()?);
         }
         self.end_label();
-        Ok(Func { name, ret, args, body, pos })
+        Ok(Func { name, ret, args, body, is_let: false, pos })
+    }
+
+    /// `let 名前(引数, …) = 式;`
+    fn let_decl(&mut self) -> R<Func> {
+        self.i += 1;
+        let pos = self.pos();
+        let name = self.ident()?;
+        let args = if self.eat("(") { self.port_list_fn()? } else { vec![] };
+        self.need("=")?;
+        let e = self.expr()?;
+        self.need(";")?;
+        let mut own = false;
+        crate::process::visit(&e, &mut |x| own |= matches!(&x.k, EK::Id(n) if *n == name));
+        if own {
+            return Err((pos, format!("let {name} が自分を使っている")));
+        }
+        let ret = DataType { k: DK::Implicit, packed: vec![], signed: None, pos };
+        Ok(Func { name, ret, args, body: vec![Stmt { k: SK::Return(Some(e)), pos }], is_let: true, pos })
     }
 
     fn port_list_fn(&mut self) -> R<Vec<Port>> {
@@ -1313,6 +1334,10 @@ impl Parser {
                     Some(Item { k: IK::Typedef(t, d), .. }) => st(SK::Typedef(t, d)),
                     _ => st(SK::Null),
                 },
+                "let" => {
+                    let f = self.let_decl()?;
+                    st(SK::Let(f))
+                }
                 "import" => self.err("手続きの中の import は使えない"),
                 "automatic" | "static" | "var" | "const" => {
                     let mut auto = false;
@@ -1396,7 +1421,7 @@ impl Parser {
         }
         if !self.eat("(") {
             let e = self.postfix()?;
-            return Ok(Some(vec![Ev { edge: None, e }]));
+            return Ok(Some(vec![Ev { edge: None, e, iff: None }]));
         }
         if self.eat("*") {
             self.need(")")?;
@@ -1412,10 +1437,8 @@ impl Parser {
                 None
             };
             let e = self.expr()?;
-            if self.eat_kw("iff") {
-                return self.err("イベントの iff は使えない");
-            }
-            v.push(Ev { edge, e });
+            let iff = if self.eat_kw("iff") { Some(self.expr()?) } else { None };
+            v.push(Ev { edge, e, iff });
             if !self.eat(",") && !self.eat_kw("or") {
                 break;
             }

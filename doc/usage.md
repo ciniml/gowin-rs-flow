@@ -51,7 +51,7 @@ Gowin EDA, the macro `SYNTHESIS` is not defined, and an identifier may be used b
 
 The front end reads the synthesizable part of the language: parameters (also `parameter type`), `generate`, packages,
 interfaces (modport directions are not checked), packed and unpacked structs, unions and arrays, enums, functions and
-tasks (also recursive ones), assignment patterns, streaming operators, loops whose number of iterations is constant,
+tasks (also recursive ones), assignment patterns, streaming operators, `let`, `iff` on a clock edge, loops,
 `defparam`, and `initial` for the initial values. Classes and events inside a procedure are errors. Delays,
 assertions, `$display` and code between `// synthesis translate_off` and `translate_on` are ignored.
 

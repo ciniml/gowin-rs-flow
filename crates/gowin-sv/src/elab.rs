@@ -161,6 +161,8 @@ pub struct Elab<'a> {
     /// 仮配線（あとで駆動を入れる）。
     bufs: Vec<(CellId, u32, usize)>,
     pub depth: usize,
+    /// `let` の宣言があるか。
+    pub lets: bool,
     pub next_wid: u64,
     /// 今見ている場所（エラーに付ける）。
     pub pos: Pos,
@@ -204,6 +206,7 @@ pub fn elaborate(src: &Source, unit: &Unit, dirs: &[PathBuf], top: &str, params:
         subst: HashMap::new(),
         bufs: vec![],
         depth: 0,
+        lets: false,
         next_wid: 0,
         pos: 0,
         marks: vec![],
@@ -702,6 +705,7 @@ impl<'a> Elab<'a> {
     fn items(&mut self, s: ScopeId, items: &'a [Item]) -> Result<()> {
         for it in items {
             if let IK::Func(f) = &it.k {
+                self.lets |= f.is_let;
                 self.scopes[s].syms.insert(f.name.clone(), Sym::Func(f, s));
                 self.work.push(Work::Func(s, f));
             }

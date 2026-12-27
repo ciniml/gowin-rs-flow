@@ -219,7 +219,7 @@ fn errors() {
     let m = err("`default_nettype none\nmodule t(input a, output y);\nassign y = a & nai;\nendmodule");
     assert!(m.contains("text.sv:3") && m.contains("nai"), "{m}");
     assert!(err("module t(output y); foo u(y); endmodule").contains("モジュール foo の定義がない"));
-    assert!(err("module t(input [7:0] n, output logic [7:0] y); always_comb begin y = 0; for (int i = 0; i < n; i++) y += i; end endmodule").contains("定数にならない"));
+    assert!(err("module t(input [15:0] n, output logic [7:0] y); always_comb begin y = 0; for (int i = 0; i < n; i++) y += i; end endmodule").contains("上限が決まらない"));
     // 配線の語の中を通る繰り上がり（語としては輪だが、ビットごとには輪でない）は使える
     low("module t(input [3:0] a, b, output [4:0] c); assign c[0] = 0; assign c[4:1] = (a & b) | (c[3:0] & (a ^ b)); endmodule");
 }
@@ -248,4 +248,48 @@ fn sync_resets() {
     // 少ない FF だけの信号は D の論理のままにする
     let d = low("module t(input clk, r, a, output reg q); always @(posedge clk) if (r) q <= 0; else q <= a; endmodule");
     assert!(ffs(&d)[0].reset.is_none());
+}
+
+#[test]
+fn runtime_loops() {
+    // 同じ回路を回数の決まったループで書いたものと、入力の全部の値で比べる
+    let run = |decl: &str, body: &str, i: u64| y(&format!("wire [2:0] i = {i}; {decl} always_comb begin y = 0; {body} end"));
+    for i in 0..8 {
+        assert_eq!(run("", "for (int k = 0; k < i; k++) y += 3;", i), 3 * i);
+        assert_eq!(run("", "repeat (i) y += 5;", i), 5 * i);
+    }
+    // 回数が実行時に決まっても展開できる（条件は、とりうる範囲から定数になる）
+    let ok = |body: &str| {
+        let d = low(&format!("module t(input [2:0] i, input signed [2:0] j, input [7:0] a, output logic [7:0] y); int k; always_comb begin y = 0; k = 0; {body} end endmodule"));
+        assert!(!d.cells.is_empty());
+    };
+    ok("for (int n = 0; n < i; n++) y += a;");
+    ok("for (k = 0; k <= j; k++) if (a[k]) break; y = k;");
+    ok("while (k < i) begin y += a; k++; end");
+    ok("do begin y += a; k++; end while (k < i);");
+    ok("repeat (i) y += a;");
+    ok("repeat (j) begin y += a; if (y[7]) break; end");
+    // 始まりの値も実行時に決まると、上限が分からない
+    assert!(err("module t(input [2:0] i, output logic [7:0] y); always_comb begin y = 0; for (int n = i; n > 0; n--) y++; end endmodule").contains("上限"));
+    assert!(err("module t(input [31:0] i, output logic [7:0] y); always_comb begin y = 0; for (int k = 0; k < i; k++) y++; end endmodule").contains("上限"));
+}
+
+#[test]
+fn lets() {
+    assert_eq!(y("let mx(p, q) = p > q ? p : q; assign y = mx(3, 8'd9) + mx(7, 2);"), 16);
+    // 本体は書いた場所の幅で計算する。型のある引数はその型にする
+    assert_eq!(y("wire [7:0] a = 255; let s(p, q = 8'd1) = p + q; assign y = s(a);"), 256);
+    assert_eq!(y("let s(logic [3:0] p) = p; assign y = s(8'hab);"), 0xb);
+    assert_eq!(y("wire [7:0] a = 9; let nx = a + 1; always_comb begin let t(x) = x * nx; y = t(.x(2)); end"), 20);
+    assert_eq!(y("wire [15:0] a = 16'habcd; let hi(v) = v[15:8]; assign y = hi(a);"), 0xab);
+}
+
+#[test]
+fn iff_events() {
+    let d = low("module t(input clk, r, en, input [7:0] a, output reg [7:0] q); always_ff @(posedge clk iff en or posedge r) if (r) q <= 5; else q <= a; endmodule");
+    let f = ffs(&d);
+    assert_eq!(f.len(), 1);
+    assert!(f[0].reset.as_ref().unwrap().asynchronous);
+    assert_ne!(f[0].d, *d.cells.iter().enumerate().find_map(|(i, c)| matches!(c.kind, CellKind::Input { port: 3 }).then(|| d.output(wir::CellId(i as u32)))).as_ref().unwrap());
+    assert!(err("module t(input clk, en, a, output reg q); always @(a iff en) q = a; endmodule").contains("iff"));
 }

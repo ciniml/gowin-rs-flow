@@ -46,13 +46,27 @@ impl<'a> Elab<'a> {
         match &e.k {
             EK::Id(n) => match locals.iter().rev().find(|l| l.0 == *n) {
                 Some(l) => l.1,
-                None => matches!(self.lookup(s, n), Some(Sym::Val(_) | Sym::Type(_) | Sym::Func(..))),
+                None => match self.lookup(s, n) {
+                    // 括弧を省いた let
+                    Some(Sym::Func(f, fs)) if f.is_let => matches!(&f.body[..], [Stmt { k: SK::Return(Some(b)), .. }] if self.is_const(fs, b, &[])),
+                    x => matches!(x, Some(Sym::Val(_) | Sym::Type(_) | Sym::Func(..))),
+                },
             },
             EK::Scoped(..) | EK::Type(_) => true,
             EK::Dot(b, n) => match self.scope_of(s, b) {
                 Ok(Some(Sym::Scope(c))) => matches!(self.scopes[c].syms.get(n), Some(Sym::Val(_))),
                 _ => self.is_const(s, b, locals),
             },
+            // let は本体も調べる（モジュールの信号を読むことがある）
+            EK::Call(f, a) if let EK::Id(n) = &f.k && let Some(Sym::Func(f, fs)) = self.lookup_func(s, n) && f.is_let => {
+                let args: Vec<(Name, bool)> = (f.args.iter().enumerate())
+                    .map(|(i, p)| {
+                        let x = a.iter().enumerate().find(|(k, x)| x.name.as_ref().map_or(*k == i, |n| *n == p.d.name)).and_then(|x| x.1.e.as_ref());
+                        (p.d.name.clone(), x.or(p.d.init.as_ref()).is_some_and(|x| self.is_const(s, x, locals)))
+                    })
+                    .collect();
+                matches!(&f.body[..], [Stmt { k: SK::Return(Some(b)), .. }] if self.is_const(fs, b, &args))
+            }
             // 型だけを見る
             EK::Sys(n, _) if matches!(&**n, "bits" | "size" | "left" | "right" | "high" | "low") => true,
             _ => {
@@ -90,6 +104,9 @@ impl Usage {
                         SK::Event(_, b) => (Ctx::Comb, &**b),
                         _ => (Ctx::Comb, *st),
                     };
+                    if let SK::Event(Some(ev), _) = &st.k {
+                        ev.iter().filter_map(|x| x.iff.as_ref()).for_each(|x| u.read(e, *s, x, &l));
+                    }
                     u.stmt(e, *s, body, ctx, &mut l);
                 }
                 Work::Initial(s, st) => u.stmt(e, *s, st, Ctx::Initial, &mut l),
@@ -247,6 +264,10 @@ impl Usage {
         match &st.k {
             SK::Null | SK::Break | SK::Continue | SK::Typedef(..) | SK::Unsupported(_) => {}
             SK::Param(p) => l.push((p.d.name.clone(), true)),
+            SK::Let(f) => {
+                l.extend(f.args.iter().map(|p| (p.d.name.clone(), false)));
+                f.body.iter().for_each(|x| self.stmt(e, s, x, ctx, l));
+            }
             SK::Var(_, ds, _) => {
                 for d in ds {
                     if let Some(x) = &d.init {

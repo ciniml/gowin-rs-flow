@@ -51,7 +51,7 @@ Gowin EDA と同じく、マクロ `SYNTHESIS` は定義せず、宣言より前
 
 読めるのは、言語のうち合成できる部分です: パラメータ（`parameter type` も）、`generate`、パッケージ、インターフェース
 （modport の向きは調べません）、パックした・しない構造体・共用体・配列、列挙、関数とタスク（再帰も）、代入パターン、
-ストリーム演算子、回数が定数のループ、`defparam`、初期値のための `initial`。クラスと手続きの途中のイベントは
+ストリーム演算子、`let`、クロックのエッジの `iff`、ループ、`defparam`、初期値のための `initial`。クラスと手続きの途中のイベントは
 エラーにします。遅延・アサーション・`$display` と、`// synthesis translate_off`〜`translate_on` の間は無視します。
 
 環境変数 `VERYL_GOWIN_SV=yosys` を設定すると、代わりに Yosys で読みます（yosys-slang があればそれで、なければ
