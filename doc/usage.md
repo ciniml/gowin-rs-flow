@@ -16,6 +16,7 @@ constraints = ["constraints/pins.cst", "constraints/timing.sdc"]
 sv_sources = ["ip/crc8.v"]                    # optional: SystemVerilog IP synthesized with Yosys
 gpio_pins = ["SSPI", "READY", "DONE"]         # optional: dual-purpose pins used as ordinary IO
 serdes_csr = "ip/serdes.csr"                  # optional: CSR file of the SerDes (GW5AT-60B; see SerDes below)
+bsram_collision = "forward"                   # optional: exact read-before-write on SDPB (see Memories below)
 ```
 
 To use the Gowin primitives, add the wrapper library as a dependency:
@@ -143,6 +144,11 @@ no Veryl wrapper for them, since Veryl would need every one of their several hun
 - **Memories**: arrays written in `always_ff` become BSRAM (SP, SDPB; read-address and output registers are
   absorbed), SSRAM (RAM16SDP4) or FFs, depending on size and read style. Memories up to 512 bits prefer SSRAM.
   Devices without SSRAM tiles (GW1NS-4) use FFs instead.
+  A simple dual-port BSRAM (SDPB) whose read and write share a clock gives undefined data when the same address is
+  read and written in one cycle (UG285). By default, as in Gowin EDA, nothing is added for this, so a read that should
+  return the old value is undefined then. With `bsram_collision = "forward"` the write is delayed one clock and its
+  value forwarded on a match, as Yosys does (about 2 FFs per data bit). A read that returns the newly written value is
+  always forwarded.
 - **Constant tables**: initialized read-only arrays become pROM or logic.
 - Memories with more read ports than the block has are duplicated.
 - **Reset**: inside `always_ff`, a variable (or bits of it) that `if_reset` does not assign keeps its value

@@ -356,7 +356,11 @@ fn synth_all(
         eprintln!("SV の IP: {n} 個を Yosys で合成して取り込んだ");
     }
     let family = cfg.family.as_deref().unwrap_or("GW1N-9C");
-    let mut opts = gowin_synth::SynthOptions { dsp_mult9_slots: mult9_slots(family), ..Default::default() };
+    let mut opts = gowin_synth::SynthOptions {
+        dsp_mult9_slots: mult9_slots(family),
+        bsram_forward_old: cfg.bsram_collision_forward,
+        ..Default::default()
+    };
     // 見積もりの 1 単位の ps。配置配線の結果では GW2A-18 C8 で 41〜47、GW1N-9C C6 で 67〜108、GW5A-25A C1/I0 で 34〜41
     // （DisplayPort の clock_27・clock_byte）だったので、余裕を見る
     opts.unit_ps = if family.starts_with("GW2A") || family.starts_with("GW5A") { 60.0 } else { 120.0 };

@@ -25,6 +25,9 @@ pub struct GowinConfig {
     /// SerDes の CSR ファイル（`serdes_csr = "serdes.csr"`。公式ツールの SerDes の IP が出す `.csr`。プロジェクトからの相対パス）。
     /// ビットストリームに CSR の書き込みとして入れる。
     pub serdes_csr: Option<String>,
+    /// 読み書きのクロックが同じ SDPB で、同じ番地への読み書きが同時に起きたときの扱い（`bsram_collision`）:
+    /// `"forward"` なら書き込む前の値を正しく出す論理を足す（Yosys と同じ）。既定（`"undefined"`）は足さない（公式ツールと同じ）。
+    pub bsram_collision_forward: bool,
 }
 
 impl GowinConfig {
@@ -66,6 +69,11 @@ impl GowinConfig {
             c.device = s("device");
             c.family = s("family");
             c.serdes_csr = s("serdes_csr");
+            match s("bsram_collision").as_deref() {
+                None | Some("undefined") => {}
+                Some("forward") => c.bsram_collision_forward = true,
+                Some(v) => eprintln!("警告: bsram_collision = \"{v}\" は知らない値（\"undefined\" か \"forward\"）。\"undefined\" とする"),
+            }
             if let Some(a) = t.get("constraints").and_then(|v| v.as_array()) {
                 c.constraints = a.iter().filter_map(|v| v.as_str().map(String::from)).collect();
             }

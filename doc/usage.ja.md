@@ -16,6 +16,7 @@ constraints = ["constraints/pins.cst", "constraints/timing.sdc"]
 sv_sources = ["ip/crc8.v"]                    # 任意: Yosys で合成する SystemVerilog の IP
 gpio_pins = ["SSPI", "READY", "DONE"]         # 任意: 普通の IO に使う兼用ピン
 serdes_csr = "ip/serdes.csr"                  # 任意: SerDes の CSR ファイル（GW5AT-60B。下の SerDes を参照）
+bsram_collision = "forward"                   # 任意: SDPB で書き込む前の値を正しく読む（下のメモリを参照）
 ```
 
 Gowin のプリミティブを使うときは、ラッパーのライブラリを依存に足します:
@@ -139,6 +140,10 @@ Veryl のラッパーはありません。数百あるポートを Veryl では�
 - **メモリ**: `always_ff` で書く配列を、大きさと読み方に応じて BSRAM（SP・SDPB。読み出しの番地と出力のレジスタを
   取り込みます）、SSRAM（RAM16SDP4）、FF のどれかにします。512 ビットまでのメモリは SSRAM を優先します。
   SSRAM のタイルがないデバイス（GW1NS-4）では FF にします。
+  読み書きのクロックが同じ SDPB で、同じ番地への読み書きが同時に起きたときの出力は決まりません（UG285）。既定では
+  Gowin EDA と同じく何も足さないので、書き込む前の値を読むはずの読み出しは、そのとき値が決まりません。
+  `bsram_collision = "forward"` にすると、Yosys と同じく書き込みを 1 クロック遅らせ、同じ番地なら書き込みの値を
+  出力に回します（データ 1 ビットに FF 2 個ほど）。書き込む値を読む読み出しは、常に回し込みます。
 - **定数の表**: 初期値のある読み出し専用の配列は、pROM か論理にします。
 - 読み出しポートがブロックの持つ数より多いメモリは、複製します。
 - **リセット**: `always_ff` の中で `if_reset` が書かない変数（またはそのビット）は、SystemVerilog と同じく、

@@ -8,9 +8,11 @@
 //!    - 書き込みなし（ROM）→ pROM
 //!    - 読み出しと書き込みの番地が同じ信号で、読み出しの許可が常に 1 か書き込みの許可と同じで、読み出しにリセットがない → SP（WRITE_MODE = 2 で
 //!      書き込む前の値を読む。透過の読み出しなら WRITE_MODE = 1 で書き込む値を読む）
-//!    - それ以外 → SDPB。同じ番地への読み書きが同時に起きたときの BSRAM の出力は保証されない（UG285 3.3 節）ので、
-//!      Yosys の `memory_libmap` と同じく、書き込みを 1 クロック遅らせ、同じ番地なら遅らせた書き込みの値を出力に回す。
-//!      透過の読み出しなら遅らせずに、同じ番地なら書き込む値を出力に回す
+//!    - それ以外 → SDPB。同じ番地への読み書きが同時に起きたときの BSRAM の出力は保証されない（UG285 3.3 節）。
+//!      書き込む前の値を読む読み出しは、既定では何もしない（公式ツールと同じ。同時に起きたときの値は決まらない）。
+//!      [`SynthOptions::bsram_forward_old`] なら Yosys の `memory_libmap` と同じく、書き込みを 1 クロック遅らせ、
+//!      同じ番地なら遅らせた書き込みの値を出力に回す（データ 1 ビットに FF 2 個ほど）。
+//!      透過の読み出しなら常に、遅らせずに、同じ番地なら書き込む値を出力に回す
 //!    - 読み出しと書き込みのクロックが違えば SDPB（CLKA が書き込み、CLKB が読み出し）。同じ番地の読み書きが同時に起きたときの
 //!      値は決まらない（回し込みはしない。Yosys と同じ）
 //! 3. 書き込み 1 個（立ち上がり）の小さいメモリは SSRAM（RAM16SDP4。16 語 × 4 ビットで書き込みは同期、読み出しは非同期）にする
@@ -60,13 +62,13 @@ pub fn map_memories(d: &mut Design, opts: &SynthOptions) -> Result<(), String> {
                 Some((ff, oce)) => {
                     // 出力レジスタ（READ_MODE = 1）に取り込む FF の Q を BSRAM の出力に付け替える
                     let q = d.output(ff);
-                    let v = map_bsram(d, &m, Some(oce));
+                    let v = map_bsram(d, &m, Some(oce), opts.bsram_forward_old);
                     for (a, b) in q.iter().zip(v.iter()) {
                         replace.insert(*a, *b);
                     }
                     Value::undef(old.width())
                 }
-                None => map_bsram(d, &m, None),
+                None => map_bsram(d, &m, None, opts.bsram_forward_old),
             }
         } else if use_ssram(&m, opts) {
             log::info!("メモリ {}（{} 語 × {} ビット）を SSRAM にする", m.name, m.depth, m.width);
@@ -583,7 +585,7 @@ fn reset_parts(r: &MemRead) -> (Net, &'static str) {
 
 /// BSRAM にして、読み出しのデータ（幅 = m.width）を返す。`oce` があれば出力レジスタ（READ_MODE = 1）を使い、
 /// データは 1 クロック遅れる（OCE = 1 のときに出力レジスタが更新される）。
-fn map_bsram(d: &mut Design, m: &Memory, oce: Option<Net>) -> Value {
+fn map_bsram(d: &mut Design, m: &Memory, oce: Option<Net>, forward_old: bool) -> Value {
     let read_mode = int(oce.is_some() as i64);
     let oce_v = Value::from(oce.unwrap_or(Net::One));
     let r = &m.reads[0];
@@ -686,7 +688,10 @@ fn map_bsram(d: &mut Design, m: &Memory, oce: Option<Net>) -> Value {
 
     // SDPB: 書き込む前の値を読むなら書き込みを 1 クロック遅らせる（透過なら遅らせない）。
     // 読み書きのクロックが違えば、同じ番地の読み書きの順序は決まらないので、遅らせも回し込みもしない（Yosys と同じ）
-    let delay = same_clk && !r.transparent;
+    // 書き込む前の値を読む同期読み出しは、`forward_old`（[`SynthOptions::bsram_forward_old`]）のときだけ回し込む
+    // （公式ツールは回し込まない）。透過の読み出しは常に回し込む
+    let coll = same_clk && (r.transparent || forward_old);
+    let delay = coll && !r.transparent;
     let (wa_d, wd_d) = if delay {
         (cx.dff(wa.clone(), None, None), cx.dff(w.data.clone(), None, None))
     } else {
@@ -700,7 +705,7 @@ fn map_bsram(d: &mut Design, m: &Memory, oce: Option<Net>) -> Value {
     let mut fwds: HashMap<usize, Net> = HashMap::new();
     for (en, cols) in &groups {
         let we_d = if delay { cx.dff(Value::from(*en), None, None).bit(0) } else { *en };
-        if !same_clk {
+        if !coll {
             we_ds.push(we_d);
             continue;
         }
@@ -758,7 +763,7 @@ fn map_bsram(d: &mut Design, m: &Memory, oce: Option<Net>) -> Value {
         let dout = cx.d.output(cell);
         for l in &u.lanes {
             let ram = Value((0..l.cols.len()).map(|j| dout.bit(l.pos + j)).collect());
-            if !same_clk {
+            if !coll {
                 for (j, c) in l.cols.iter().enumerate() {
                     out[*c] = ram.bit(j);
                 }

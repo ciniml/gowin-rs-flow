@@ -97,6 +97,10 @@ pub struct SynthOptions {
     pub bsram_ram_min_bits: usize,
     /// このビット数以上の ROM（定数の配列）を BSRAM にする。小さい ROM は LUT の方が安い。
     pub bsram_rom_min_bits: usize,
+    /// 読み書きのクロックが同じ SDPB で、書き込む前の値を読む読み出しと同じ番地への書き込みが同時に起きたときに、
+    /// 書き込みを 1 クロック遅らせて書き込む前の値を正しく出す（[`mem`]。既定は false: 公式ツールと同じく何もせず、
+    /// そのときの値は決まらない）。gowin.toml の `bsram_collision = "forward"`。
+    pub bsram_forward_old: bool,
     /// BSRAM にしない RAM を SSRAM（RAM16SDP4）にする。
     pub ssram: bool,
     /// SSRAM にする RAM の最小のビット数と最大の語数（大きいと読み出しのマルチプレクサが大きくなる）。
@@ -143,6 +147,7 @@ impl Default for SynthOptions {
             clock_periods: HashMap::new(),
             false_path_from: Vec::new(),
             alu_in_extra: 0,
+            bsram_forward_old: false,
             unit_ps: 100.0,
             relax: false,
             lut_pack_rounds: 4,
