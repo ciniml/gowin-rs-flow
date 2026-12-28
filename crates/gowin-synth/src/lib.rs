@@ -220,7 +220,7 @@ pub fn synthesize(design: &mut Design, opts: &SynthOptions) -> Result<bool, Stri
     wir::clean::clean(design);
     mem::map_memories(design, opts)?;
     ffopt::extract_ce(design);
-    ffopt::extract_ce_bits(design);
+    ffopt::extract_ce_bits(design, &opts.clock_periods);
     wir::clean::clean(design);
     let slots = if opts.dsp5a_tiles > 0 {
         opts.dsp5a_tiles.saturating_sub(dspreg::dsp5a_tiles_used(design))

@@ -284,7 +284,7 @@ const SRST_MIN_BITS: usize = 8;
 /// - 一部のビットだけ書く語（`x[31:0] = w` の上位）や、カウンタの止める条件（`inh ? Q : Q + 1`）にも効く。
 ///
 /// CE の違うビットは別の FF に分ける。保持の条件のないビットはそのまま残す。
-pub fn extract_ce_bits(d: &mut Design) {
+pub fn extract_ce_bits(d: &mut Design, clock_periods: &HashMap<String, i64>) {
     let mut memo: HashMap<(u8, Net, Net, Net), Net> = HashMap::new();
     let mut replace: HashMap<Net, Net> = HashMap::new();
     let n = d.cells.len();
@@ -293,12 +293,15 @@ pub fn extract_ce_bits(d: &mut Design) {
         let CellKind::Dff(ff) = &d.cells[i].kind else { continue };
         let ff = ff.clone();
         let mut self_dep: HashMap<Net, bool> = HashMap::new();
+        // 速いクロックの FF では FF 自身の値から決まる選択でたどるのをやめる（[`SELF_STOP_PERIOD`]）
+        let fast = crate::clocks::period(d, clock_periods, ff.clk).is_some_and(|p| p < SELF_STOP_PERIOD as f64);
+        let self_left = if fast { 0 } else { u32::MAX };
         let w = ff.d.width();
         let mut hold = Vec::with_capacity(w);
         let mut newd = Vec::with_capacity(w);
         for b in 0..w {
             // Mux を 12 段までたどる（8 段では DP の設定レジスタなどで保持の条件が見つからず、LUT が 40 個ほど多かった）
-            let (h, r) = hold_cond(d, &mut memo, &mut self_dep, ff.d.bit(b), Net::Cell(id, b as u32), 12);
+            let (h, r) = hold_cond(d, &mut memo, &mut self_dep, ff.d.bit(b), Net::Cell(id, b as u32), 12, self_left);
             match r {
                 // どのときも保持（D = Q）は const_ffs に任せる
                 None => {
@@ -356,7 +359,15 @@ pub fn extract_ce_bits(d: &mut Design) {
 ///
 /// 選択が FF 自身の値から決まるマルチプレクサ（`if (c != 15) c = c + 1` を続けた飽和カウンタなど）はたどらない。
 /// そこから先の保持の条件は、データの計算を通るので深く、CE の経路が D より遅くなる（USB3 の受信の解析で LUT 9 段）。
-fn hold_cond(d: &mut Design, memo: &mut HashMap<(u8, Net, Net, Net), Net>, self_dep: &mut HashMap<Net, bool>, n: Net, q: Net, depth: u32) -> (Net, Option<Net>) {
+fn hold_cond(
+    d: &mut Design,
+    memo: &mut HashMap<(u8, Net, Net, Net), Net>,
+    self_dep: &mut HashMap<Net, bool>,
+    n: Net,
+    q: Net,
+    depth: u32,
+    self_left: u32,
+) -> (Net, Option<Net>) {
     if n == q {
         return (Net::One, None);
     }
@@ -365,11 +376,16 @@ fn hold_cond(d: &mut Design, memo: &mut HashMap<(u8, Net, Net, Net), Net>, self_
     }
     let Some((sel, fb, tb)) = as_mux(d, n) else { return (Net::Zero, Some(n)) };
     let Net::Cell(ff, _) = q else { return (Net::Zero, Some(n)) };
-    if depends_on(d, self_dep, sel, ff) {
-        return (Net::Zero, Some(n));
-    }
-    let (hf, rf) = hold_cond(d, memo, self_dep, fb, q, depth - 1);
-    let (ht, rt) = hold_cond(d, memo, self_dep, tb, q, depth - 1);
+    let self_left = if self_left != u32::MAX && depends_on(d, self_dep, sel, ff) {
+        if self_left == 0 {
+            return (Net::Zero, Some(n));
+        }
+        self_left - 1
+    } else {
+        self_left
+    };
+    let (hf, rf) = hold_cond(d, memo, self_dep, fb, q, depth - 1, self_left);
+    let (ht, rt) = hold_cond(d, memo, self_dep, tb, q, depth - 1, self_left);
     if hf == Net::Zero && ht == Net::Zero {
         return (Net::Zero, Some(n));
     }
@@ -423,6 +439,10 @@ fn depends_on(d: &Design, memo: &mut HashMap<Net, bool>, n: Net, ff: CellId) -> 
 
 /// [`depends_on`] で浅いとみなす、FF の出力から選択までのセルの数。
 const SHALLOW_SELF: usize = 2;
+/// これより短い周期（ps）の制約のあるクロックの FF だけ、[`hold_cond`] で FF 自身の値から決まる選択を止める。
+/// 遅いクロックでは CE の経路が深くなっても間に合い、止めると CE のない FF が増えて大きくなる（20K の CPU の SoC で
+/// 配置の見込みが 1.2% 増えた。FIFO のポインタ・PC など）。
+const SELF_STOP_PERIOD: i64 = 10_000;
 
 /// ネット `n` が 1 ビットの選択なら (sel, f, t)（`sel ? t : f`）を返す。Mux のほか、バイトマスクの書き込みで使う
 /// `(a & ~s) | (b & s)` の形（AND・OR の入力の順は問わない）も選択と見る。
