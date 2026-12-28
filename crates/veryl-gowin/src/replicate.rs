@@ -129,6 +129,13 @@ pub fn replicate(d: &mut Design, routed: &serde_json::Value, t: &mut PnrTiming, 
         }
     }
     let (mut nets, mut copies) = (0, 0);
+    // 複製にも元の名前から作った名前を付ける（タイミングの報告で名前が消えないように）
+    let mut name_of: HashMap<Net, String> = HashMap::new();
+    for (k, v) in &d.names {
+        for (b, n) in v.iter().enumerate() {
+            name_of.entry(*n).or_insert_with(|| if v.width() == 1 { k.clone() } else { format!("{k}[{b}]") });
+        }
+    }
     for (k, &(i, _)) in cands.iter().enumerate() {
         // 位置の分からない行き先（出力のポートなど）は元のセルに残す
         let placed: Vec<(usize, (usize, usize))> = sinks[k].iter().filter_map(|&j| pos(&cell_name(d, j)).map(|p| (j, p))).collect();
@@ -143,13 +150,17 @@ pub fn replicate(d: &mut Design, routed: &serde_json::Value, t: &mut PnrTiming, 
         }
         nets += 1;
         // 最初の組は元のセルのまま
-        for grp in groups.into_iter().skip(1) {
+        let base = name_of.get(&Net::Cell(CellId(i as u32), 0)).cloned();
+        for (g, grp) in groups.into_iter().enumerate().skip(1) {
             let kind = d.cells[i].kind.clone();
             let name = d.cells[i].name.clone();
             let id = d.add(kind);
             d.cells[id.index()].name = name;
             copies += 1;
             let (from, to) = (Net::Cell(CellId(i as u32), 0), Net::Cell(id, 0));
+            if let Some(b) = &base {
+                d.names.insert(format!("{b}$dup{g}"), to.into());
+            }
             for j in grp {
                 d.cells[j].kind.map_inputs(|n| if n == from { to } else { n });
             }

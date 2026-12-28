@@ -389,7 +389,15 @@ pub fn push_ffs_through_muxes(d: &mut Design) -> bool {
         return false;
     }
     let mut replace: HashMap<Net, Net> = HashMap::new();
+    // 移した先の FF に、元の FF の名前から作った名前を付ける（タイミングの報告などで名前が消えないように）
+    let mut name_of: HashMap<Net, String> = HashMap::new();
+    for (k, v) in &d.names {
+        for n in v.iter() {
+            name_of.entry(*n).or_insert_with(|| k.clone());
+        }
+    }
     for (id, ff, tree) in plans {
+        let made: std::cell::RefCell<Vec<Value>> = Default::default();
         let reg = |d: &mut Design, v: Value| -> Value {
             if v.iter().all(|n| *n == Net::Zero) {
                 return v;
@@ -398,7 +406,9 @@ pub fn push_ffs_through_muxes(d: &mut Design) -> bool {
             let init = ff.init.as_ref().map(|_| vec![false; w]);
             let reset = ff.reset.clone().map(|r| FfReset { value: vec![false; w], ..r });
             let nf = FlipFlop { clk: ff.clk, posedge: ff.posedge, d: v, ce: ff.ce, reset, init };
-            d.add_value(CellKind::Dff(nf))
+            let q = d.add_value(CellKind::Dff(nf));
+            made.borrow_mut().push(q.clone());
+            q
         };
         fn build(d: &mut Design, n: &Node, reg: &dyn Fn(&mut Design, Value) -> Value) -> Value {
             match n {
@@ -412,6 +422,11 @@ pub fn push_ffs_through_muxes(d: &mut Design) -> bool {
             }
         }
         let nv = build(d, &tree, &reg);
+        if let Some(base) = d.output(id).iter().find_map(|n| name_of.get(n)).cloned() {
+            for (k, q) in made.into_inner().into_iter().enumerate() {
+                d.names.insert(format!("{base}$pre{k}"), q);
+            }
+        }
         log::debug!("FF {} をマルチプレクサの前へ移す（メモリの読み出しのレジスタにする）", d.cells[id.index()].name.clone().unwrap_or_default());
         for (a, b) in d.output(id).iter().zip(nv.iter()) {
             replace.insert(*a, *b);
@@ -1067,7 +1082,7 @@ fn map_ffs(d: &mut Design, m: &Memory) -> Result<Value, String> {
         nexts.push(next);
     }
     let mut out = Value::default();
-    for r in &m.reads {
+    for (ri, r) in m.reads.iter().enumerate() {
         // 番地で語を選ぶ（範囲外は不定）
         let mut level = if r.clk.is_some() && r.transparent { nexts.clone() } else { words.clone() };
         for k in 0..r.addr.width() {
@@ -1084,14 +1099,19 @@ fn map_ffs(d: &mut Design, m: &Memory) -> Result<Value, String> {
         let v = level.into_iter().next().unwrap_or_else(|| Value::undef(w));
         let v = match r.clk {
             None => v,
-            Some(c) => d.add_value(CellKind::Dff(FlipFlop {
-                clk: c,
-                posedge: r.posedge,
-                d: v,
-                ce: Some(r.en).filter(|e| *e != Net::One),
-                reset: r.reset.clone(),
-                init: None,
-            })),
+            Some(c) => {
+                let q = d.add_value(CellKind::Dff(FlipFlop {
+                    clk: c,
+                    posedge: r.posedge,
+                    d: v,
+                    ce: Some(r.en).filter(|e| *e != Net::One),
+                    reset: r.reset.clone(),
+                    init: None,
+                }));
+                // 読み出しのレジスタに名前を付ける（タイミングの報告で名前が消えないように）
+                d.names.insert(format!("{}$rd{ri}", m.name), q.clone());
+                q
+            }
         };
         out = out.concat(&v);
     }
@@ -1200,6 +1220,7 @@ fn map_ssram(d: &mut Design, m: &Memory) -> Value {
                 reset: r.reset.clone(),
                 init: None,
             }));
+            d.names.insert(format!("{}$rd{ri}", m.name), v.clone());
         }
         out = out.concat(&v);
     }

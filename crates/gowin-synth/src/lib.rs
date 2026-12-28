@@ -43,7 +43,7 @@ mod sop;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use wir::Design;
+use wir::{CellId, CellKind, Design, Net};
 
 /// 合成の設定。
 #[derive(Clone, Debug)]
@@ -251,12 +251,79 @@ pub fn synthesize(design: &mut Design, opts: &SynthOptions) -> Result<bool, Stri
         let relaxed = SynthOptions { sop: false, delay_weight: 0.0, relax: true, ..opts.clone() };
         if let Some(d) = choose_lut_arith(design, &relaxed) {
             *design = d;
+            name_unnamed_ffs(design);
             return Ok(true);
         }
     }
     let fast = SynthOptions { relax: false, ..opts.clone() };
     *design = choose_lut_arith(design, &fast).expect("制約を見ないときは必ず決まる");
+    name_unnamed_ffs(design);
     Ok(false)
+}
+
+fn is_dff(k: &CellKind) -> bool {
+    matches!(k, CellKind::Target { prim, .. } if prim.starts_with("DFF"))
+}
+
+/// 名前のない FF の出力に、D の名前（`<D>$q`）か、なければ行き先の FF の名前（`<行き先>$in`）を付ける。
+/// 途中の段で作った FF も、タイミングの報告などで元の設計のどこか分かるように。
+fn name_unnamed_ffs(d: &mut Design) {
+    let mut name_of: HashMap<Net, String> = HashMap::new();
+    for (k, v) in &d.names {
+        for (b, n) in v.iter().enumerate() {
+            name_of.entry(*n).or_insert_with(|| if v.width() == 1 { k.clone() } else { format!("{k}[{b}]") });
+        }
+    }
+    // ネット → それを入力に持つ FF（LUT などを 1 段まで通す）
+    let mut sink_ff: HashMap<Net, Net> = HashMap::new();
+    let mut via: HashMap<Net, Vec<Net>> = HashMap::new();
+    for (i, c) in d.cells.iter().enumerate() {
+        let id = CellId(i as u32);
+        let mut ins = Vec::new();
+        c.kind.for_each_input(|n| ins.push(n));
+        if is_dff(&c.kind) {
+            let q = Net::Cell(id, 0);
+            for n in ins {
+                sink_ff.entry(n).or_insert(q);
+            }
+        } else if c.output_width(d) == 1 {
+            via.entry(Net::Cell(id, 0)).or_default().extend(ins);
+        }
+    }
+    for (o, ins) in &via {
+        if let Some(&q) = sink_ff.get(o) {
+            for n in ins {
+                sink_ff.entry(*n).or_insert(q);
+            }
+        }
+    }
+    let mut add = Vec::new();
+    for (i, c) in d.cells.iter().enumerate() {
+        let CellKind::Target { prim, inputs, .. } = &c.kind else { continue };
+        if !prim.starts_with("DFF") {
+            continue;
+        }
+        let q = d.output(CellId(i as u32));
+        if q.iter().any(|n| name_of.contains_key(n)) {
+            continue;
+        }
+        let dn = inputs.iter().find(|(p, _)| p == "D").map(|(_, v)| v.clone()).unwrap_or_default();
+        let base = dn.iter().find_map(|n| name_of.get(n)).map(|n| format!("{n}$q")).or_else(|| {
+            q.iter().find_map(|n| sink_ff.get(n).and_then(|s| name_of.get(s))).map(|n| format!("{n}$in"))
+        });
+        if let Some(b) = base {
+            add.push((b, q));
+        }
+    }
+    for (b, q) in add {
+        let mut k = b.clone();
+        let mut j = 1;
+        while d.names.contains_key(&k) {
+            k = format!("{b}{j}");
+            j += 1;
+        }
+        d.names.insert(k, q);
+    }
 }
 
 /// 合成の最後の段の結果。
