@@ -569,6 +569,13 @@ fn pnr(
     if fast {
         opts = opts.fast();
     }
+    // 偶数のシードは広い探索にする（[`gowin_place::PlaceOptions::wide`]）。どちらが速くなるかは設計による: 25K の
+    // DisplayPort（8700 単位）では広い探索の方が 162 MHz を満たすシードが 16 中 8 → 13 と多く、20K の 2 コア（1 万単位）や
+    // 78% 埋まった GW1N-9C では 5〜12% 遅い。複数のシードを並行すると両方を試して良い方を採る。シードで決まるので、
+    // 同じシードで通し直せば同じ結果になる
+    if seed % 2 == 0 && !fast {
+        opts.wide.get_or_insert(true);
+    }
     // 調べもの用: GOWIN_PLACE_OPTS="inner=2,timing=0.5" のように配置の設定を変える
     if let Ok(s) = std::env::var("GOWIN_PLACE_OPTS") {
         for kv in s.split(',').filter(|kv| !kv.is_empty()) {
