@@ -292,12 +292,13 @@ pub fn extract_ce_bits(d: &mut Design) {
         let id = CellId(i as u32);
         let CellKind::Dff(ff) = &d.cells[i].kind else { continue };
         let ff = ff.clone();
+        let mut self_dep: HashMap<Net, bool> = HashMap::new();
         let w = ff.d.width();
         let mut hold = Vec::with_capacity(w);
         let mut newd = Vec::with_capacity(w);
         for b in 0..w {
             // Mux を 12 段までたどる（8 段では DP の設定レジスタなどで保持の条件が見つからず、LUT が 40 個ほど多かった）
-            let (h, r) = hold_cond(d, &mut memo, ff.d.bit(b), Net::Cell(id, b as u32), 12);
+            let (h, r) = hold_cond(d, &mut memo, &mut self_dep, ff.d.bit(b), Net::Cell(id, b as u32), 12);
             match r {
                 // どのときも保持（D = Q）は const_ffs に任せる
                 None => {
@@ -352,7 +353,10 @@ pub fn extract_ce_bits(d: &mut Design) {
 }
 
 /// `n` が `q` になる条件と、`q` の葉を外した `n` を返す（`q` にしかならないなら None）。Mux だけをたどる。
-fn hold_cond(d: &mut Design, memo: &mut HashMap<(u8, Net, Net, Net), Net>, n: Net, q: Net, depth: u32) -> (Net, Option<Net>) {
+///
+/// 選択が FF 自身の値から決まるマルチプレクサ（`if (c != 15) c = c + 1` を続けた飽和カウンタなど）はたどらない。
+/// そこから先の保持の条件は、データの計算を通るので深く、CE の経路が D より遅くなる（USB3 の受信の解析で LUT 9 段）。
+fn hold_cond(d: &mut Design, memo: &mut HashMap<(u8, Net, Net, Net), Net>, self_dep: &mut HashMap<Net, bool>, n: Net, q: Net, depth: u32) -> (Net, Option<Net>) {
     if n == q {
         return (Net::One, None);
     }
@@ -360,8 +364,12 @@ fn hold_cond(d: &mut Design, memo: &mut HashMap<(u8, Net, Net, Net), Net>, n: Ne
         return (Net::Zero, Some(n));
     }
     let Some((sel, fb, tb)) = as_mux(d, n) else { return (Net::Zero, Some(n)) };
-    let (hf, rf) = hold_cond(d, memo, fb, q, depth - 1);
-    let (ht, rt) = hold_cond(d, memo, tb, q, depth - 1);
+    let Net::Cell(ff, _) = q else { return (Net::Zero, Some(n)) };
+    if depends_on(d, self_dep, sel, ff) {
+        return (Net::Zero, Some(n));
+    }
+    let (hf, rf) = hold_cond(d, memo, self_dep, fb, q, depth - 1);
+    let (ht, rt) = hold_cond(d, memo, self_dep, tb, q, depth - 1);
     if hf == Net::Zero && ht == Net::Zero {
         return (Net::Zero, Some(n));
     }
@@ -375,6 +383,46 @@ fn hold_cond(d: &mut Design, memo: &mut HashMap<(u8, Net, Net, Net), Net>, n: Ne
     };
     (h, r)
 }
+
+/// `n` が FF `ff` の出力から、[`SHALLOW_SELF`] より多いセルを通って決まるか（`ff` の値をデータとして計算した結果）。
+/// `cnt != MAX` のように FF の値から直接決まる浅い選択は含めない（普通のカウンタの CE になる）。
+/// 調べるセルの数に上限があり、超えたら決まらないとみなす。
+fn depends_on(d: &Design, memo: &mut HashMap<Net, bool>, n: Net, ff: CellId) -> bool {
+    if let Some(&v) = memo.get(&n) {
+        return v;
+    }
+    // 幅優先で、FF に届く最短の段数を数える
+    let mut seen: std::collections::HashSet<CellId> = Default::default();
+    let mut level = vec![n];
+    let mut depth = 0usize;
+    let mut found = None;
+    'outer: while !level.is_empty() && seen.len() <= 512 {
+        let mut next = Vec::new();
+        for x in level {
+            let Net::Cell(c, _) = x else { continue };
+            if c == ff {
+                found = Some(depth);
+                break 'outer;
+            }
+            if !seen.insert(c) {
+                continue;
+            }
+            let k = &d.cell(c).kind;
+            if matches!(k, CellKind::Dff(_) | CellKind::Mem(_) | CellKind::Input { .. } | CellKind::Target { .. }) {
+                continue;
+            }
+            k.for_each_input(|i| next.push(i));
+        }
+        level = next;
+        depth += 1;
+    }
+    let v = found.is_some_and(|k| k > SHALLOW_SELF);
+    memo.insert(n, v);
+    v
+}
+
+/// [`depends_on`] で浅いとみなす、FF の出力から選択までのセルの数。
+const SHALLOW_SELF: usize = 2;
 
 /// ネット `n` が 1 ビットの選択なら (sel, f, t)（`sel ? t : f`）を返す。Mux のほか、バイトマスクの書き込みで使う
 /// `(a & ~s) | (b & s)` の形（AND・OR の入力の順は問わない）も選択と見る。

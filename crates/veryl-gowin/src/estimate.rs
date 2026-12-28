@@ -423,7 +423,17 @@ pub fn timing_report(
     if !top.is_empty() {
         let _ = writeln!(s, "遅い経路（余裕の小さい順。終点の信号ごとに 1 本）");
     }
-    for (path, slack) in top {
+    // 調べもの用: GOWIN_EST_PINS=1 で、遅い経路の最初の 1 本のピンを 1 行ずつ出す（出力のネットの名前つき）
+    let pins_dump = std::env::var_os("GOWIN_EST_PINS").is_some();
+    for (k, (path, slack)) in top.iter().enumerate() {
+        if pins_dump && k == 0 {
+            for &(p, at) in &path.pins {
+                let pin = &g.pins[p];
+                if pin.out {
+                    let _ = writeln!(s, "    {:>7.3} ns  {}（{}）.{} → {}", ns(at), g.cell_names[pin.cell], g.cell_types[pin.cell], pin.port, label(pin.cell).0);
+                }
+            }
+        }
         let (mut luts, mut alus, mut wire) = (0, 0, 0i64);
         let mut prev = path.launch_latency;
         for &(p, at) in &path.pins {
