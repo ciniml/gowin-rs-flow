@@ -340,6 +340,14 @@ const SCALE_UNITS: f64 = 6000.0;
 const WIDE_UNITS: usize = 12_000;
 /// 大域配置をする単位数（小さな設計は焼きなましだけで寄り集まる）。
 const GLOBAL_UNITS: usize = 3000;
+/// 接続の相手の位置の中央値からこれより離れた LC を取り残されたとみなす（タイル、マンハッタン距離。[`rescue_strays`]）。
+const STRAY_DIST: i64 = 12;
+/// 取り残された LC の行き先を探す、中央値のまわりの範囲（タイル）。
+const STRAY_SCAN: i64 = 8;
+/// 取り残された LC と入れ替える相手を探す、中央値のまわりの範囲（タイル）。
+const STRAY_NEAR: i64 = 1;
+/// 入れ替える相手 1 つについて試す、空きの位置の数（近い順）。
+const STRAY_FREE_TRIES: usize = 4;
 
 /// 数の表の 0 でない最初と最後の添字。
 fn span(h: &[u32]) -> (u32, u32) {
@@ -1476,6 +1484,10 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
                 t0.elapsed().as_secs_f64()
             );
         }
+        let strays = rescue_strays(&mut pl, &mut rng);
+        if strays > 0 {
+            log::debug!("取り残された LC を {strays} 個戻した");
+        }
         // 最後に貪欲に（温度 0）
         for _ in 0..4 {
             pl.update_timing(&graph, opts, opts.crit_exp);
@@ -1567,6 +1579,140 @@ fn place_lcs(pl: &mut Placer, tiles: &[(usize, usize)], order: Vec<usize>) -> bo
     true
 }
 
+/// 取り残された LC を相手の近くへ戻す。大域配置のあとの焼きなましは狭い範囲から始まり、相手の近くは埋まっているので、
+/// 遠くに置かれた LC は入れ替えると相手側の LC を同じだけ遠くへ追い出すことになって戻れない（GW5AT-60 の USB3 で、
+/// LTSSM の FF 1 個がつながる相手から 80 列離れたまま残り、pclk が 71 MHz になった）。接続の相手の位置の中央値から
+/// [`STRAY_DIST`] より離れた LC について、中央値に近い空きの位置から順に、費用が下がる最初の位置へ動かす。どの空きでも
+/// 下がらなければ、中央値のすぐ近くの LC を空きへずらして、空いた位置へ入れる（2 つの合計で費用が下がるときだけ）。
+/// 動かした数を返す。
+fn rescue_strays(pl: &mut Placer, rng: &mut Rng) -> usize {
+    let mut moved = 0;
+    let (mut xs, mut ys) = (Vec::new(), Vec::new());
+    for i in 0..pl.lc_loc.len() {
+        xs.clear();
+        ys.clear();
+        for &c in &pl.lc_conns[i] {
+            let w = &pl.wires[c];
+            let o = if w.from.unit == i as u32 { w.to } else { w.from };
+            if o.unit == i as u32 {
+                continue;
+            }
+            let (x, y) = pl.flat.at(o);
+            xs.push(x as i64);
+            ys.push(y as i64);
+        }
+        if xs.is_empty() {
+            continue;
+        }
+        let k = xs.len() / 2;
+        let (mx, my) = (*xs.select_nth_unstable(k).1, *ys.select_nth_unstable(k).1);
+        let (x, y, _) = pl.lc_loc[i];
+        if (x as i64 - mx).abs() + (y as i64 - my).abs() <= STRAY_DIST {
+            continue;
+        }
+        // 中央値のまわりの LC の位置と空きの位置（近い順）
+        let (mut near, mut free) = (Vec::new(), Vec::new());
+        for r in 0..=STRAY_SCAN {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dy.abs()) != r {
+                        continue;
+                    }
+                    let (nx, ny) = (mx + dx, my + dy);
+                    if nx < 0 || ny < 0 || nx >= pl.cols as i64 || ny >= pl.rows as i64 || !pl.logic[ny as usize][nx as usize] {
+                        continue;
+                    }
+                    let (nx, ny) = (nx as usize, ny as usize);
+                    for nz in 0..8 {
+                        match pl.occ[ny][nx][nz] {
+                            Occ::Free => free.push((nx, ny, nz)),
+                            Occ::Lc(j) if r <= STRAY_NEAR => near.push((j, (nx, ny, nz))),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        // 空きへ直接
+        if free.iter().any(|&f| move_lc(pl, rng, i, f, 0.0).is_some()) {
+            moved += 1;
+            continue;
+        }
+        // 空きがないか、空きへ動かしても費用が下がらない: 中央値のすぐ近くの LC を空きへずらし、空いた所へ入れる
+        let from = pl.lc_loc[i];
+        'pair: for &(j, slot) in &near {
+            if pl.lc_loc[j] != slot {
+                continue;
+            }
+            for &f in free.iter().take(STRAY_FREE_TRIES) {
+                if !matches!(pl.occ[f.1][f.0][f.2], Occ::Free) {
+                    continue;
+                }
+                let Some(dj) = move_lc(pl, rng, j, f, f64::INFINITY) else { continue };
+                match move_lc(pl, rng, i, slot, f64::INFINITY) {
+                    Some(di) if dj + di < 0.0 => {
+                        moved += 1;
+                        break 'pair;
+                    }
+                    Some(_) => {
+                        move_lc(pl, rng, i, from, f64::INFINITY).expect("取り残された LC を元へ戻せない");
+                    }
+                    None => {}
+                }
+                move_lc(pl, rng, j, slot, f64::INFINITY).expect("ずらした LC を元へ戻せない");
+            }
+        }
+    }
+    moved
+}
+
+/// LC `i` を `(nx, ny, nz)` へ動かす（埋まっていれば入れ替える）。温度 `t` で受理したら費用の変化を返す。
+fn move_lc(pl: &mut Placer, rng: &mut Rng, i: usize, (nx, ny, nz): (usize, usize, usize), t: f64) -> Option<f64> {
+    let (x, y, z) = pl.lc_loc[i];
+    if (nx, ny, nz) == (x, y, z) || !pl.lc_can_go(i, nx, ny, nz) || !pl.lc_reg_ok(i, nx, ny) {
+        return None;
+    }
+    let other = pl.occ[ny][nx][nz];
+    let j = match other {
+        Occ::Chain(_) | Occ::Wide(_) | Occ::Ssram(_) => return None,
+        Occ::Lc(j) => {
+            if !pl.lc_can_go(j, x, y, z) || !pl.lc_reg_ok(j, x, y) {
+                return None;
+            }
+            Some(j)
+        }
+        Occ::Free => None,
+    };
+    // 適用
+    pl.occ[y][x][z] = match j {
+        Some(j) => Occ::Lc(j),
+        None => Occ::Free,
+    };
+    pl.occ[ny][nx][nz] = Occ::Lc(i);
+    pl.lc_loc[i] = (nx, ny, nz);
+    if let Some(j) = j {
+        pl.lc_loc[j] = (x, y, z);
+    }
+    let legal = pl.slice_ok(x, y, z) && pl.slice_ok(nx, ny, nz);
+    if legal {
+        let dc = pl.delta_lc(i, j);
+        if dc <= 0.0 || (t > 0.0 && rng.unit() < (-dc / t).exp()) {
+            let (nets, conns) = (std::mem::take(&mut pl.buf_nets), std::mem::take(&mut pl.buf_conns));
+            pl.commit(&nets, &conns);
+            (pl.buf_nets, pl.buf_conns) = (nets, conns);
+            return Some(dc);
+        }
+    }
+    // 戻す
+    pl.occ[ny][nx][nz] = other;
+    pl.occ[y][x][z] = Occ::Lc(i);
+    pl.lc_loc[i] = (x, y, z);
+    if let Some(j) = j {
+        pl.lc_loc[j] = (nx, ny, nz);
+    }
+    None
+}
+
 fn try_move(pl: &mut Placer, rng: &mut Rng, rlim: f64, t: f64) -> Option<f64> {
     let nl = pl.p.lcs.len();
     let nc = pl.p.chains.len();
@@ -1591,55 +1737,14 @@ fn try_move(pl: &mut Placer, rng: &mut Rng, rlim: f64, t: f64) -> Option<f64> {
     };
     if pick < nl {
         let i = pick;
-        let (x, y, z) = pl.lc_loc[i];
+        let (x, y, _) = pl.lc_loc[i];
         let (cx, cy) = target.unwrap_or((x, y));
         let (nx, ny) = (jitter(rng, cx, pl.cols), jitter(rng, cy, pl.rows));
         if !pl.logic[ny][nx] {
             return None;
         }
         let nz = rng.below(8);
-        if (nx, ny, nz) == (x, y, z) || !pl.lc_can_go(i, nx, ny, nz) || !pl.lc_reg_ok(i, nx, ny) {
-            return None;
-        }
-        let other = pl.occ[ny][nx][nz];
-        let j = match other {
-            Occ::Chain(_) | Occ::Wide(_) | Occ::Ssram(_) => return None,
-            Occ::Lc(j) => {
-                if !pl.lc_can_go(j, x, y, z) || !pl.lc_reg_ok(j, x, y) {
-                    return None;
-                }
-                Some(j)
-            }
-            Occ::Free => None,
-        };
-        // 適用
-        pl.occ[y][x][z] = match j {
-            Some(j) => Occ::Lc(j),
-            None => Occ::Free,
-        };
-        pl.occ[ny][nx][nz] = Occ::Lc(i);
-        pl.lc_loc[i] = (nx, ny, nz);
-        if let Some(j) = j {
-            pl.lc_loc[j] = (x, y, z);
-        }
-        let legal = pl.slice_ok(x, y, z) && pl.slice_ok(nx, ny, nz);
-        if legal {
-            let dc = pl.delta_lc(i, j);
-            if dc <= 0.0 || (t > 0.0 && rng.unit() < (-dc / t).exp()) {
-                let (nets, conns) = (std::mem::take(&mut pl.buf_nets), std::mem::take(&mut pl.buf_conns));
-                pl.commit(&nets, &conns);
-                (pl.buf_nets, pl.buf_conns) = (nets, conns);
-                return Some(dc);
-            }
-        }
-        // 戻す
-        pl.occ[ny][nx][nz] = other;
-        pl.occ[y][x][z] = Occ::Lc(i);
-        pl.lc_loc[i] = (x, y, z);
-        if let Some(j) = j {
-            pl.lc_loc[j] = (nx, ny, nz);
-        }
-        None
+        move_lc(pl, rng, i, (nx, ny, nz), t)
     } else if pick < nl + nc {
         let i = pick - nl;
         let (x, y) = pl.chain_loc[i];
