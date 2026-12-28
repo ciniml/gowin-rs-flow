@@ -299,6 +299,9 @@ impl TimingGraph {
         let mut worst: HashMap<(usize, usize), (i64, usize, i64, usize)> = HashMap::new(); // (遅延, capture, hold, 終点数)
         let mut endpoints = Vec::new();
         let mut cand: Vec<(i64, usize, usize)> = Vec::new(); // (余裕, capture, 送り側の領域)
+        // 制約のあるクロックがあれば、遅い経路には制約のないクロックの経路を入れない（余裕が「0 − 遅延」になり、
+        // 制約のある経路より上に並んで隠してしまう）
+        let any_period = self.domains.iter().any(|d| period(d.net).is_some());
         let mut ep_slack: HashMap<(usize, PinId), i64> = HashMap::new(); // (クロック, 終点) → 最悪の余裕
         for (ci, c) in self.captures.iter().enumerate() {
             let lat = route[c.clk].max;
@@ -315,7 +318,7 @@ impl TimingGraph {
                     let e = ep_slack.entry((dl.net, c.pin)).or_insert(i64::MAX);
                     *e = (*e).min(p - eff);
                 }
-                if self.report_paths > 0 && dl.net == dc.net {
+                if self.report_paths > 0 && dl.net == dc.net && (!any_period || period(dl.net).is_some()) {
                     let eff = if dl.edge == dc.edge { need } else { need * 2 };
                     cand.push((period(dl.net).unwrap_or(0) - eff, ci, d));
                 }

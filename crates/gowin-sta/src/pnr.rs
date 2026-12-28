@@ -14,6 +14,8 @@ use crate::route_delay::tree_delays;
 pub struct PnrTiming {
     pub graph: TimingGraph,
     pub net_names: Vec<String>,
+    /// ネットのほかの名前（`wire b = a;` の別名など）。SDC のクロックはどの名前でも当てる。
+    pub net_aliases: Vec<Vec<String>>,
     /// ネット → 元の上位ポート（IBUF を通したもの）。
     pub net_port: Vec<Option<String>>,
     /// シンクのピンごとの配線遅延。
@@ -148,6 +150,7 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
     let mut net_of: HashMap<i64, usize> = HashMap::new();
     let mut net_names: Vec<String> = Vec::new();
     let mut routing: Vec<String> = Vec::new();
+    let mut net_aliases: Vec<Vec<String>> = Vec::new();
     // `$` で始まらない短い名前を優先
     let nn = m["netnames"].as_object().ok_or_else(|| anyhow!("netnames がない"))?;
     let mut names: Vec<&String> = nn.keys().collect();
@@ -156,11 +159,17 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
         let v = &nn[name];
         let r = v["attributes"]["ROUTING"].as_str().unwrap_or("").trim().to_string();
         for b in v["bits"].as_array().into_iter().flatten().filter_map(|b| b.as_i64()) {
+            let mut new = false;
             let n = *net_of.entry(b).or_insert_with(|| {
+                new = true;
                 net_names.push(name.clone());
                 routing.push(String::new());
+                net_aliases.push(Vec::new());
                 net_names.len() - 1
             });
+            if !new && !name.starts_with('$') && net_aliases[n].last() != Some(name) {
+                net_aliases[n].push(name.clone());
+            }
             if !r.is_empty() {
                 routing[n] = r.clone();
             }
@@ -284,7 +293,7 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
 
     let nodes: HashMap<PinId, NodeId> = nodes.into_iter().map(|(k, v)| (graph.pin_index[&k], v)).collect();
     let route = vec![Delay::default(); graph.pins.len()];
-    let mut t = PnrTiming { graph, net_names, net_port, route, unrouted: 0, nodes, derived };
+    let mut t = PnrTiming { graph, net_names, net_aliases, net_port, route, unrouted: 0, nodes, derived };
     for (n, r) in routing.iter().enumerate() {
         let parts: Vec<&str> = r.split(';').collect();
         let mut pips = Vec::new();
@@ -323,7 +332,11 @@ impl PnrTiming {
 
     /// ネットのクロックの周期（ps）。
     pub fn period(&self, clocks: &HashMap<String, i64>, n: usize) -> Option<i64> {
-        let given = clocks.get(&self.net_names[n]).or_else(|| self.net_port[n].as_ref().and_then(|p| clocks.get(p))).copied();
+        let given = clocks
+            .get(&self.net_names[n])
+            .or_else(|| self.net_port[n].as_ref().and_then(|p| clocks.get(p)))
+            .or_else(|| self.net_aliases[n].iter().find_map(|a| clocks.get(a)))
+            .copied();
         given.or_else(|| {
             let d = self.derived.get(&n)?;
             let input = d.clkin.and_then(|i| self.period(clocks, i)).map(|p| p as f64).unwrap_or(1e6 / d.fclkin_mhz);
@@ -336,7 +349,9 @@ impl PnrTiming {
         // クロックの領域のネットか、PLL・CLKDIV の入力のネット
         let nets = self.graph.domains.iter().map(|d| d.net).chain(self.derived.values().filter_map(|d| d.clkin));
         let nets: Vec<usize> = nets.collect();
-        let used = |k: &str| nets.iter().any(|&n| self.net_names[n] == k || self.net_port[n].as_deref() == Some(k));
+        let used = |k: &str| {
+            nets.iter().any(|&n| self.net_names[n] == k || self.net_port[n].as_deref() == Some(k) || self.net_aliases[n].iter().any(|a| a == k))
+        };
         let mut v: Vec<&str> = clocks.keys().map(|s| s.as_str()).filter(|k| !used(k)).collect();
         v.sort();
         v
