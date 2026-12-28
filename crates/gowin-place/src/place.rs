@@ -348,6 +348,15 @@ const STRAY_SCAN: i64 = 8;
 const STRAY_NEAR: i64 = 1;
 /// 入れ替える相手 1 つについて試す、空きの位置の数（近い順）。
 const STRAY_FREE_TRIES: usize = 4;
+/// 群れとして動かす LC の、相手の中央値からの距離（これより遠いもの）。
+const CLUSTER_DIST: i64 = 6;
+/// 群れにまとめる、つながった LC どうしの距離。
+const CLUSTER_LINK: i64 = 4;
+/// 群れの単位の数の上限（これに届いた群れは動かさない）。
+const CLUSTER_MAX: usize = 256;
+/// 群れの種にする接続の長さと重要度（これより長く、重要なもの）。
+const CLUSTER_SEED_LEN: i64 = 24;
+const CLUSTER_SEED_CRIT: f64 = 0.05;
 
 /// 数の表の 0 でない最初と最後の添字。
 fn span(h: &[u32]) -> (u32, u32) {
@@ -1484,6 +1493,14 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
                 t0.elapsed().as_secs_f64()
             );
         }
+        let chains = rescue_chains(&mut pl, &mut rng);
+        if chains > 0 {
+            log::debug!("取り残されたチェーンを {chains} 個戻した");
+        }
+        let clusters = rescue_clusters(&mut pl, &mut rng);
+        if clusters > 0 {
+            log::debug!("取り残された LC の群れを {clusters} 個戻した");
+        }
         let strays = rescue_strays(&mut pl, &mut rng);
         if strays > 0 {
             log::debug!("取り残された LC を {strays} 個戻した");
@@ -1589,23 +1606,7 @@ fn rescue_strays(pl: &mut Placer, rng: &mut Rng) -> usize {
     let mut moved = 0;
     let (mut xs, mut ys) = (Vec::new(), Vec::new());
     for i in 0..pl.lc_loc.len() {
-        xs.clear();
-        ys.clear();
-        for &c in &pl.lc_conns[i] {
-            let w = &pl.wires[c];
-            let o = if w.from.unit == i as u32 { w.to } else { w.from };
-            if o.unit == i as u32 {
-                continue;
-            }
-            let (x, y) = pl.flat.at(o);
-            xs.push(x as i64);
-            ys.push(y as i64);
-        }
-        if xs.is_empty() {
-            continue;
-        }
-        let k = xs.len() / 2;
-        let (mx, my) = (*xs.select_nth_unstable(k).1, *ys.select_nth_unstable(k).1);
+        let Some((mx, my)) = partner_median(pl, i, &mut xs, &mut ys) else { continue };
         let (x, y, _) = pl.lc_loc[i];
         if (x as i64 - mx).abs() + (y as i64 - my).abs() <= STRAY_DIST {
             continue;
@@ -1664,6 +1665,332 @@ fn rescue_strays(pl: &mut Placer, rng: &mut Rng) -> usize {
         }
     }
     moved
+}
+
+/// 取り残された ALU のチェーンを相手の近くへ戻す（[`rescue_strays`] のチェーン版）。チェーンは長く、行き先の LC を
+/// 入れ替える必要があるので、焼きなましの終わりの狭い範囲では遠くから戻れない（USB3 の seed 14 で、32 ビットの
+/// カウンタが相手から 70 列離れて残り、pclk が 88 MHz になった）。接続の相手の位置の中央値からチェーンの中ほどまでが
+/// [`STRAY_DIST`] より遠ければ、中央値に近い位置から順に、費用が下がる最初の位置へ動かす。動かした数を返す。
+fn rescue_chains(pl: &mut Placer, rng: &mut Rng) -> usize {
+    let mut moved = 0;
+    let (mut xs, mut ys) = (Vec::new(), Vec::new());
+    for i in 0..pl.chain_loc.len() {
+        let me = pl.flat.base[1] + i as u32;
+        xs.clear();
+        ys.clear();
+        for &c in &pl.chain_conns[i] {
+            let w = &pl.wires[c];
+            let o = if w.from.unit == me { w.to } else { w.from };
+            if o.unit == me {
+                continue;
+            }
+            let (x, y) = pl.flat.at(o);
+            xs.push(x as i64);
+            ys.push(y as i64);
+        }
+        if xs.is_empty() {
+            continue;
+        }
+        let k = xs.len() / 2;
+        let (mx, my) = (*xs.select_nth_unstable(k).1, *ys.select_nth_unstable(k).1);
+        let half = (pl.p.chains[i].tiles() / 2) as i64;
+        let (x, y) = pl.chain_loc[i];
+        if (x as i64 + half - mx).abs() + (y as i64 - my).abs() <= STRAY_DIST {
+            continue;
+        }
+        let (bx, by) = (mx - half, my);
+        'scan: for r in 0..=STRAY_SCAN {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dy.abs()) != r {
+                        continue;
+                    }
+                    let (nx, ny) = (bx + dx, by + dy);
+                    if nx < 0 || ny < 0 || nx >= pl.cols as i64 || ny >= pl.rows as i64 || (nx as usize, ny as usize) == pl.chain_loc[i] {
+                        continue;
+                    }
+                    if move_chain(pl, rng, i, (nx as usize, ny as usize), 0.0).is_some() {
+                        moved += 1;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+    }
+    moved
+}
+
+/// LC `i` の接続の相手の位置の中央値。
+fn partner_median(pl: &Placer, i: usize, xs: &mut Vec<i64>, ys: &mut Vec<i64>) -> Option<(i64, i64)> {
+    xs.clear();
+    ys.clear();
+    for &c in &pl.lc_conns[i] {
+        let w = &pl.wires[c];
+        let o = if w.from.unit == i as u32 { w.to } else { w.from };
+        if o.unit == i as u32 {
+            continue;
+        }
+        let (x, y) = pl.flat.at(o);
+        xs.push(x as i64);
+        ys.push(y as i64);
+    }
+    if xs.is_empty() {
+        return None;
+    }
+    let k = xs.len() / 2;
+    Some((*xs.select_nth_unstable(k).1, *ys.select_nth_unstable(k).1))
+}
+
+/// 塊ごと取り残された LC とチェーンを、塊のまま相手の近くへ平行移動する。[`rescue_strays`]・[`rescue_chains`] は 1 個ずつ
+/// 動かすので、互いにつながった群れがまるごと遠くにあると、群れの中の相手に引き止められて戻れない（USB3 の seed 9 で、
+/// 相手が x 95〜145 にある LC の群れが x 54〜90 に残った。seed 14 では、32 ビットのカウンタのチェーンとその CE を作る
+/// LUT が、CE の入力から 70 列離れて残った）。群れの種は 2 通り: 相手の中央値から [`CLUSTER_DIST`] より離れた LC（群れは
+/// そういう LC だけでまとめる）と、[`CLUSTER_SEED_LEN`] より長い重要な接続の両端（群れは近くでつながる LC・チェーン
+/// 全部でまとめる）。群れの外の相手の中央値へ向かうずれ（その 1、1/2、1/4 倍）で全員を動かし（行き先の LC とは入れ替える）、
+/// 費用が下がった最初のずれを採る。どれも下がらなければ元へ戻す。動かした群れの数を返す。
+fn rescue_clusters(pl: &mut Placer, rng: &mut Rng) -> usize {
+    let n = pl.lc_loc.len();
+    let (b1, b2) = (pl.flat.base[1], pl.flat.base[2]);
+    let movable = |u: u32| u < b2;
+    let (mut xs, mut ys) = (Vec::new(), Vec::new());
+    let mut stray = vec![false; n];
+    for i in 0..n {
+        let Some((mx, my)) = partner_median(pl, i, &mut xs, &mut ys) else { continue };
+        let (x, y, _) = pl.lc_loc[i];
+        stray[i] = (mx - x as i64).abs() + (my - y as i64).abs() > CLUSTER_DIST;
+    }
+    // 種: (単位, 取り残された LC だけでまとめるか)
+    let mut seeds: Vec<(u32, bool)> = (0..n).filter(|&i| stray[i]).map(|i| (i as u32, true)).collect();
+    let mut long: Vec<(f64, u32)> = Vec::new();
+    for w in &pl.wires {
+        if w.crit < CLUSTER_SEED_CRIT {
+            continue;
+        }
+        let ((ax, ay), (bx, by)) = (pl.flat.at(w.from), pl.flat.at(w.to));
+        if (ax as i64 - bx as i64).abs() + (ay as i64 - by as i64).abs() > CLUSTER_SEED_LEN {
+            for u in [w.from.unit, w.to.unit] {
+                if movable(u) {
+                    long.push((w.crit, u));
+                }
+            }
+        }
+    }
+    long.sort_by(|a, b| b.0.total_cmp(&a.0));
+    seeds.extend(long.iter().map(|&(_, u)| (u, false)));
+    let nu = b2 as usize;
+    let (mut used, mut inside) = (vec![false; nu], vec![false; nu]);
+    let loc = |pl: &Placer, u: u32| -> (i64, i64) {
+        if u < b1 {
+            let (x, y, _) = pl.lc_loc[u as usize];
+            (x as i64, y as i64)
+        } else {
+            let (x, y) = pl.chain_loc[(u - b1) as usize];
+            (x as i64, y as i64)
+        }
+    };
+    let conns_of = |pl: &Placer, u: u32| -> Vec<usize> {
+        if u < b1 { pl.lc_conns[u as usize].to_vec() } else { pl.chain_conns[(u - b1) as usize].clone() }
+    };
+    let mut moved = 0;
+    let mut group: Vec<u32> = Vec::new();
+    let mut done: Vec<(u32, (usize, usize, usize))> = Vec::new();
+    for &(s, only_stray) in &seeds {
+        if used[s as usize] {
+            continue;
+        }
+        // 群れ: つながっていて近くにあるもの
+        group.clear();
+        group.push(s);
+        inside[s as usize] = true;
+        let mut k = 0;
+        while k < group.len() && group.len() < CLUSTER_MAX {
+            let u = group[k];
+            k += 1;
+            let (x, y) = loc(pl, u);
+            for c in conns_of(pl, u) {
+                let w = &pl.wires[c];
+                let o = if w.from.unit == u { w.to } else { w.from };
+                let j = o.unit;
+                if !movable(j) || inside[j as usize] || used[j as usize] || (only_stray && (j >= b1 || !stray[j as usize])) {
+                    continue;
+                }
+                let (jx, jy) = pl.flat.at(o);
+                if (jx as i64 - x).abs() + (jy as i64 - y).abs() > CLUSTER_LINK {
+                    continue;
+                }
+                inside[j as usize] = true;
+                group.push(j);
+                if group.len() >= CLUSTER_MAX {
+                    break;
+                }
+            }
+        }
+        // 群れの外の相手の中央値と、群れの位置の中央値
+        xs.clear();
+        ys.clear();
+        for &u in &group {
+            for c in conns_of(pl, u) {
+                let w = &pl.wires[c];
+                let o = if w.from.unit == u { w.to } else { w.from };
+                if movable(o.unit) && inside[o.unit as usize] {
+                    continue;
+                }
+                let (x, y) = pl.flat.at(o);
+                xs.push(x as i64);
+                ys.push(y as i64);
+            }
+        }
+        for &u in &group {
+            inside[u as usize] = false;
+        }
+        if group.len() < 2 || xs.is_empty() || group.len() >= CLUSTER_MAX {
+            continue;
+        }
+        let h = xs.len() / 2;
+        let (ox, oy) = (*xs.select_nth_unstable(h).1, *ys.select_nth_unstable(h).1);
+        let mut gx: Vec<i64> = group.iter().map(|&u| loc(pl, u).0).collect();
+        let mut gy: Vec<i64> = group.iter().map(|&u| loc(pl, u).1).collect();
+        let h = gx.len() / 2;
+        let (cx, cy) = (*gx.select_nth_unstable(h).1, *gy.select_nth_unstable(h).1);
+        let (dx, dy) = (ox - cx, oy - cy);
+        if dx.abs() + dy.abs() <= CLUSTER_DIST {
+            continue;
+        }
+        // チェーンを先に（行き先の LC を元の場所へ追い出すので、群れの LC はそのあと自分の行き先へ動く）
+        group.sort_by_key(|&u| std::cmp::Reverse(u >= b1));
+        let orig: Vec<(usize, usize, usize)> = group
+            .iter()
+            .map(|&u| if u < b1 { pl.lc_loc[u as usize] } else { let (x, y) = pl.chain_loc[(u - b1) as usize]; (x, y, 0) })
+            .collect();
+        for div in [1, 2, 4] {
+            let (sx, sy) = (dx / div, dy / div);
+            done.clear();
+            let mut sum = 0.0;
+            let mut tiles: Vec<(usize, usize)> = Vec::new();
+            for (k, &u) in group.iter().enumerate() {
+                let (x, y, _) = orig[k];
+                let (nx, ny) = (x as i64 + sx, y as i64 + sy);
+                if nx < 0 || ny < 0 || nx >= pl.cols as i64 || ny >= pl.rows as i64 {
+                    continue;
+                }
+                let (nx, ny) = (nx as usize, ny as usize);
+                if u < b1 {
+                    if !tiles.contains(&(x, y)) {
+                        tiles.push((x, y));
+                    }
+                    continue;
+                }
+                let (cx, cy) = pl.chain_loc[(u - b1) as usize];
+                if let Some(d) = move_chain(pl, rng, (u - b1) as usize, (nx, ny), f64::INFINITY) {
+                    sum += d;
+                    done.push((u, (cx, cy, 0)));
+                }
+            }
+            {
+                if let Some(d) = shift_tiles(pl, &tiles, (sx, sy), sum) {
+                    moved += 1;
+                    for &u in &group {
+                        used[u as usize] = true;
+                    }
+                    log::trace!("群れ {} 個を ({sx}, {sy}) 動かした（費用 {:.0}）", group.len(), sum + d);
+                    break;
+                }
+            }
+            for &(u, (x, y, _)) in done.iter().rev() {
+                if move_chain(pl, rng, (u - b1) as usize, (x, y), f64::INFINITY).is_none() {
+                    log::warn!("動かしたチェーンを元へ戻せない");
+                }
+            }
+        }
+    }
+    moved
+}
+
+/// タイルの中身（LC）を丸ごと `(sx, sy)` ずらす。行き先のタイルの中身は、行き先から動くタイルの元の位置を逆にたどって、
+/// 空いたタイルへ移す（平行移動なら逆向きにずらした位置）。チェーンなど LC 以外が元か行き先にあるタイルは動かさない。
+/// 全部を動かしてから正しさと費用を見て、費用の変化と `base` の和が負なら採って変化を返す。LC を 1 個ずつ動かすと、
+/// 行き先のスライスで動く LC と残る LC が混ざって FF の制御信号がぶつかる。
+fn shift_tiles(pl: &mut Placer, tiles: &[(usize, usize)], (sx, sy): (i64, i64), base: f64) -> Option<f64> {
+    pl.move_units(&[]);
+    let only_lc = |pl: &Placer, (x, y): (usize, usize)| pl.logic[y][x] && pl.occ[y][x].iter().all(|o| matches!(o, Occ::Free | Occ::Lc(_)));
+    let mut dest: FastMap<(usize, usize), (usize, usize)> = FastMap::default();
+    let mut pairs: Vec<((usize, usize), (usize, usize))> = Vec::new();
+    for &t in tiles {
+        let (nx, ny) = (t.0 as i64 + sx, t.1 as i64 + sy);
+        if nx < 0 || ny < 0 || nx >= pl.cols as i64 || ny >= pl.rows as i64 {
+            continue;
+        }
+        let d = (nx as usize, ny as usize);
+        if dest.contains_key(&d) || !only_lc(pl, t) || !only_lc(pl, d) {
+            continue;
+        }
+        dest.insert(d, t);
+        pairs.push((t, d));
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    let src: Vec<(usize, usize)> = pairs.iter().map(|p| p.0).collect();
+    // 行き先のタイルのうち、自分は動かないもの: 中身を空いたタイルへ
+    let n0 = pairs.len();
+    for k in 0..n0 {
+        let d = pairs[k].1;
+        if dest.contains_key(&d) && src.contains(&d) {
+            continue;
+        }
+        let mut t = pairs[k].0;
+        while let Some(&p) = dest.get(&t) {
+            t = p;
+        }
+        pairs.push((d, t));
+    }
+    // (LC, 元, 行き先)
+    let mut plan: Vec<(usize, (usize, usize, usize), (usize, usize, usize))> = Vec::new();
+    for &(a, b) in &pairs {
+        for z in 0..8 {
+            if let Occ::Lc(i) = pl.occ[a.1][a.0][z] {
+                if !pl.lc_can_go(i, b.0, b.1, z) || !pl.lc_reg_ok(i, b.0, b.1) {
+                    return None;
+                }
+                plan.push((i, (a.0, a.1, z), (b.0, b.1, z)));
+            }
+        }
+    }
+    if plan.is_empty() {
+        return None;
+    }
+    let apply = |pl: &mut Placer, fwd: bool| {
+        for &(_, p, q) in &plan {
+            let a = if fwd { p } else { q };
+            pl.occ[a.1][a.0][a.2] = Occ::Free;
+        }
+        for &(i, p, q) in &plan {
+            let b = if fwd { q } else { p };
+            pl.occ[b.1][b.0][b.2] = Occ::Lc(i);
+            pl.lc_loc[i] = b;
+        }
+    };
+    apply(pl, true);
+    if plan.iter().all(|&(_, p, q)| pl.slice_ok(p.0, p.1, p.2) && pl.slice_ok(q.0, q.1, q.2)) {
+        let (mut nets, mut conns, mut units) = (Vec::new(), Vec::new(), Vec::new());
+        for &(i, _, _) in &plan {
+            nets.extend(&pl.lc_nets[i]);
+            conns.extend(&pl.lc_conns[i]);
+            units.push(Unit::Lc(i));
+        }
+        nets.sort_unstable();
+        nets.dedup();
+        conns.sort_unstable();
+        conns.dedup();
+        let dc = pl.delta(&nets, &conns, &units);
+        if dc + base < 0.0 {
+            pl.commit(&nets, &conns);
+            return Some(dc);
+        }
+    }
+    apply(pl, false);
+    pl.move_units(&[]);
+    None
 }
 
 /// LC `i` を `(nx, ny, nz)` へ動かす（埋まっていれば入れ替える）。温度 `t` で受理したら費用の変化を返す。
