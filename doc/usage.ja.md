@@ -69,6 +69,11 @@ SystemVerilog として使えます。
 
 - **CST**: `IO_LOC`（ピン）と `IO_PORT`（IO の規格、プルアップ・プルダウン、駆動の強さなど）を読みます。
   文の終わりは `;` でも行の終わりでもかまいません。ほかの文は、警告を出して読み飛ばします。
+- **内蔵の SDRAM**（SDRAM 入りの GW1NR-9。GW1NR-LV9QN88C6/I5 など。PSRAM の QN88P は除く）: Gowin EDA と同じく、
+  上位のポートを `O_sdram_clk`・`O_sdram_cke`・`O_sdram_cs_n`・`O_sdram_ras_n`・`O_sdram_cas_n`・`O_sdram_wen_n`・
+  `O_sdram_dqm[1:0]`・`O_sdram_addr[11:0]`・`O_sdram_ba[1:0]`・`IO_sdram_dq[15:0]` という名前にすると、`IO_LOC` なしで
+  SDRAM の IO につながります（パッケージのピンではありません）。IO_TYPE は、`IO_PORT` で指定しなければ LVCMOS33 です。
+  IO の位置は Apicula の `doc/sdram.md` によります。
 - **配置の領域**（CST）: `GROUP g = { "*u_trace_tx/u_*" };` と `GRP_LOC g R[2:18]C[40:55];` で、名前の合う論理
   （LUT・FF・ALU・MUX2_LUT・SSRAM）を矩形（複数可）の中に置きます。矩形のあとに `exclusive` を書くと、ほかの論理を
   中に置きません。パターンは `*` を使え、階層の区切りは `/` でも `.` でもかまいません。合成で論理のセルの名前は

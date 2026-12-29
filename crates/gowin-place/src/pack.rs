@@ -144,6 +144,39 @@ fn bin16(v: u16) -> serde_json::Value {
     json!(format!("{v:016b}"))
 }
 
+/// GW1NR-9 の内蔵の SDRAM（SDRAM 版の QN88。QN88P は PSRAM）のポートの IO (x, y, A/B)。公式ツールは上位のポートの名前
+/// （O_sdram_clk・IO_sdram_dq など）で、パッケージに出ていない決まった IO に置く。位置は Apicula の doc/sdram.md
+/// （公式ツールに名前を渡して配置を見たもの）。
+fn sdram_io(partno: &str, port: &str, bit: usize) -> Option<(usize, usize, &'static str)> {
+    if !(partno.starts_with("GW1NR-") && partno.contains("9QN88") && !partno.contains("QN88P")) {
+        return None;
+    }
+    const DQ: [(usize, usize, &str); 16] = [
+        (29, 26, "A"), (29, 27, "A"), (29, 35, "A"), (29, 36, "A"), (29, 37, "A"), (29, 38, "A"), (29, 39, "A"), (29, 40, "A"),
+        (29, 16, "B"), (29, 17, "B"), (29, 18, "A"), (29, 18, "B"), (29, 19, "B"), (29, 20, "B"), (29, 21, "B"), (29, 22, "B"),
+    ];
+    const ADDR: [(usize, usize, &str); 12] = [
+        (1, 31, "A"), (1, 28, "A"), (1, 27, "A"), (1, 26, "A"), (1, 22, "B"), (1, 21, "B"),
+        (1, 18, "B"), (1, 18, "A"), (1, 14, "B"), (1, 14, "A"), (1, 31, "B"), (1, 9, "B"),
+    ];
+    let (r, c, i) = match (port, bit) {
+        ("IO_sdram_dq", b) if b < 16 => DQ[b],
+        ("O_sdram_addr", b) if b < 12 => ADDR[b],
+        ("O_sdram_clk", 0) => (1, 4, "B"),
+        ("O_sdram_cke", 0) => (1, 9, "A"),
+        ("O_sdram_cs_n", 0) => (1, 35, "B"),
+        ("O_sdram_cas_n", 0) => (1, 40, "B"),
+        ("O_sdram_ras_n", 0) => (1, 40, "A"),
+        ("O_sdram_wen_n", 0) => (1, 44, "A"),
+        ("O_sdram_dqm", 0) => (1, 44, "B"),
+        ("O_sdram_dqm", 1) => (1, 4, "A"),
+        ("O_sdram_ba", 0) => (1, 35, "A"),
+        ("O_sdram_ba", 1) => (1, 32, "A"),
+        _ => return None,
+    };
+    Some((c - 1, r - 1, i))
+}
+
 pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, gpio_pins: &[String]) -> Result<Packed> {
     let mut fixed = Vec::new();
 
@@ -190,6 +223,13 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         let Some(pin) = cst.loc.get(&bitname) else {
             // 差動の N 側は、ピンの指定がなければ P 側と同じタイルの B 側にする（下で決める）
             if crate::iologic::param_str(&d.cells[c], "DIFF").as_deref() == Some("N") {
+                continue;
+            }
+            // 内蔵の SDRAM のポート: 公式ツールと同じく名前で決まった IO に置く（パッケージのピンではないので CST に書けない）
+            if let Some((x, y, idx)) = sdram_io(partno, &pname, bit) {
+                d.cells[c].attrs.entry(String::from("IO_TYPE")).or_insert_with(|| json!("LVCMOS33"));
+                d.cells[c].bel = Some((x, y, format!("IOB{idx}")));
+                fixed.push(Fixed { cell: c, x, y });
                 continue;
             }
             bail!("IO {bitname} のピンが CST にない");

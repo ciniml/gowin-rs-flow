@@ -71,6 +71,11 @@ flip-flops with both an asynchronous set and an asynchronous reset, asynchronous
 
 - **CST**: `IO_LOC` (pin) and `IO_PORT` (IO standard, pull mode, drive strength, and so on). A statement can end
   with `;` or with the end of the line. Other statements produce a warning and are skipped.
+- **Embedded SDRAM** (GW1NR-9 with SDRAM, such as GW1NR-LV9QN88C6/I5; not the PSRAM QN88P): as in Gowin EDA, top
+  ports named `O_sdram_clk`, `O_sdram_cke`, `O_sdram_cs_n`, `O_sdram_ras_n`, `O_sdram_cas_n`, `O_sdram_wen_n`,
+  `O_sdram_dqm[1:0]`, `O_sdram_addr[11:0]`, `O_sdram_ba[1:0]` and `IO_sdram_dq[15:0]` go to the SDRAM's IOs without
+  `IO_LOC` (they are not package pins), with IO_TYPE LVCMOS33 unless `IO_PORT` says otherwise. The IO locations are
+  from Apicula's `doc/sdram.md`.
 - **Placement regions** (CST): `GROUP g = { "*u_trace_tx/u_*" };` with `GRP_LOC g R[2:18]C[40:55];` keeps the
   matching logic (LUTs, FFs, ALUs, MUX2_LUTs, SSRAM) inside the rectangles (several allowed). `exclusive` after the
   rectangles keeps other logic out. Patterns use `*`; `/` and `.` both separate hierarchy levels. Synthesis drops
