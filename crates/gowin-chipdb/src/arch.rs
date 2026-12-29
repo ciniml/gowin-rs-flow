@@ -110,6 +110,8 @@ pub enum BelType {
     Osc,
     /// SerDes のハードブロック（GW5AT-60B の `GTR12_QUADA`・`GTR12_UPARA`。BEL の名前は種類と同じ。ピンは周りのタイル）。
     Gtr,
+    /// クロックの切り替え器（`DCS0`・`DCS1`。出力は象限のスパイン）。
+    Dcs,
 }
 
 #[derive(Clone, Debug)]
@@ -822,6 +824,15 @@ impl Arch {
                 for c in dev.clkdiv5a.iter().filter(|c| (c.col as usize, c.row as usize) == (x, y)) {
                     let pins: Vec<(&str, String)> = c.pins.iter().map(|(k, w)| (k.as_str(), w.clone())).collect();
                     b.bel(x, y, &format!("CLKDIV_{}", c.idx), BelType::Clkdiv, &pins);
+                }
+                // DCS（gowin_arch_gen の extra_func の 'dcs'。BEL の名前は nextpnr と同じ DCS{番号}。入力から出力への PIP は作らない:
+                // DCS の出力のネットは、配線でスパインを出発点にする）
+                for c in dev.dcs.iter().filter(|c| (c.col as usize, c.row as usize) == (x, y)) {
+                    let mut pins: Vec<(String, String)> = vec![("CLKOUT".into(), c.clkout.clone()), ("SELFORCE".into(), c.selforce.clone())];
+                    pins.extend(c.clk.iter().enumerate().map(|(i, w)| (format!("CLK{i}"), w.clone())));
+                    pins.extend(c.clksel.iter().enumerate().map(|(i, w)| (format!("CLKSEL{i}"), w.clone())));
+                    let pins: Vec<(&str, String)> = pins.iter().map(|(k, w)| (k.as_str(), w.clone())).collect();
+                    b.bel(x, y, &format!("DCS{}", c.idx), BelType::Dcs, &pins);
                 }
                 // GW5A 系の PLLA（gowin_arch_gen の extra_func の 'pll'。BEL の名前は nextpnr と同じ PLL）
                 if let Some(p) = dev.plla.iter().find(|p| (p.col as usize, p.row as usize) == (x, y)) {

@@ -920,6 +920,7 @@ impl Packer<'_> {
                     self.fuses.set(self.db, c.x, c.y, b);
                 }
             }
+            "DCS" => self.dcs(c)?,
             "CLKDIV" => {
                 let av = iologic::clkdiv_attrvals(self.db, self.series, c)?;
                 let b = self.db.shortval_fuses(self.db.dev.ttyp(c.x, c.y), &av, "HCLK")?;
@@ -1150,6 +1151,26 @@ impl Packer<'_> {
         if bel.is_diff_p != (c.params.get("DIFF").map(|s| s.as_str()) == Some("P")) {
             bail!("X{}Y{}/IOB{}: P は IOBA、N は IOBB に置く", c.x, c.y, c.idx);
         }
+        Ok(())
+    }
+
+    /// DCS（gowin_pack の get_DCS_fuses）: 象限の番号の属性に DCS_MODE の値を入れ、タイルの longfuses の表 DCS6・DCS7 から
+    /// ヒューズを取る。DCS_MODE のない DCS は使っていない。
+    fn dcs(&mut self, c: &PlacedCell) -> Result<()> {
+        let Some(mode) = c.attrs.get("DCS_MODE") else { return Ok(()) };
+        let db = self.db;
+        let idx: u8 = c.idx.parse().map_err(|_| anyhow!("DCS の BEL の番号が不正: {}", c.idx))?;
+        let h = db
+            .dev
+            .dcs
+            .iter()
+            .find(|h| (h.col as usize, h.row as usize, h.idx) == (c.x, c.y, idx))
+            .ok_or_else(|| anyhow!("X{}Y{}/DCS{idx} は DCS の場所ではない", c.x, c.y))?;
+        let (q, table) = h.quadrant().ok_or_else(|| anyhow!("DCS の出力 {} の象限が分からない", h.clkout))?;
+        let mut av = HashSet::new();
+        db.add_attr_val("DCS", "dcs", &q.to_string(), mode.trim(), &mut av)?;
+        let b = db.longfuses_fuses(db.dev.ttyp(c.x, c.y), &av, table)?;
+        self.fuses.set(db, c.x, c.y, b);
         Ok(())
     }
 

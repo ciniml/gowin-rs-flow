@@ -79,6 +79,13 @@ pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
             }
             bail!("セル {cname}（{typ}）の BEL X{x}Y{y}/{belname} がモデルにない");
         };
+        // DCS の写し: 出力のスパインを、元の DCS の CLKOUT のネットの出発点に足す
+        if typ == "DCS"
+            && let Some(n) = c["attributes"]["DCS_CLKOUT_NET"].as_str()
+            && let Some(node) = ab.pin("CLKOUT")
+        {
+            drv.entry(n.to_string()).or_default().push(node);
+        }
         for port in conns.keys() {
             let out = c["port_directions"][port.as_str()].as_str() == Some("output");
             for (pname, n) in bits_of(port) {
@@ -172,6 +179,23 @@ pub fn write_routing(arch: &Arch, json: &mut Value, nets: &[RouteNet], routes: &
         }
         if let Some(a) = nn.get_mut(&net.name).and_then(|v| v["attributes"].as_object_mut()) {
             a.insert("ROUTING".into(), Value::String(s));
+        }
+    }
+    // DCS: 出力のスパインを配線で使わなかった DCS（終点のない象限の写し）は、DCS_MODE を外して使わないことにする
+    // （公式ツールと同じく、使う象限の DCS だけを設定する）
+    let used: std::collections::HashSet<NodeId> = routes.iter().flat_map(|r| r.used_sources.iter().copied()).collect();
+    if let Some(cells) = m["cells"].as_object_mut() {
+        for (_, c) in cells.iter_mut().filter(|(_, c)| c["type"] == "DCS") {
+            let node = c["attributes"]["NEXTPNR_BEL"].as_str().and_then(|b| {
+                let (xy, name) = b.split_once('/')?;
+                let (x, y) = xy.strip_prefix('X')?.split_once('Y')?;
+                arch.bel(x.parse().ok()?, y.parse().ok()?, name)?.pin("CLKOUT")
+            });
+            if node.is_some_and(|n| !used.contains(&n))
+                && let Some(a) = c["attributes"].as_object_mut()
+            {
+                a.remove("DCS_MODE");
+            }
         }
     }
     // GW5A 系: IO ロジックの FCLK がどの HCLK の線（HCLK{辺}{j}）から来たかを IOLOGIC_FCLK = HCLK_OUT{j} に書く

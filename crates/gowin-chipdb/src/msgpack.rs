@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use rmpv::Value;
 
-use crate::{AloneTable, Bel, Coord, Device, FeatureTable, Clkdiv5a, Jtag, PipTable, Plla, Tile};
+use crate::{AloneTable, Bel, Coord, Device, FeatureTable, Clkdiv5a, Dcs, Jtag, PipTable, Plla, Tile};
 
 pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     let f = std::fs::File::open(path)?;
@@ -77,6 +77,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     };
     let shortval = fuse_tables("shortval")?;
     let longval = fuse_tables("longval")?;
+    let longfuses = fuse_tables("longfuses").unwrap_or_default();
 
     let mut const_fuses = HashMap::new();
     for (k, f) in map(get(top, "const")?)? {
@@ -196,6 +197,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     let mut pll_slots = HashMap::new();
     let mut plla = Vec::new();
     let mut clkdiv5a = Vec::new();
+    let mut dcs = Vec::new();
     let mut osc = None;
     for (k, f) in map(get(top, "extra_func")?)? {
         let k = arr(k)?;
@@ -233,6 +235,21 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
                 Ok(v)
             };
             plla.push(Plla { row: int(&k[0])? as u32, col: int(&k[1])? as u32, inputs: ports("inputs")?, outputs: ports("outputs")? });
+        }
+        if let Ok(Value::Map(dm)) = get(fm, "dcs") {
+            for (i, b) in dm {
+                let Value::Map(b) = b else { continue };
+                let list = |k: &str| -> Result<Vec<String>> { arr(get(b, k)?)?.iter().map(|w| Ok(str(w)?.to_string())).collect() };
+                dcs.push(Dcs {
+                    row: int(&k[0])? as u32,
+                    col: int(&k[1])? as u32,
+                    idx: int(i)? as u8,
+                    clkout: str(get(b, "clkout")?)?.to_string(),
+                    clk: list("clk")?,
+                    clksel: list("clksel")?,
+                    selforce: str(get(b, "selforce")?)?.to_string(),
+                });
+            }
         }
         if let Ok(Value::Map(om)) = get(fm, "osc")
             && let Ok(t) = get(om, "type")
@@ -287,6 +304,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
         logicinfo,
         shortval,
         longval,
+        longfuses,
         const_fuses,
         hclk_pips,
         io_cfg,
@@ -299,6 +317,10 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
         clkdiv5a: {
             clkdiv5a.sort_by_key(|c: &Clkdiv5a| (c.row, c.col, c.idx));
             clkdiv5a
+        },
+        dcs: {
+            dcs.sort_by_key(|c: &Dcs| (c.row, c.col, c.idx));
+            dcs
         },
         osc,
         io2hclk,

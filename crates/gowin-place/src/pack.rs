@@ -177,6 +177,64 @@ fn sdram_io(partno: &str, port: &str, bit: usize) -> Option<(usize, usize, &'sta
     Some((c - 1, r - 1, i))
 }
 
+/// DCS 1 個の CLKOUT のネットを、写しの DCS の出力として配線の出発点に足すための属性（値はネットの名前）。
+pub const DCS_CLKOUT_NET: &str = "DCS_CLKOUT_NET";
+
+/// DCS（クロックの切り替え器）を置く。ハードウェアの DCS 1 個は 1 つの象限のスパイン 1 本だけを駆動するので、nextpnr の
+/// route_dcs_net と同じく、論理の DCS 1 個を象限ごとの DCS で作る（入力はすべて同じネット）。元のセルを最初の象限に置き、
+/// ほかの象限には写しを置いて、CLKOUT のネットの名前を [`DCS_CLKOUT_NET`] に入れる（配線は、どの写しの出力のスパインからも
+/// 出発できる）。DCS_MODE（既定 RISING）は属性にする（gowin_pack と同じ）。定数の CLK 入力はつながない。
+fn pack_dcs(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> {
+    let cells: Vec<CellId> = (0..d.cells.len()).filter(|&c| !d.cells[c].dead && d.cells[c].typ == "DCS").collect();
+    if cells.is_empty() {
+        return Ok(());
+    }
+    let mut quads: Vec<u8> = dev.dcs.iter().filter_map(|c| c.quadrant().map(|q| q.0)).collect();
+    quads.sort();
+    quads.dedup();
+    if quads.is_empty() {
+        bail!("このデバイスには DCS がない");
+    }
+    let mut used = vec![false; dev.dcs.len()];
+    for c in cells {
+        let name = d.cells[c].name.clone();
+        let mode = d.cells[c].params.get("DCS_MODE").and_then(|v| v.as_str()).unwrap_or("RISING").trim_matches('"').to_string();
+        for i in 0..4 {
+            let p = format!("CLK{i}");
+            if d.cells[c].port(&p).is_some_and(|n| n == d.gnd || n == d.vcc) {
+                d.cells[c].ports.retain(|q| q.name != p);
+            }
+        }
+        let out = d.cells[c].port("CLKOUT").ok_or_else(|| anyhow!("DCS {name} の CLKOUT がつながっていない"))?;
+        let inputs: Vec<(String, NetId)> = d.cells[c].ports.iter().filter(|p| p.name != "CLKOUT").filter_map(|p| Some((p.name.clone(), p.net?))).collect();
+        for (k, &q) in quads.iter().enumerate() {
+            // 象限ごとに、空いている DCS（DCS6 の側を先に）
+            let pick = (0..dev.dcs.len())
+                .filter(|&i| !used[i] && dev.dcs[i].quadrant().is_some_and(|x| x.0 == q))
+                .min_by_key(|&i| dev.dcs[i].quadrant().map(|x| x.1));
+            let Some(i) = pick else { bail!("象限 {q} の DCS が足りない（{name}）") };
+            used[i] = true;
+            let h = &dev.dcs[i];
+            let (x, y) = (h.col as usize, h.row as usize);
+            let cell = if k == 0 {
+                c
+            } else {
+                let n = d.add_cell(&format!("{name}$q{q}"), "DCS");
+                for (p, net) in &inputs {
+                    d.connect(n, p, Dir::In, *net);
+                }
+                let out_name = d.nets[out].name.clone();
+                d.cells[n].attrs.insert(DCS_CLKOUT_NET.into(), json!(out_name));
+                n
+            };
+            d.cells[cell].attrs.insert("DCS_MODE".into(), json!(mode));
+            d.cells[cell].bel = Some((x, y, format!("DCS{}", h.idx)));
+            fixed.push(Fixed { cell, x, y });
+        }
+    }
+    Ok(())
+}
+
 pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, gpio_pins: &[String]) -> Result<Packed> {
     let mut fixed = Vec::new();
 
@@ -340,6 +398,8 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         d.cells[c].bel = Some((x, y, "PLL".into()));
         fixed.push(Fixed { cell: c, x, y });
     }
+
+    pack_dcs(d, dev, &mut fixed)?;
 
     // GW5A 系の PLLA: CST の INS_LOC があればその場所、なければ DB の extra_func の場所に (row, col) の順に置く。
     // つながっていない入力は GND にする

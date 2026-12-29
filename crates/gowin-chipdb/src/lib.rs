@@ -94,6 +94,8 @@ pub struct Device {
     pub shortval: HashMap<u32, HashMap<String, FeatureTable>>,
     /// タイル種別 → 表名 → 機能の 16 組 → ヒューズ。
     pub longval: HashMap<u32, HashMap<String, FeatureTable>>,
+    /// `longfuses`（DCS6・DCS7 など。longval とは別の表）。
+    pub longfuses: HashMap<u32, HashMap<String, FeatureTable>>,
     /// タイル種別 → 常に立てるヒューズ。
     pub const_fuses: HashMap<u32, Vec<Coord>>,
     /// (row, col) → HCLK の PIP（位置に依存するのでタイル種別とは別）。
@@ -108,6 +110,8 @@ pub struct Device {
     pub plla: Vec<Plla>,
     /// GW5A 系の CLKDIV（`extra_func[(row, col)]['clkdiv']`）。(row, col, 番号) の順に並べる。
     pub clkdiv5a: Vec<Clkdiv5a>,
+    /// クロックの切り替え器 DCS（`extra_func[(row, col)]['dcs']`）。(row, col, 番号) の順に並べる。
+    pub dcs: Vec<Dcs>,
     /// 内蔵発振器の BEL (row, col, 種類)（`extra_func[(row, col)]['osc']['type']`。GW5A 系は `OSCA`）。
     pub osc: Option<(u32, u32, String)>,
     /// GW5A 系の IO の位置 (row, col) → その IO ロジックの FCLK に届く HCLK の番号（`io2hclk`）。
@@ -180,6 +184,34 @@ pub struct Clkdiv5a {
     pub idx: u8,
     /// ピン → タイルのワイヤ名（HCLKIN・RESETN・CALIB・CLKOUT）。
     pub pins: Vec<(String, String)>,
+}
+
+/// DCS の BEL（`DCS{idx}`）。1 個が 1 つの象限のスパイン 1 本（SPINE6・7・14・15・22・23・30・31）を駆動する。
+#[derive(Clone, Debug)]
+pub struct Dcs {
+    pub row: u32,
+    pub col: u32,
+    pub idx: u8,
+    /// 出力のスパインのワイヤ。
+    pub clkout: String,
+    /// CLK0〜3 の入力のワイヤ。
+    pub clk: Vec<String>,
+    /// CLKSEL0〜3 の入力のワイヤ。
+    pub clksel: Vec<String>,
+    pub selforce: String,
+}
+
+impl Dcs {
+    /// 象限の番号（gowin_pack の dcs_spine2quadrant_idx。1〜4）と、ヒューズの表の名前（DCS6・DCS7）。
+    pub fn quadrant(&self) -> Option<(u8, &'static str)> {
+        let n: u32 = self.clkout.strip_prefix("SPINE")?.parse().ok()?;
+        let q = (n / 8 + 1) as u8;
+        match n % 8 {
+            6 => Some((q, "DCS6")),
+            7 => Some((q, "DCS7")),
+            _ => None,
+        }
+    }
 }
 
 /// GW5A 系の PLLA の BEL。
@@ -529,6 +561,17 @@ impl ChipDb {
             .get(&ttyp)
             .and_then(|m| m.get(table))
             .ok_or_else(|| anyhow!("longval[{ttyp}][{table}] がない"))?;
+        Ok(table_fuses(av, t.iter().map(|(k, f)| (k.as_slice(), f.as_slice()))))
+    }
+
+    /// `longfuses[ttyp][table]` の行（gowin_pack の get_long_fuses を longfuses の表に使うもの。DCS）。
+    pub fn longfuses_fuses(&self, ttyp: u32, av: &HashSet<i64>, table: &str) -> Result<HashSet<Coord>> {
+        let t = self
+            .dev
+            .longfuses
+            .get(&ttyp)
+            .and_then(|m| m.get(table))
+            .ok_or_else(|| anyhow!("longfuses[{ttyp}][{table}] がない"))?;
         Ok(table_fuses(av, t.iter().map(|(k, f)| (k.as_slice(), f.as_slice()))))
     }
 

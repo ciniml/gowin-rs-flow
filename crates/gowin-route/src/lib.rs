@@ -78,6 +78,8 @@ pub fn bel_pin<'a>(cell_type: &str, port: &'a str) -> Option<&'a str> {
         // PLLA の CLKIN_PAD: ピンからの専用の入力（パッキングで CLKIN から付け替えたもの）。配線しない
         "PLLA" if p == "CLKIN_PAD" => None,
         "rPLL" | "PLLA" => Some(p),
+        // DCS: ピン名はポート名と同じ（CLKSEL は CLKSEL0〜3）
+        "DCS" => Some(p),
         // GW5A 系の内蔵発振器
         "OSCA" => same(&["OSCOUT", "OSCEN"]),
         // nextpnr のパッキング後の BSRAM（ピン名は DO0、ADA3、CLKB など）

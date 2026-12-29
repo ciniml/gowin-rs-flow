@@ -104,7 +104,7 @@ SystemVerilog として使えます。
 
 | 種類 | プリミティブ |
 |---|---|
-| クロック | `rPLL`、`PLLA`（GW5A）、`OSCA`（GW5A。OSCOUT = 210 MHz / FREQ_DIV で、STA はこの周期を使います）、`CLKDIV` |
+| クロック | `rPLL`、`PLLA`（GW5A）、`OSCA`（GW5A。OSCOUT = 210 MHz / FREQ_DIV で、STA はこの周期を使います）、`CLKDIV`、`DCS`（GW1N。論理の DCS 1 個を、クロックが通る象限のスパインごとのハードウェアの DCS にします） |
 | IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY`（入力・出力、固定の遅延。GW1N・GW2A） |
 | 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF`、`ELVDS_IOBUF`、`TLVDS_IOBUF`（`IO`・`IOB` はトップの inout ポートに直接つなぐ） |
 | メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |

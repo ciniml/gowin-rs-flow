@@ -9,7 +9,6 @@ use serde_json::Value;
 
 use crate::delay::{Delay, DelayModel, Edge};
 use crate::graph::{Analysis, CellIn, Domain, PinId, TimingGraph};
-use crate::route_delay::tree_delays;
 
 pub struct PnrTiming {
     pub graph: TimingGraph,
@@ -26,6 +25,8 @@ pub struct PnrTiming {
     pub nodes: HashMap<PinId, NodeId>,
     /// PLL の出力のクロック: 出力ネット → (入力ネット, 入力の周波数 [MHz]（FCLKIN）, 倍率 = 分子 / 分母)。
     pub derived: HashMap<usize, Derived>,
+    /// ネット → 駆動するピンのほかの出発点（象限ごとの DCS の写しの出力。属性 DCS_CLKOUT_NET）。
+    pub extra_sources: HashMap<usize, Vec<NodeId>>,
 }
 
 /// [`PnrTiming::iologic_spread`] の 1 行。
@@ -187,6 +188,7 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
     let mut cells = Vec::new();
     let mut derived = HashMap::new();
     let mut nodes: HashMap<(usize, String), NodeId> = HashMap::new();
+    let mut extra_sources: HashMap<usize, Vec<NodeId>> = HashMap::new();
     for (cname, c) in m["cells"].as_object().into_iter().flatten() {
         let typ = c["type"].as_str().unwrap_or("").to_string();
         if typ == "GOWIN_VCC" || typ == "GOWIN_GND" {
@@ -197,6 +199,13 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
             let (x, y) = xy.strip_prefix('X')?.split_once('Y')?;
             arch.bel(x.parse().ok()?, y.parse().ok()?, name)
         });
+        if typ == "DCS"
+            && let Some(net) = c["attributes"]["DCS_CLKOUT_NET"].as_str()
+            && let Some(node) = bel.and_then(|b| b.pin("CLKOUT"))
+            && let Some(n) = net_names.iter().position(|x| x == net).or_else(|| net_aliases.iter().position(|a| a.iter().any(|x| x == net)))
+        {
+            extra_sources.entry(n).or_default().push(node);
+        }
         let ci = cells.len();
         let mut ports = Vec::new();
         for (port, bits) in c["connections"].as_object().into_iter().flatten() {
@@ -255,6 +264,13 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
                 derived.insert(o, Derived { clkin: None, fclkin_mhz: 210.0, mul: 1, div: div.max(1) });
             }
         }
+        if typ == "DCS" {
+            // 出力 = 選んだ入力。周期は CLK0 のもの（SDC で出力のネットにクロックを与えれば、そちらを使う）
+            let find = |p: &str| ports.iter().find(|x| x.0 == p).map(|x| x.2);
+            if let Some(o) = find("CLKOUT") {
+                derived.insert(o, Derived { clkin: find("CLK0").or_else(|| find("CLK1")), fclkin_mhz: 100.0, mul: 1, div: 1 });
+            }
+        }
         if typ == "CLKDIV" {
             // 出力 = 入力（HCLKIN）の 1/DIV_MODE
             let find = |p: &str| ports.iter().find(|x| x.0 == p).map(|x| x.2);
@@ -293,7 +309,7 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
 
     let nodes: HashMap<PinId, NodeId> = nodes.into_iter().map(|(k, v)| (graph.pin_index[&k], v)).collect();
     let route = vec![Delay::default(); graph.pins.len()];
-    let mut t = PnrTiming { graph, net_names, net_aliases, net_port, route, unrouted: 0, nodes, derived };
+    let mut t = PnrTiming { graph, net_names, net_aliases, net_port, route, unrouted: 0, nodes, derived, extra_sources };
     for (n, r) in routing.iter().enumerate() {
         let parts: Vec<&str> = r.split(';').collect();
         let mut pips = Vec::new();
@@ -310,8 +326,10 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
 impl PnrTiming {
     /// ネットの配線遅延を計算し直す。
     pub fn set_net_route(&mut self, arch: &Arch, dm: &DelayModel, net: usize, pips: &[PipId]) {
-        let Some(src) = self.graph.driver[net].and_then(|p| self.nodes.get(&p)) else { return };
-        let d = tree_delays(arch, dm, *src, pips);
+        let Some(&src) = self.graph.driver[net].and_then(|p| self.nodes.get(&p)) else { return };
+        let mut srcs = vec![src];
+        srcs.extend(self.extra_sources.get(&net).into_iter().flatten());
+        let d = crate::route_delay::tree_delays_from(arch, dm, &srcs, pips);
         for &s in &self.graph.sinks[net] {
             let Some(node) = self.nodes.get(&s) else { continue };
             match d.get(node) {

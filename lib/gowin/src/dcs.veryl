@@ -1,0 +1,28 @@
+/// Gowin のクロックの切り替え器 DCS のラッパー（GW1N）。CLKSEL（ワンホット）で CLK0〜3 のどれを CLKOUT に出すかを選ぶ。
+/// DCS_MODE: "RISING"・"FALLING"（切り替えでグリッチを出さない）、"CLK0"〜"CLK3"（固定）など（UG286）。
+/// CLKOUT はグローバルクロック網に出る。CLKSEL は CLKOUT とは別のクロックの FF から駆動してよい。
+pub module DCS #(
+    param DCS_MODE: string = "RISING",
+) (
+    CLK0    : input  'a clock   ,
+    CLK1    : input  'b clock   ,
+    CLK2    : input  'c clock   ,
+    CLK3    : input  'd clock   ,
+    CLKSEL  : input  'e logic<4>,
+    SELFORCE: input  'e logic   ,
+    CLKOUT  : output 'o clock   ,
+) {
+    unsafe (cdc) {
+        inst u_prim: $sv::DCS #(
+            DCS_MODE,
+        ) (
+            CLKOUT  ,
+            CLKSEL  ,
+            CLK0    ,
+            CLK1    ,
+            CLK2    ,
+            CLK3    ,
+            SELFORCE,
+        );
+    }
+}

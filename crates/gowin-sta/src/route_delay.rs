@@ -8,6 +8,11 @@ use crate::delay::{Delay, DelayModel};
 
 /// 配線の木の各ノードまでの遅延。ドライバのノードからの和で、`pips` は木になっていること。
 pub fn tree_delays(arch: &Arch, dm: &DelayModel, source: NodeId, pips: &[PipId]) -> HashMap<NodeId, Delay> {
+    tree_delays_from(arch, dm, &[source], pips)
+}
+
+/// 出発点が複数ある木（象限ごとの DCS の出力のスパインから出るクロックなど）の [`tree_delays`]。
+pub fn tree_delays_from(arch: &Arch, dm: &DelayModel, sources: &[NodeId], pips: &[PipId]) -> HashMap<NodeId, Delay> {
     // ノードから出る PIP の負荷の合計
     let mut load: HashMap<NodeId, Delay> = HashMap::new();
     let mut up: HashMap<NodeId, PipId> = HashMap::new();
@@ -18,7 +23,9 @@ pub fn tree_delays(arch: &Arch, dm: &DelayModel, source: NodeId, pips: &[PipId])
         up.insert(pp.to, p);
     }
     let mut res: HashMap<NodeId, Delay> = HashMap::new();
-    res.insert(source, Delay::default());
+    for &source in sources {
+        res.insert(source, Delay::default());
+    }
     for &p in pips {
         // 遅延が決まっているノードまでさかのぼってから下る
         let mut stack = Vec::new();
