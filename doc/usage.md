@@ -75,7 +75,8 @@ flip-flops with both an asynchronous set and an asynchronous reset, asynchronous
   ports named `O_sdram_clk`, `O_sdram_cke`, `O_sdram_cs_n`, `O_sdram_ras_n`, `O_sdram_cas_n`, `O_sdram_wen_n`,
   `O_sdram_dqm[1:0]`, `O_sdram_addr[11:0]`, `O_sdram_ba[1:0]` and `IO_sdram_dq[15:0]` go to the SDRAM's IOs without
   `IO_LOC` (they are not package pins), with IO_TYPE LVCMOS33 unless `IO_PORT` says otherwise. The IO locations are
-  from Apicula's `doc/sdram.md`.
+  from Apicula's `doc/sdram.md`. Bank 2 (the SDRAM's DQ side) is fixed at 3.3 V, as in Gowin EDA (CT1136), so
+  other IOs in bank 2 must be 3.3 V standards.
 - **Placement regions** (CST): `GROUP g = { "*u_trace_tx/u_*" };` with `GRP_LOC g R[2:18]C[40:55];` keeps the
   matching logic (LUTs, FFs, ALUs, MUX2_LUTs, SSRAM) inside the rectangles (several allowed). `exclusive` after the
   rectangles keeps other logic out. Patterns use `*`; `/` and `.` both separate hierarchy levels. Synthesis drops
@@ -106,7 +107,7 @@ bodies, and the tool turns them into Gowin cells.
 | Group | Primitives |
 |---|---|
 | Clock | `rPLL`, `PLLA` (GW5A), `OSCA` (GW5A; OSCOUT = 210 MHz / FREQ_DIV, and STA uses that period), `CLKDIV` |
-| IO logic | `OSER4`, `OSER8`, `OSER10`, `ODDR`, `IDES4`, `IDES8`, `IDES10`, `IDDR`, `IODELAY` |
+| IO logic | `OSER4`, `OSER8`, `OSER10`, `ODDR`, `IDES4`, `IDES8`, `IDES10`, `IDDR`, `IODELAY` (input or output, static delay; GW1N/GW2A) |
 | Differential IO | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF`, `ELVDS_IOBUF`, `TLVDS_IOBUF` (`IO` and `IOB` connected straight to top-level inout ports) |
 | Memory | `SDPB`, `pROM` (inferred memories need no wrapper; see below) |
 | DSP | `MULTALU18X18`, `MULTADDALU18X18` (multiplications are inferred); GW5A: `MULT12X12`, `MULTALU27X18`, `MULTADDALU12X12`, `MULT27X36` (operator chains CASO → CASI, and MULTALU27X18 shift chains of the A input SOA → SIA, are placed in adjacent DSP tiles; multiplications are inferred) |

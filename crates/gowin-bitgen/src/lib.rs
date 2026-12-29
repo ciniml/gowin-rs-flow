@@ -283,9 +283,16 @@ impl Series {
 
 /// VCCIO が 3.3 V に固定されたバンク。GW2AR-18C は内蔵の SDRAM のポートがあるバンク 2・3・6・7
 /// （Gowin の公式ツールで、ほかの電圧の IO を置くと CT1136 "vccio(3.3) is locked by … embedded port" になる。
-/// 使っていなくても 3.3 V にする。QN88 で確かめた）。
+/// 使っていなくても 3.3 V にする。QN88 で確かめた）。SDRAM 入りの GW1NR-9（QN88。PSRAM の QN88P ではない）はバンク 2
+/// （公式ツール 1.9.12 で、バンク 0〜3 に LVCMOS18 を置いて CT1136 になったのはバンク 2 だけ）。
 fn locked_3v3_banks(partno: &str) -> &'static [i64] {
-    if partno.starts_with("GW2AR-") { &[2, 3, 6, 7] } else { &[] }
+    if partno.starts_with("GW2AR-") {
+        &[2, 3, 6, 7]
+    } else if partno.starts_with("GW1NR-") && partno.contains("9QN88") && !partno.contains("QN88P") {
+        &[2]
+    } else {
+        &[]
+    }
 }
 /// VCCIO を共有するバンク。GW5A-25A の MBGA121N はバンク 0・1 と 6・7（公式ツールで、片方のバンクに LVDS25 だけを置くと、
 /// IO のないもう片方も 2.5 V になる。片方に LVCMOS33 があれば両方 3.3 V）。

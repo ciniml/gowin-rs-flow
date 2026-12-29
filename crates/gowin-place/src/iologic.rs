@@ -125,9 +125,72 @@ fn remove_port(d: &mut Design, c: CellId, port: &str) {
     d.cells[c].ports.retain(|p| p.name != port);
 }
 
-pub fn pack(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> {
+/// 出力の IODELAY（DO がパッドの出力のバッファの I だけにつながるもの）を、IO ロジックの中の遅延にする（nextpnr の
+/// pack_iodelay と同じ）。DI を出力の IO ロジック（ODDR など）が駆動していればそのセルの遅延にし、そうでなければ
+/// 中身のない IO ロジック `IOLOGICO_EMPTY`（OUTMODE=EMPTY）を同じ IO に置いて、DI のネットをバッファの I へ直接つなぐ。
+/// 遅延は C_STATIC_DLY の固定の値だけ（SDTAP・VALUE・SETN は定数のときだけ）。
+fn output_iodelay(d: &mut Design, fixed: &mut Vec<Fixed>, used: &mut HashSet<(usize, usize, String)>) -> Result<()> {
     let (drv, users) = d.net_users();
+    for c in 0..d.cells.len() {
+        if d.cells[c].dead || d.cells[c].typ != "IODELAY" {
+            continue;
+        }
+        let name = d.cells[c].name.clone();
+        let Some(n_do) = d.cells[c].port("DO") else { continue };
+        let ob = match users[n_do].as_slice() {
+            [(u, p)] if p == "I" && matches!(d.cells[*u].typ.as_str(), "OBUF" | "TBUF" | "IOBUF") && d.nets[n_do].top_port.is_none() => *u,
+            _ => continue,
+        };
+        let n_di = d.cells[c].port("DI").ok_or_else(|| anyhow!("{name} の DI がつながっていない"))?;
+        if d.cells[c].port("DF").is_some_and(|f| !users[f].is_empty()) {
+            bail!("{name} の DF は未対応");
+        }
+        for p in ["SDTAP", "VALUE", "SETN"] {
+            if d.cells[c].port(p).is_some_and(|n| n != d.gnd && n != d.vcc) {
+                bail!("{name}: 出力の IODELAY の動的な遅延（{p}）は未対応");
+            }
+        }
+        let dly = d.cells[c].params.get("C_STATIC_DLY").cloned().unwrap_or(json!(0));
+        // DI を出力の IO ロジックが駆動していれば、その遅延にする
+        if let Some((u, q)) = &drv[n_di]
+            && is_out(&d.cells[*u].typ)
+            && users[n_di].len() == 1
+        {
+            let (u, q) = (*u, q.clone());
+            remove_port(d, u, &q);
+            d.connect(u, &q, Dir::Out, n_do);
+            d.cells[u].params.insert("C_STATIC_DLY".into(), dly);
+            d.cells[u].attrs.insert("IODELAY".into(), json!("OUT"));
+            d.cells[c].ports.clear();
+            d.cells[c].dead = true;
+            continue;
+        }
+        let (x, y, ib) = d.cells[ob].bel.clone().ok_or_else(|| anyhow!("{} のピンが決まっていない", d.cells[ob].name))?;
+        let site = ib.strip_prefix("IOB").ok_or_else(|| anyhow!("{} が IOB に置かれていない", d.cells[ob].name))?.to_string();
+        let bel = format!("IOLOGIC{site}O");
+        if !used.insert((x, y, bel.clone())) {
+            bail!("X{x}Y{y}/{bel} を複数の IO ロジックが使う（{name}）");
+        }
+        remove_port(d, ob, "I");
+        d.connect(ob, "I", Dir::In, n_di);
+        d.cells[ob].params.insert("IOLOGIC_IOB".into(), json!(1));
+        let e = &mut d.cells[c];
+        e.ports.clear();
+        e.typ = "IOLOGICO_EMPTY".into();
+        e.params.clear();
+        e.params.insert("OUTMODE".into(), json!("EMPTY"));
+        e.params.insert("C_STATIC_DLY".into(), dly);
+        e.attrs.insert("IODELAY".into(), json!("OUT"));
+        e.bel = Some((x, y, bel));
+        fixed.push(Fixed { cell: c, x, y });
+    }
+    Ok(())
+}
+
+pub fn pack(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> {
     let mut used: HashSet<(usize, usize, String)> = HashSet::new();
+    output_iodelay(d, fixed, &mut used)?;
+    let (drv, users) = d.net_users();
     for c in 0..d.cells.len() {
         let t = d.cells[c].typ.clone();
         if d.cells[c].dead || !(is_out(&t) || is_in(&t)) {

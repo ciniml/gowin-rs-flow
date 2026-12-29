@@ -20,7 +20,7 @@ pub fn port_bit_name(port: &str, width: usize, i: usize) -> String {
 pub fn is_iologic(t: &str) -> bool {
     matches!(
         t,
-        "OSER4" | "OSER8" | "OSER10" | "OVIDEO" | "ODDR" | "ODDRC" | "IDES4" | "IDES8" | "IDES10" | "IVIDEO" | "IDDR" | "IDDRC" | "IOLOGIC_DUMMY"
+        "OSER4" | "OSER8" | "OSER10" | "OVIDEO" | "ODDR" | "ODDRC" | "IDES4" | "IDES8" | "IDES10" | "IVIDEO" | "IDDR" | "IDDRC" | "IOLOGIC_DUMMY" | "IOLOGICO_EMPTY"
     )
 }
 

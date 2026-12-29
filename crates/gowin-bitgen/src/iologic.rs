@@ -17,6 +17,7 @@ pub fn is_iologic(t: &str) -> bool {
     is_io_ff(t) || matches!(
         t,
         "IOLOGIC_DUMMY"
+            | "IOLOGICO_EMPTY"
             | "ODDR"
             | "ODDRC"
             | "OSER4"
@@ -164,8 +165,8 @@ pub fn io_ff_attrvals(db: &ChipDb, c: &PlacedCell, cells: &[PlacedCell], gw5: bo
 /// IO ロジックのセル 1 個の属性値（`IOLOGIC` の表の番号）。`main` は本体（IOLOGIC_DUMMY 以外は `c` 自身）。
 pub fn attrvals(db: &ChipDb, c: &PlacedCell, main: &PlacedCell) -> Result<HashSet<i64>> {
     let iodelay = c.attrs.get("IODELAY").map(|s| s.trim().to_string());
-    if iodelay.as_deref().is_some_and(|v| v != "IN") {
-        bail!("出力の IODELAY は未対応");
+    if iodelay.as_deref().is_some_and(|v| v != "IN" && v != "OUT") {
+        bail!("IODELAY={} は不正", iodelay.as_deref().unwrap_or(""));
     }
     let t = c.typ.as_str();
     // ODDR・IDDR は FCLK を使わない（gowin_pack は `set_iologic_bel_fclk` を呼ばない）
@@ -187,7 +188,9 @@ pub fn attrvals(db: &ChipDb, c: &PlacedCell, main: &PlacedCell) -> Result<HashSe
     push("GSR", if sr_param(c, main, "GSREN") == "TRUE" { "ENGSR" } else { "DISGSR" });
 
     let get = |k: &str| c.params.get(k).cloned().ok_or_else(|| anyhow!("{k} がない"));
-    if is_out {
+    if t == "IOLOGICO_EMPTY" {
+        // 中身のない IO ロジック（出力の IODELAY だけ。`get_IOLOGICO_EMPTY_fuses`）: 共通の属性と遅延だけ
+    } else if is_out {
         // get_out_iologic_attrs
         if let Some(v) = c.params.get("UPDATE") {
             push("UPDATE", v);
@@ -252,9 +255,10 @@ pub fn attrvals(db: &ChipDb, c: &PlacedCell, main: &PlacedCell) -> Result<HashSe
         }
     }
 
-    // 入力の IODELAY（gowin_pack の handle_iodelay）。動的な制御（SDTAP・VALUE・SETN）はピンをつなぐだけ
-    if iodelay.is_some() {
-        for a in ["INDEL", "CLKOMUX", "IMARG", "INDEL_0", "INDEL_1"] {
+    // IODELAY（gowin_pack の handle_iodelay）。動的な制御（SDTAP・VALUE・SETN）はピンをつなぐだけ
+    if let Some(dir) = &iodelay {
+        let del = if dir == "OUT" { "OUTDEL" } else { "INDEL" };
+        for a in [del, "CLKOMUX", "IMARG", "INDEL_0", "INDEL_1"] {
             av.push((a, "ENABLE".into()));
         }
         // C_STATIC_DLY（0〜127）。2 進の文字列か 10 進の数で来る
@@ -271,6 +275,14 @@ pub fn attrvals(db: &ChipDb, c: &PlacedCell, main: &PlacedCell) -> Result<HashSe
                 av.push((["DELAY_DEL0", "DELAY_DEL1", "DELAY_DEL2", "DELAY_DEL3", "DELAY_DEL4", "DELAY_DEL5", "DELAY_DEL6"][i], "1".into()));
             }
         }
+    }
+
+    // 中身のない IO ロジックの出力の IODELAY: 公式ツール（1.9.12、GW1N-9C）は CLKOMUX を立てず、LSRIMUX_0・LSROMUX_0 を 0 に
+    // する（gowin_pack が入力の単独の IODELAY にしている補正と同じ。gowin_pack は出力ではしない）
+    if t == "IOLOGICO_EMPTY" {
+        av.retain(|(a, _)| *a != "CLKOMUX");
+        av.push(("LSRIMUX_0", "0".into()));
+        av.push(("LSROMUX_0", "0".into()));
     }
 
     let mut set = HashSet::new();

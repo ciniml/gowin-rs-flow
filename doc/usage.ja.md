@@ -73,7 +73,8 @@ SystemVerilog として使えます。
   上位のポートを `O_sdram_clk`・`O_sdram_cke`・`O_sdram_cs_n`・`O_sdram_ras_n`・`O_sdram_cas_n`・`O_sdram_wen_n`・
   `O_sdram_dqm[1:0]`・`O_sdram_addr[11:0]`・`O_sdram_ba[1:0]`・`IO_sdram_dq[15:0]` という名前にすると、`IO_LOC` なしで
   SDRAM の IO につながります（パッケージのピンではありません）。IO_TYPE は、`IO_PORT` で指定しなければ LVCMOS33 です。
-  IO の位置は Apicula の `doc/sdram.md` によります。
+  IO の位置は Apicula の `doc/sdram.md` によります。バンク 2（SDRAM の DQ の側）は Gowin EDA と同じく 3.3 V に固定なので
+  （CT1136）、バンク 2 のほかの IO も 3.3 V の規格にします。
 - **配置の領域**（CST）: `GROUP g = { "*u_trace_tx/u_*" };` と `GRP_LOC g R[2:18]C[40:55];` で、名前の合う論理
   （LUT・FF・ALU・MUX2_LUT・SSRAM）を矩形（複数可）の中に置きます。矩形のあとに `exclusive` を書くと、ほかの論理を
   中に置きません。パターンは `*` を使え、階層の区切りは `/` でも `.` でもかまいません。合成で論理のセルの名前は
@@ -104,7 +105,7 @@ SystemVerilog として使えます。
 | 種類 | プリミティブ |
 |---|---|
 | クロック | `rPLL`、`PLLA`（GW5A）、`OSCA`（GW5A。OSCOUT = 210 MHz / FREQ_DIV で、STA はこの周期を使います）、`CLKDIV` |
-| IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY` |
+| IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY`（入力・出力、固定の遅延。GW1N・GW2A） |
 | 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF`、`ELVDS_IOBUF`、`TLVDS_IOBUF`（`IO`・`IOB` はトップの inout ポートに直接つなぐ） |
 | メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |
 | DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します）。GW5A: `MULT12X12`、`MULTALU27X18`、`MULTADDALU12X12`、`MULT27X36`（演算子の鎖 CASO → CASI と、MULTALU27X18 の A の入力のシフトの鎖 SOA → SIA は、続いた DSP のタイルに置きます。乗算は推論します） |
