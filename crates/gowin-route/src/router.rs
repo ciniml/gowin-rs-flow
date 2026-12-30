@@ -719,6 +719,15 @@ pub fn route_timing(
             }
             *o = i as u32 + 1;
         }
+        // LW の入口（中心のコードとつながったノード）も。ファブリックからグローバル網に入るクロックも同じ入口とコードを通るので、
+        // 取り合うと毎回配線し直しになる
+        if let Some(lw) = &n.lw {
+            let o = &mut st.nodes[lw.entry as usize].owner;
+            if *o != 0 && *o != i as u32 + 1 {
+                bail!("LW の入口 {} を複数のネットが使う", arch.node_name(lw.entry));
+            }
+            *o = i as u32 + 1;
+        }
     }
 
     // ファンアウトの大きいネットから
