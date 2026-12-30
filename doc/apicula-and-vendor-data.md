@@ -22,7 +22,7 @@
 Some features needed knowledge that Apicula's database did not have, for example:
 
 - the fuses of the FFs inside the IO blocks
-- the long-wire network of GW2A-18
+- the long-wire network of GW2A-18 and GW5AT-60B (on GW5AT-60B: the entry points, the center crossbar, its enable fuses and the spine taps)
 - the behavior of BSRAM byte enables and of DSP clock enables on real chips
 - the timing of the reset into the IO logic
 

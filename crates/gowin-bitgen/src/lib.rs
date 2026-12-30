@@ -678,6 +678,15 @@ impl Packer<'_> {
             }
         }
         let mut used_spines = HashSet::new();
+        // GW5AT-60B の LW: 中心でトラックを選んだら、そのトラックを有効にするビットを立てる（DB にない。crate::lw::Gw5aLw）
+        if let Some(g) = gowin_chipdb::lw::lw_desc(&db.dev.family).and_then(|l| l.g5) {
+            for pip in pips.iter().filter(|p| (p.x, p.y) == g.mux) {
+                if let Some(k) = gowin_chipdb::lw::Gw5aLw::track_of(&pip.dest) {
+                    let (r, c) = g.enable_bit;
+                    self.fuses.set(db, g.enable.0, g.enable.1, [(r as _, (c + 2 * k) as _)]);
+                }
+            }
+        }
         for pip in pips {
             // FF の D を SEL から取る: PIP のヒューズではなく、スライスの属性 REG(n%2)_SD = 0
             if let (Some(d), Some(s)) = (pip.dest.strip_prefix("XD"), pip.src.strip_prefix("SEL"))

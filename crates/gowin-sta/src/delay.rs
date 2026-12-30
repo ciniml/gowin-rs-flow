@@ -169,6 +169,16 @@ impl DelayModel {
                     pip_class.insert(sy, fixed);
                 }
             }
+            // GW5AT-60B: スパインのタップ → 区間（Apicula では X8 の種類で、タップの数だけファンアウトの遅延がつく）。
+            // 公式ツールの報告では出発点から終点まで 2.2 ns ほど（入口までの一般配線を含む）
+            if lw.g5.is_some() {
+                let span = class["LW_SPAN"];
+                for n in ["SPCLK_0", "SPCLK_1"] {
+                    if let Some(sy) = arch.strs.get(n) {
+                        pip_class.insert(sy, span);
+                    }
+                }
+            }
         }
         let CellTables { cells, dsp_alu } = cells;
         Ok(DelayModel { speed: speed.to_string(), pip_class, node_num, cells, bsram_exact: true, dsp_alu })

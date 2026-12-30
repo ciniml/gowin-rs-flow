@@ -272,13 +272,50 @@ pub enum LwPip {
     Only,
     /// 使わない（区間の下の端・区間どうし・タップの局所の入口・54 行のスパインなど。切り離しや向きが分かっていない）。
     Never,
+    /// LW のネットの計画（[`crate::lw`]）で決めたときだけ使う（GW5AT-60B の中心でトラックを選ぶ PIP。探索で使うと、
+    /// 入口のコードからほかのトラックにも入ってしまう）。
+    Fixed,
 }
 
-/// LW の入口の CLK2 に入る PIP か（LW の網から入口に戻ると、網をもう一度通る）。
+/// LW の入口（CLK2 など）に入る PIP か（LW の網から入口に戻ると、網をもう一度通る）。
 fn is_lw_entry(arch: &Arch, p: PipId) -> bool {
     let pp = &arch.pips[p as usize];
-    arch.strs.name(pp.dest) == "CLK2"
-        && arch.lw.as_ref().is_some_and(|d| d.entries.iter().any(|e| (e.0, e.1) == (pp.x as usize, pp.y as usize)))
+    let d = arch.strs.name(pp.dest);
+    arch.lw
+        .as_ref()
+        .is_some_and(|l| l.entries.iter().zip(&l.entry_wires).any(|(e, w)| (e.0, e.1) == (pp.x as usize, pp.y as usize) && w == d))
+}
+
+/// GW5AT-60B の LW の網の PIP（[`lw_pip`] の続き）。網と関係なければ None。
+fn lw_pip_g5(arch: &Arch, p: PipId, desc: &gowin_chipdb::lw::LwDesc, g: &gowin_chipdb::lw::Gw5aLw) -> Option<LwPip> {
+    use gowin_chipdb::lw::Gw5aLw;
+    let pp = &arch.pips[p as usize];
+    let (s, d) = (arch.strs.name(pp.src), arch.strs.name(pp.dest));
+    let only = |b: bool| Some(if b { LwPip::Only } else { LwPip::Never });
+    if (pp.x as usize, pp.y as usize) == g.mux {
+        // 入口のコード → トラック。コードからグローバルクロックの PCLK などへは使わない（これまでどおり、コードに出元はないものとする）
+        if desc.entries.iter().any(|e| e.2 == s) {
+            return Some(if Gw5aLw::track_of(d).is_some() { LwPip::Fixed } else { LwPip::Never });
+        }
+        if Gw5aLw::track_of(d).is_some() || Gw5aLw::track_of(s).is_some() {
+            return Some(LwPip::Never);
+        }
+    }
+    if s.starts_with("SPCLK") {
+        let ok = match s {
+            "SPCLK_0" => matches!(d, "LT00" | "LT20"),
+            "SPCLK_1" => matches!(d, "LT10" | "LT30"),
+            _ => false,
+        };
+        return only(ok && arch.lw_top_end.contains(&(pp.x, pp.y, pp.dest)));
+    }
+    if !(s.starts_with("LT") || s.starts_with("LB") || d.starts_with("LT") || d.starts_with("LB")) {
+        return None;
+    }
+    if d.starts_with("LBO") {
+        return only(s.starts_with("LT"));
+    }
+    only(s.starts_with("LB") && !s.starts_with("LBO") && !is_lw_entry(arch, p))
 }
 
 fn is_lw_center_code(s: &str) -> bool {
@@ -286,6 +323,11 @@ fn is_lw_center_code(s: &str) -> bool {
 }
 
 pub fn lw_pip(arch: &Arch, p: PipId) -> LwPip {
+    if let Some(desc) = arch.lw.as_ref()
+        && let Some(g) = desc.g5.as_ref()
+    {
+        return lw_pip_g5(arch, p, desc, g).unwrap_or(LwPip::No);
+    }
     let pp = &arch.pips[p as usize];
     let (s, d) = (arch.strs.name(pp.src), arch.strs.name(pp.dest));
     let lw = |w: &str| w.starts_with("LT") || w.starts_with("LB") || w.starts_with("SS") || w.starts_with("LW");
@@ -351,8 +393,10 @@ fn pip_usable(arch: &Arch, p: PipId) -> u8 {
     if !pip_allowed(arch, p) {
         return 0;
     }
-    if lw_pip(arch, p) == LwPip::Only {
-        return usable::LW;
+    match lw_pip(arch, p) {
+        LwPip::Only => return usable::LW,
+        LwPip::Fixed => return 0,
+        _ => {}
     }
     // HCLK（IO ロジックの FCLK、CLKDIV の入出力）はクロックのネットだけ
     if arch.pips[p as usize].kind == PipKind::Hclk {
@@ -607,6 +651,8 @@ impl State<'_> {
     }
 }
 
+/// GW5AT-60B の LW のネットで、一般配線で行く終点の、出発点からの距離（タイル）の上限。
+const LW_NEAR_SOURCE: i32 = 16;
 /// 終点から離れた木のノードを探索の出発点から外すのは、木がこの大きさを超えてから。
 const NEAR_MIN_TREE: usize = 64;
 /// 終点にいちばん近い木のノードまでの距離より、これだけ遠いものまでを出発点にする（タイル）。
@@ -653,6 +699,16 @@ pub fn route_timing(
             .map(|(i, n)| (i as u32, n.forbid.iter().copied().collect()))
             .collect(),
     };
+    // LW の入口のノードは中心のタイルのワイヤにつながっていて、ノードの位置が中心になる。A* の見積もりが入口でなく中心を
+    // 目指して広く探してしまうので、入口のタイルに置き直す
+    if let Some(lw) = &arch.lw {
+        for (e, &(x, y, _)) in lw.entries.iter().enumerate() {
+            if let Some(n) = arch.node(x, y, &lw.entry_wires[e]) {
+                let s = &mut st.nodes[n as usize];
+                (s.x, s.y) = (x as u16, y as u16);
+            }
+        }
+    }
     // 出発点と終点は、そのネット以外が通れないようにする
     for (i, n) in nets.iter().enumerate() {
         let single_source = n.sources.len() == 1;
@@ -776,7 +832,12 @@ pub fn route_timing(
                 let mode = if clk_sink { usable::CLOCK } else { usable::DATA };
                 // 定数の終点と、専用網で行くクロックの終点は逆向きに探す（見つからなければ、下で前から探す）
                 // LW の終点は、スパインから区間・LB を通って逆向きに探す（見つからなければ、下で一般配線で探す）
-                let back = if on_lw {
+                // GW5AT-60B: 出発点に近い終点は LW を通さない（入口・中心を回ると 2 ns ほどかかる）
+                let near_src = arch.lw.as_ref().is_some_and(|l| l.g5.is_some()) && {
+                    let ((sx, sy), (tx, ty)) = (st.pos(net.sources[0]), st.pos(sink));
+                    (sx - tx).abs() + (sy - ty).abs() <= LW_NEAR_SOURCE
+                };
+                let back = if on_lw && !near_src {
                     let b = st.backward(i as u32, usable::LW, sink);
                     for &p in b.iter().flatten() {
                         st.lw_of[arch.pips[p as usize].to as usize] = st.trees;
@@ -848,7 +909,7 @@ pub fn route_timing(
         }
         let over: usize = st.nodes.iter().filter(|s| s.occ > 1).count();
         if !st.opts.quiet {
-            eprintln!("配線 {iter}: 配線し直し {rerouted}、混雑ノード {over}");
+            eprintln!("配線 {iter}: 配線し直し {rerouted}、混雑ノード {over}（探索 {}）", st.pops);
         }
         history.push(over);
         pops += st.pops;

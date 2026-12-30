@@ -13,8 +13,22 @@ use crate::router::{LwPlan, RouteNet};
 /// LW に載せる、IO ロジックのリセットの終点の数の下限。
 const MIN_IOL_RESETS: usize = 2;
 
+/// GW5AT-60B で LW に載せるネットの、ファンアウトの下限。
+const G5_MIN_FANOUT: usize = 64;
+/// GW5AT-60B: LW を使うと速くなる距離の差（タイル）。一般配線を 1 タイル 50 ps、LW の中心と区間を合わせて 1.1 ns とみると、
+/// いちばん遠い終点までの距離が入口までの距離より 22 タイル以上長ければ LW の方が速い。
+const G5_GAIN: i32 = 22;
+
 pub fn plan(arch: &Arch, nets: &mut [RouteNet], iol_reset: &HashSet<NodeId>) {
     let Some(lw) = arch.lw.as_ref() else { return };
+    if std::env::var_os("GOWIN_NO_LW").is_some() {
+        return;
+    }
+    if lw.g5.is_some() {
+        plan_g5(arch, lw, nets);
+        return;
+    }
+    // 複数の IO ロジックのリセットに届くネット
     let mut cand: Vec<(usize, usize)> = nets
         .iter()
         .enumerate()
@@ -41,7 +55,7 @@ pub fn plan(arch: &Arch, nets: &mut [RouteNet], iol_reset: &HashSet<NodeId>) {
         let mut chosen = None;
         'search: for e in entries {
             let (ex, ey, code) = &lw.entries[e];
-            let Some(entry) = arch.node(*ex, *ey, "CLK2") else { continue };
+            let Some(entry) = arch.node(*ex, *ey, &lw.entry_wires[e]) else { continue };
             for k in (0..8).filter(|&k| !used_track[k]) {
                 if let Some(fixed) = fixed_pips(arch, lw, k, code, &net.sinks) {
                     chosen = Some((e, k, LwPlan { entry, fixed }));
@@ -56,6 +70,59 @@ pub fn plan(arch: &Arch, nets: &mut [RouteNet], iol_reset: &HashSet<NodeId>) {
         used_track[k] = true;
         used_entry.insert(e);
         nets[i].lw = Some(p);
+    }
+}
+
+/// GW5AT-60B: ファンアウトが大きく、遠い終点のあるネットを、LW の方が速くなるものだけ載せる（公式ツールは USB3 の設計で
+/// リセットや FIFO の制御のネットを 6 本載せる）。中心ではどのトラックもどの入口のコードも選べるので、ファンアウトの大きい
+/// ネットから順に、空いている入口のうち出発点にいちばん近いものと、空いているトラックを割り当てる（得が [`G5_GAIN`] 以下なら
+/// 載せない）。出発点の近くの終点は一般配線で行く（[`crate::router`] の LW_NEAR_SOURCE）。
+fn plan_g5(arch: &Arch, lw: &gowin_chipdb::lw::LwDesc, nets: &mut [RouteNet]) {
+    let Some(g) = &lw.g5 else { return };
+    let pos = |n: NodeId| {
+        let (x, y, _) = arch.node_root[n as usize];
+        (x as i32, y as i32)
+    };
+    let dist = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() + (a.1 - b.1).abs();
+    // (ネット, 出発点, いちばん遠い終点までの距離)
+    let mut cand: Vec<(usize, (i32, i32), i32)> = nets
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| !n.is_clock && n.sources.len() == 1 && n.sinks.len() >= G5_MIN_FANOUT)
+        .map(|(i, n)| {
+            let s = pos(n.sources[0]);
+            (i, s, n.sinks.iter().map(|&t| dist(s, pos(t))).max().unwrap_or(0))
+        })
+        .collect();
+    let entry_pos = |e: usize| (lw.entries[e].0 as i32, lw.entries[e].1 as i32);
+    // ファンアウトの大きいネットから（一般配線では大きいほど遅い）
+    cand.sort_by_key(|&(i, _, _)| (std::cmp::Reverse(nets[i].sinks.len()), i));
+    let mut free: Vec<usize> = (0..lw.entries.len()).collect();
+    let mut k = 0;
+    for (i, s, far) in cand {
+        if k == 8 {
+            break;
+        }
+        // 空いている入口のうち出発点にいちばん近いもの
+        let Some(&e) = free.iter().min_by_key(|&&e| (dist(s, entry_pos(e)), e)) else { break };
+        let gain = far - dist(s, entry_pos(e));
+        if gain <= G5_GAIN {
+            continue;
+        }
+        let (ex, ey, code) = &lw.entries[e];
+        let find = |w: &str| arch.strs.get(w);
+        let (Some(entry), Some(fixed)) = (
+            arch.node(*ex, *ey, &lw.entry_wires[e]),
+            find(code).zip(find(&gowin_chipdb::lw::Gw5aLw::track_wire(k))).and_then(|(c, t)| arch.find_pip(g.mux.0 as u16, g.mux.1 as u16, c, t)),
+        ) else {
+            continue;
+        };
+        if std::env::var_os("GOWIN_ROUTE_STATS").is_some() {
+            eprintln!("LW: ネット {} をトラック {k}（入口 X{ex}Y{ey}、得 {gain} タイル）に載せる", nets[i].name);
+        }
+        free.retain(|&x| x != e);
+        nets[i].lw = Some(LwPlan { entry, fixed: vec![fixed] });
+        k += 1;
     }
 }
 

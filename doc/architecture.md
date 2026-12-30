@@ -61,7 +61,8 @@ These exchange points are how each stage was checked against the existing open-s
   with recursive bisection spreading, close to SimPL), are legalized onto the nearest free sites, and are then annealed
   from a low temperature over a small range. Without it, large designs ended up spread thinly over the whole chip.
 - Routing is PathFinder over the routing graph built from Apicula's database. Clocks go on the global network.
-  Some high-fanout control nets go on long wires.
+  Some high-fanout nets go on long wires: on GW2A-18, nets that reach the resets of several IO logic blocks; on
+  GW5AT-60B, up to 8 nets of fanout 64 or more whose farthest sink is much farther than the nearest free entry.
 - Several seeds are placed and routed in parallel, and the result with the best timing is kept.
   If timing still fails, the drivers (LUTs and FFs) of nets with a fanout of 16 or more on paths with less than
   0.5 ns of slack are replicated, each copy taking a group of sinks that are close together in the placement, and

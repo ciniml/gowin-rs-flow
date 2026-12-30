@@ -895,8 +895,10 @@ impl Arch {
                 }
             }
         }
-        // 分割された縦の長配線と、そこから行に配る LB 配線（空き領域のある DB では nextpnr も作らない）
-        for seg in dev.segments.iter().filter(|_| empty.is_none()) {
+        let lw = crate::lw::lw_desc(&dev.family);
+        // 分割された縦の長配線と、そこから行に配る LB 配線（空き領域のある DB では nextpnr も作らない。GW5AT-60B は LW に使うので作る）
+        let g5 = lw.as_ref().and_then(|l| l.g5.as_ref());
+        for seg in dev.segments.iter().filter(|_| empty.is_none() || g5.is_some()) {
             let mut lt = vec![(seg.x, seg.top_row, seg.top_wire.clone()), (seg.x, seg.bottom_row, seg.bottom_wire.clone())];
             for row in seg.min_y..=seg.max_y {
                 lt.push((seg.x, row, format!("LT0{}", 1 + (seg.idx / 4) * 3)));
@@ -908,14 +910,29 @@ impl Arch {
             }
             b.join(&lt);
         }
-        let lw = crate::lw::lw_desc(&dev.family);
         // 長配線（LW）の網: 入口の CLK2 と中心のコード、中心のトラックとスパインのタイル、スパインと区間の上の端のタップ（crate::lw）
         if let Some(lw) = &lw {
-            for (x, y, code) in &lw.entries {
-                let mut n = vec![(*x, *y, "CLK2".to_string())];
+            for ((x, y, code), w) in lw.entries.iter().zip(&lw.entry_wires) {
+                let mut n = vec![(*x, *y, w.clone())];
                 n.extend(lw.center_tiles.iter().map(|&(cx, cy)| (cx, cy, code.clone())));
                 b.join(&n);
             }
+        }
+        // GW5AT-60B: 中心のトラックと、区間の端のタップの SPCLK
+        if let Some(g) = g5 {
+            for k in 0..8 {
+                let mut n = vec![(g.mux.0, g.mux.1, crate::lw::Gw5aLw::track_wire(k))];
+                for seg in dev.segments.iter().filter(|s| s.idx == k) {
+                    if let Some((row, _)) = g.tap_end(seg) {
+                        n.push((seg.x, row, crate::lw::Gw5aLw::tap_wire(k).to_string()));
+                    }
+                }
+                n.sort();
+                n.dedup();
+                b.join(&n);
+            }
+        }
+        if let Some(lw) = lw.as_ref().filter(|l| l.g5.is_none()) {
             for k in 0..8 {
                 for (c, name) in [(lw.top[k], format!("LWT{k}")), (lw.bottom[k], format!("LWB{k}"))] {
                     let mut n = vec![(c.0, c.1, name.clone())];
@@ -1043,9 +1060,18 @@ impl Arch {
             }
         }
 
-        let lw_top_end = match &lw {
-            Some(_) => dev.segments.iter().filter_map(|g| Some((g.x as u16, g.top_row as u16, strs.get(&g.top_wire)?))).collect(),
-            None => Default::default(),
+        // LW のタップから入ってよい区間の端（GW2A-18 は上の端、GW5AT-60B は Gw5aLw::tap_end）
+        let lw_top_end = match (&lw, g5) {
+            (Some(_), Some(g)) => dev
+                .segments
+                .iter()
+                .filter_map(|s| {
+                    let (row, w) = g.tap_end(s)?;
+                    Some((s.x as u16, row as u16, strs.get(&w)?))
+                })
+                .collect(),
+            (Some(_), None) => dev.segments.iter().filter_map(|g| Some((g.x as u16, g.top_row as u16, strs.get(&g.top_wire)?))).collect(),
+            (None, _) => Default::default(),
         };
         Arch {
             cols,
