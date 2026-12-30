@@ -1,8 +1,11 @@
+mod gate;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use gate::{Gate, Passed, Ticket};
 use gowin_route::router::{Outrun, Race, Runner};
 
 mod estimate;
@@ -99,6 +102,10 @@ enum Cmd {
         /// 省略時は 8。クロックの制約に余裕があって小ささを優先したときは、まず 2 通りを --fast の探索で試す
         #[arg(long)]
         tries: Option<usize>,
+        /// 配置したシードのうち、見積もりの良いこの数だけを配線する（省略時は全部を配線する）。
+        /// どれも配線できなければ、次に良いものへ進む
+        #[arg(long)]
+        route: Option<usize>,
         /// 配置の探索を減らして速くする（大きな設計でビルド全体が 1〜2 割短く、最大周波数は平均 1〜2% 低い）
         #[arg(long)]
         fast: bool,
@@ -132,6 +139,18 @@ enum Cmd {
         top: Option<String>,
         #[arg(long, default_value_t = 1)]
         seed: u64,
+        /// 普通の IO に使う兼用ピンの種類（Veryl.toml の gpio_pins と同じ。例: SSPI,READY,DONE）
+        #[arg(long, value_delimiter = ',')]
+        gpio_pins: Vec<String>,
+        /// クロックの制約（create_clock）。いちばん良いシードを選ぶのに使う
+        #[arg(long)]
+        sdc: Option<PathBuf>,
+        /// シードを変えて並行して配置配線する数。STA の結果がいちばん良いものを書く
+        #[arg(long, default_value_t = 1)]
+        tries: usize,
+        /// 配置したシードのうち、見積もりの良いこの数だけを配線する（省略時は全部を配線する）
+        #[arg(long)]
+        route: Option<usize>,
     },
     /// 配置配線済みネットリストの静的タイミング解析
     Sta {
@@ -471,6 +490,8 @@ struct PnrModel {
     io_ff: bool,
     /// 普通の IO に使う兼用ピンの種類（[`gowin_place::PlaceOptions::gpio_pins`]）。
     gpio_pins: Vec<String>,
+    /// 配置したシードのうち、配線に進める数（None なら全部）。
+    route_best: Option<usize>,
 }
 
 impl PnrModel {
@@ -487,7 +508,7 @@ impl PnrModel {
             let h = s.spawn(|| gowin_route::router::RouteModel::new(&arch, Some(&pip)));
             (gowin_place::timing::DelayTable::build(&arch, &pip), h.join().expect("配線の表の計算が止まった"))
         });
-        Ok(PnrModel { db, arch, dm, place_delay, route, io_ff: true, gpio_pins: Vec::new() })
+        Ok(PnrModel { db, arch, dm, place_delay, route, io_ff: true, gpio_pins: Vec::new(), route_best: None })
     }
 }
 
@@ -561,6 +582,7 @@ fn pnr(
     fast: bool,
     effort: f64,
     runner: Option<Arc<Runner>>,
+    gate: Option<(&Ticket, &std::collections::HashMap<String, i64>)>,
 ) -> Result<(serde_json::Value, Vec<String>)> {
     let mut log = Vec::new();
     let t = std::time::Instant::now();
@@ -607,6 +629,11 @@ fn pnr(
         log.push(format!("配置後の見積もり: {:.2} MHz", 1e6 / pr.est_period as f64));
     }
     let mut placed = pr.json;
+    if let Some((ticket, sdc)) = gate
+        && !ticket.wait(estimate_score(model, &placed, &pr.est_clocks, sdc)?)
+    {
+        return Err(Passed.into());
+    }
     // SSRAM は 1 個で LUT 4 つの位置を使う。公式ツールは SSRAM を LUT と別に数える
     let ssram = placed["modules"]
         .as_object()
@@ -635,6 +662,14 @@ fn pnr(
     log.push(format!("配線: ネット {}、PIP {}（{:.2} 秒）", nets.nets.len(), npips, t.elapsed().as_secs_f64()));
     gowin_route::pnrjson::write_routing(arch, &mut placed, &nets.nets, &routes);
     Ok((placed, log))
+}
+
+/// 配置後の見積もりの良さ（[`timing_score`] と同じ尺度。小さいほど良い）。
+fn estimate_score(model: &PnrModel, placed: &serde_json::Value, est: &[(String, i64)], sdc: &std::collections::HashMap<String, i64>) -> Result<f64> {
+    // クロックの制約（PLL を通した分も）は、ネットリストの側で求める
+    let t = gowin_sta::pnr::load(&model.arch, &model.dm, placed, &|c, p| gowin_route::bel_pin(c, p))?;
+    let period = |name: &str| t.net_names.iter().position(|n| n == name).and_then(|n| t.period(sdc, n));
+    Ok(est.iter().map(|(n, p)| *p as f64 / period(n).unwrap_or(1_000_000) as f64).fold(0.0, f64::max))
 }
 
 /// タイミングの良さ（小さいほど良い）: クロックごとの「最小周期 / 制約の周期」の最大。制約のないクロックは 1 µs で割る。
@@ -742,14 +777,22 @@ fn pnr_seeds(
     let tries = tries.max(1);
     let t = std::time::Instant::now();
     let race = Race::new();
+    let gate = model.route_best.filter(|&n| n < tries).map(|n| Gate::new(tries, n));
     let results: Vec<(u64, Option<Arc<Runner>>, Result<_>)> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..tries as u64)
             .map(|k| {
                 let runner = (tries > 1).then(|| race.enter());
                 let r = runner.clone();
+                let lost = runner.clone();
+                let ticket = gate.as_ref().map(|g| g.ticket(k as usize));
                 let h = s.spawn(move || -> Result<_> {
-                    let (routed, log) = pnr(model, netlist, top, cst, device, seed + k, fast, effort, r)?;
+                    let (routed, log) = pnr(model, netlist, top, cst, device, seed + k, fast, effort, r, ticket.as_ref().map(|t| (t, sdc)))?;
+
                     let (tm, a) = sta_with(&model.arch, &model.dm, &routed, sdc)?;
+                    if let (Some(t), Some(r)) = (&ticket, lost) {
+                        let good = !a.iologic.iter().any(|sp| sp.near_edge() && sp.avoidable()) && a.clocks.iter().all(|c| c.hold_slack >= 0);
+                        t.done(move || good && !r.lost());
+                    }
                     Ok((routed, log, tm, a))
                 });
                 (seed + k, runner, h)
@@ -783,6 +826,7 @@ fn pnr_seeds(
                     best = Some((sd, routed, log, tm, a));
                 }
             }
+            Err(e) if e.is::<Passed>() => {}
             Err(e) => {
                 if tries > 1 {
                     eprintln!("配置配線 シード {sd}: 失敗（{e}）");
@@ -914,16 +958,28 @@ fn main() -> Result<()> {
                 anyhow::bail!("配線がモデルと合わない");
             }
         }
-        Cmd::Pnr { netlist, output, cst, device, family, top, seed } => {
+        Cmd::Pnr { netlist, output, cst, device, family, top, seed, gpio_pins, sdc, tries, route } => {
             let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
-            let model = PnrModel::load(&family, &device)?;
-            let (placed, log) = pnr(&model, &json, top.as_deref(), &std::fs::read_to_string(&cst)?, &device, seed, false, 1.0, None)?;
+            let mut model = PnrModel::load(&family, &device)?;
+            model.gpio_pins = gpio_pins;
+            model.route_best = route;
+            if tries > 1 {
+                let sdc = match sdc {
+                    Some(f) => gowin_sta::sdc::parse(&std::fs::read_to_string(f)?)?,
+                    None => Default::default(),
+                };
+                let cst = std::fs::read_to_string(&cst)?;
+                let (routed, _, _) = pnr_seeds(&model, &json, top.as_deref(), &cst, &device, seed, tries, false, 1.0, &sdc)?;
+                std::fs::write(&output, serde_json::to_string(&routed)?)?;
+                return Ok(());
+            }
+            let (placed, log) = pnr(&model, &json, top.as_deref(), &std::fs::read_to_string(&cst)?, &device, seed, false, 1.0, None, None)?;
             for l in log {
                 eprintln!("{l}");
             }
             std::fs::write(&output, serde_json::to_string(&placed)?)?;
         }
-        Cmd::Build { dir, top, output, seed, tries, fast, area, speed, no_io_ff, no_replicate } => {
+        Cmd::Build { dir, top, output, seed, tries, route, fast, area, speed, no_io_ff, no_replicate } => {
             let clock = std::time::Instant::now();
             let mut laps: Vec<(&str, f64)> = Vec::new();
             let lap = |what: &'static str, laps: &mut Vec<(&str, f64)>| {
@@ -961,6 +1017,7 @@ fn main() -> Result<()> {
             let mut model = model.join().map_err(|_| anyhow::anyhow!("デバイスの表の読み込みが止まった"))??;
             model.io_ff &= !no_io_ff;
             model.gpio_pins = cfg.gpio_pins.clone();
+            model.route_best = route;
             let model = model;
             lap("デバイスの表の残り", &mut laps);
             let (cst, sdc) = constraints(&cfg, &dir)?;

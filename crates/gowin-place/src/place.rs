@@ -763,8 +763,8 @@ impl Placer<'_> {
         }
     }
 
-    /// 現在の配置で重要度を計算し直し、費用の重みを正規化する。最小周期の見積もりを返す。
-    fn update_timing(&mut self, g: &TimingGraph, opts: &PlaceOptions, exp: f64) -> i64 {
+    /// 現在の配置で重要度を計算し直し、費用の重みを正規化する。クロックのネットごとの最小周期の見積もりを返す。
+    fn update_timing(&mut self, g: &TimingGraph, opts: &PlaceOptions, exp: f64) -> Vec<(NetId, i64)> {
         let mut route = vec![Delay::default(); g.pins.len()];
         for i in 0..self.conns.len() {
             let v = self.conn_delay(i);
@@ -780,7 +780,7 @@ impl Placer<'_> {
         let wc = self.total().max(1.0);
         // 費用全体を配線長の単位（総配線長）にそろえる
         (self.w_wire, self.w_time) = if opts.timing > 0.0 && tc > 0.0 { (1.0 - opts.timing, opts.timing * wc / tc) } else { (1.0, 0.0) };
-        a.clocks.iter().map(|c| c.min_period).max().unwrap_or(0)
+        a.clocks.iter().map(|c| (c.net, c.min_period)).collect()
     }
 
     /// `try_move` の番号 `pick` の単位（LC・チェーン・Wide・SSRAM）がつながるネットの、外接矩形の辺の中央値の位置。
@@ -989,7 +989,7 @@ impl Placer<'_> {
     }
 }
 
-pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &DelayModel, table: &DelayTable) -> Result<(f64, i64)> {
+pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &DelayModel, table: &DelayTable) -> Result<(f64, Vec<(NetId, i64)>)> {
     let (cols, rows) = (arch.cols, arch.rows);
     let logic: Vec<Vec<bool>> = (0..rows)
         .map(|y| (0..cols).map(|x| arch.tile_class[y][x] == TileClass::Logic && arch.bel(x, y, "LUT0").is_some()).collect())

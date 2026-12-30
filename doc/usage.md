@@ -178,6 +178,7 @@ no Veryl wrapper for them, since Veryl would need every one of their several hun
 | `--top <name>` | Override the top module |
 | `-o <file>` | Output file (default `<dir>/build/gowin/<top>.fs`) |
 | `--tries <n>` | Place and route with `n` seeds in parallel and keep the best timing (default 8) |
+| `--route <n>` | Of the placed seeds, route only the `n` with the best estimated timing (default: all). If none gives a usable result, the next `n` are routed |
 | `--seed <n>` | First seed |
 | `--fast` | Search less during placement (about 10–20% faster on large designs, fmax 1–2% lower on average) |
 | `--area` | Favor fewer LUTs over speed |

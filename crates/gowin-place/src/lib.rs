@@ -36,6 +36,8 @@ pub struct PlaceResult {
     pub io_ffs: usize,
     /// 配置から見積もった最小周期（ps）。クロックがなければ 0。
     pub est_period: i64,
+    /// 同じく、クロックのネットの名前ごとの最小周期（ps）。
+    pub est_clocks: Vec<(String, i64)>,
 }
 
 /// ネットリストをパッキングして配置する。
@@ -54,7 +56,7 @@ pub fn place_netlist(
     let cst = cst::Cst::parse(cst_src)?;
     let packed = pack::pack(&mut d, dev, &cst, partno, opts.io_ff, &opts.gpio_pins)?;
     lutpins::assign(&mut d, dm, None);
-    let (cost, est_period) = place::place(&mut d, &packed, arch, opts, dm, table)?;
+    let (cost, est) = place::place(&mut d, &packed, arch, opts, dm, table)?;
     // 位置が決まったので、実際の距離で決め直す
     lutpins::assign(&mut d, dm, Some(table));
     let count = |p: &str| d.cells.iter().filter(|c| !c.dead && c.typ.starts_with(p)).count();
@@ -64,5 +66,7 @@ pub fn place_netlist(
     if !opts.gpio_pins.is_empty() {
         json["modules"][&d.top]["settings"]["packer.gpio_pins"] = serde_json::Value::String(opts.gpio_pins.join(","));
     }
-    Ok(PlaceResult { json, cost, luts, pass_luts, alus, ffs, io_ffs, est_period })
+    let est_period = est.iter().map(|c| c.1).max().unwrap_or(0);
+    let est_clocks = est.into_iter().map(|(n, p)| (d.nets[n].name.clone(), p)).collect();
+    Ok(PlaceResult { json, cost, luts, pass_luts, alus, ffs, io_ffs, est_period, est_clocks })
 }
