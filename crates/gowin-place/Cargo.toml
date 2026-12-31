@@ -13,3 +13,8 @@ gowin-sta.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 log.workspace = true
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12080"] }
+
+[features]
+# LC の移動を CUDA で並列に試す焼きなまし（doc/gpu.md）
+gpu = ["dep:cudarc"]

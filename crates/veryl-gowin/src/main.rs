@@ -121,6 +121,9 @@ enum Cmd {
         /// タイミング違反のとき、違反の経路の上のファンアウトの大きいネットの元のセルを複製して配置配線をやり直すことをしない
         #[arg(long)]
         no_replicate: bool,
+        /// 配置の焼きなましの LC の移動を GPU（CUDA）で試す（feature `gpu` でビルドしたときだけ。doc/gpu.md）
+        #[arg(long)]
+        gpu: bool,
     },
     /// 合成済みネットリスト（veryl-gowin synth の JSON）を配置配線する
     Pnr {
@@ -151,6 +154,9 @@ enum Cmd {
         /// 配置したシードのうち、見積もりの良いこの数だけを配線する（省略時は全部を配線する）
         #[arg(long)]
         route: Option<usize>,
+        /// 配置の焼きなましの LC の移動を GPU（CUDA）で試す（feature `gpu` でビルドしたときだけ。doc/gpu.md）
+        #[arg(long)]
+        gpu: bool,
     },
     /// 配置配線済みネットリストの静的タイミング解析
     Sta {
@@ -492,6 +498,8 @@ struct PnrModel {
     gpio_pins: Vec<String>,
     /// 配置したシードのうち、配線に進める数（None なら全部）。
     route_best: Option<usize>,
+    /// 配置に GPU を使う（[`gowin_place::PlaceOptions::gpu`]）。
+    gpu: bool,
 }
 
 impl PnrModel {
@@ -508,7 +516,7 @@ impl PnrModel {
             let h = s.spawn(|| gowin_route::router::RouteModel::new(&arch, Some(&pip)));
             (gowin_place::timing::DelayTable::build(&arch, &pip), h.join().expect("配線の表の計算が止まった"))
         });
-        Ok(PnrModel { db, arch, dm, place_delay, route, io_ff: true, gpio_pins: Vec::new(), route_best: None })
+        Ok(PnrModel { db, arch, dm, place_delay, route, io_ff: true, gpio_pins: Vec::new(), route_best: None, gpu: false })
     }
 }
 
@@ -587,7 +595,7 @@ fn pnr(
     let mut log = Vec::new();
     let t = std::time::Instant::now();
     let mut opts =
-        gowin_place::PlaceOptions { seed, effort, io_ff: model.io_ff, gpio_pins: model.gpio_pins.clone(), ..Default::default() };
+        gowin_place::PlaceOptions { seed, effort, io_ff: model.io_ff, gpio_pins: model.gpio_pins.clone(), gpu: model.gpu, ..Default::default() };
     if fast {
         opts = opts.fast();
     }
@@ -958,11 +966,12 @@ fn main() -> Result<()> {
                 anyhow::bail!("配線がモデルと合わない");
             }
         }
-        Cmd::Pnr { netlist, output, cst, device, family, top, seed, gpio_pins, sdc, tries, route } => {
+        Cmd::Pnr { netlist, output, cst, device, family, top, seed, gpio_pins, sdc, tries, route, gpu } => {
             let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
             let mut model = PnrModel::load(&family, &device)?;
             model.gpio_pins = gpio_pins;
             model.route_best = route;
+            model.gpu = gpu;
             if tries > 1 {
                 let sdc = match sdc {
                     Some(f) => gowin_sta::sdc::parse(&std::fs::read_to_string(f)?)?,
@@ -979,7 +988,7 @@ fn main() -> Result<()> {
             }
             std::fs::write(&output, serde_json::to_string(&placed)?)?;
         }
-        Cmd::Build { dir, top, output, seed, tries, route, fast, area, speed, no_io_ff, no_replicate } => {
+        Cmd::Build { dir, top, output, seed, tries, route, fast, area, speed, no_io_ff, no_replicate, gpu } => {
             let clock = std::time::Instant::now();
             let mut laps: Vec<(&str, f64)> = Vec::new();
             let lap = |what: &'static str, laps: &mut Vec<(&str, f64)>| {
@@ -1018,6 +1027,7 @@ fn main() -> Result<()> {
             model.io_ff &= !no_io_ff;
             model.gpio_pins = cfg.gpio_pins.clone();
             model.route_best = route;
+            model.gpu = gpu;
             let model = model;
             lap("デバイスの表の残り", &mut laps);
             let (cst, sdc) = constraints(&cfg, &dir)?;

@@ -26,3 +26,6 @@ anyhow.workspace = true
 clap.workspace = true
 log.workspace = true
 regex.workspace = true
+
+[features]
+gpu = ["gowin-place/gpu"]

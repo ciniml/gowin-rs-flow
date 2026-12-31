@@ -36,8 +36,8 @@ pub fn build_graph(d: &Design, dm: &DelayModel) -> (TimingGraph, Vec<CellId>) {
 
 /// タイルの差 (|dx|, |dy|) → 配線遅延の見積もり（ps）。
 pub struct DelayTable {
-    cols: usize,
-    t: Vec<f32>,
+    pub(crate) cols: usize,
+    pub(crate) t: Vec<f32>,
 }
 
 impl DelayTable {

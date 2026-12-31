@@ -19,6 +19,10 @@ use gowin_sta::graph::TimingGraph;
 mod global;
 pub use global::GlobalOptions;
 
+#[cfg(feature = "gpu")]
+#[path = "gpu.rs"]
+mod gpu;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Occ {
     Free,
@@ -93,6 +97,8 @@ pub struct PlaceOptions {
     pub global_rlim: f64,
     /// 普通の IO に使う兼用ピンの種類（`SSPI`・`MSPI`・`READY`・`DONE`・`JTAG`。公式ツールの use_sspi_as_gpio など）。
     pub gpio_pins: Vec<String>,
+    /// 焼きなましの LC の移動を GPU（CUDA）で試す。feature `gpu` でビルドしたときだけ使える。
+    pub gpu: bool,
 }
 
 impl PlaceOptions {
@@ -123,6 +129,7 @@ impl Default for PlaceOptions {
             global_rlim: 0.15,
             gpio_pins: Vec::new(),
             cooling: 3.0,
+            gpu: false,
         }
     }
 }
@@ -1463,6 +1470,13 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         let rmax = cols.max(rows) as f64;
         let t0 = std::time::Instant::now();
         let mut temps = 0usize;
+        // LC の移動を GPU で試す（feature `gpu` と `PlaceOptions::gpu`）
+        #[cfg(feature = "gpu")]
+        let mut gpu = if opts.gpu { Some(gpu::Gpu::new(&pl, opts.seed)?) } else { None };
+        #[cfg(not(feature = "gpu"))]
+        if opts.gpu {
+            bail!("GPU の配置を使うには feature `gpu` を付けてビルドする");
+        }
         loop {
             temps += 1;
             // 探索範囲が狭まるにつれて重要度の指数を上げる（VPR と同じ）
@@ -1471,16 +1485,29 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
             let mut acc = 0usize;
             pl.evals = 0;
             let (mut cum, mut s1, mut s2) = (0.0f64, 0.0f64, 0.0f64);
-            for _ in 0..inner {
+            #[allow(unused_mut)]
+            let mut tried = inner;
+            #[cfg(feature = "gpu")]
+            let cpu_moves = match &mut gpu {
+                Some(g) => {
+                    let st = g.anneal(&mut pl, &mut rng, inner, rlim, t)?;
+                    (tried, acc, cum, s1, s2) = (st.n, st.acc, st.cum, st.s1, st.s2);
+                    0
+                }
+                None => inner,
+            };
+            #[cfg(not(feature = "gpu"))]
+            let cpu_moves = inner;
+            for _ in 0..cpu_moves {
                 if let Some(dc) = try_move(&mut pl, &mut rng, rlim, t) {
                     acc += 1;
                     cum += dc;
                 }
                 (s1, s2) = (s1 + cum, s2 + cum * cum);
             }
-            let sigma = ((s2 - s1 * s1 / inner as f64) / inner as f64).max(0.0).sqrt();
+            let sigma = ((s2 - s1 * s1 / tried as f64) / tried as f64).max(0.0).sqrt();
             // 受理率（探索範囲はこの値で決める。0.44 を目標に縮める）。置けない場所への移動も分母に入るので、高温でも 0.45 ほどにしかならない
-            let ar = acc as f64 / inner as f64;
+            let ar = acc as f64 / tried as f64;
             if std::env::var_os("GOWIN_PLACE_TRACE").is_some() {
                 eprintln!(
                     "温度 {temps}: t {t:.4} 受理 {ar:.3}（評価した中で {:.3}） rlim {rlim:.1} 費用 {:.0} σ {sigma:.1}",
@@ -1518,9 +1545,20 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         // 最後に貪欲に（温度 0）
         for _ in 0..4 {
             pl.update_timing(&graph, opts, opts.crit_exp);
+            #[cfg(feature = "gpu")]
+            if let Some(g) = &mut gpu {
+                g.anneal(&mut pl, &mut rng, inner, 2.0, 0.0)?;
+                continue;
+            }
             for _ in 0..inner {
                 try_move(&mut pl, &mut rng, 2.0, 0.0);
             }
+        }
+        #[cfg(feature = "gpu")]
+        if let Some(g) = &gpu
+            && std::env::var_os("GOWIN_PLACE_STATS").is_some()
+        {
+            eprintln!("{}\n{}", g.report(), g.load());
         }
         // 貪欲な入れ替えで、そのとき重要でなかった LC が遠くへ追い出されることがある（USB3 の seed 18 で、相手から 77 タイル
         // 離れた LUT が最長経路になった）。重要度を計算し直して、もう一度戻す。接続の多い LC は、相手の中央値が重要な相手の
@@ -2075,9 +2113,15 @@ fn move_lc(pl: &mut Placer, rng: &mut Rng, i: usize, (nx, ny, nz): (usize, usize
 fn try_move(pl: &mut Placer, rng: &mut Rng, rlim: f64, t: f64) -> Option<f64> {
     let nl = pl.p.lcs.len();
     let nc = pl.p.chains.len();
-    let r = rlim.max(1.0) as i64;
     let nw = pl.p.wides.len();
     let pick = rng.below(nl + nc + nw + pl.p.ssrams.len() + pl.dsp_movable.len());
+    try_pick(pl, rng, pick, rlim, t)
+}
+
+/// 番号 `pick` の単位を動かしてみる（[`try_move`] の、単位を選んだあと）。
+fn try_pick(pl: &mut Placer, rng: &mut Rng, pick: usize, rlim: f64, t: f64) -> Option<f64> {
+    let (nl, nc, nw) = (pl.p.lcs.len(), pl.p.chains.len(), pl.p.wides.len());
+    let r = rlim.max(1.0) as i64;
     if pick >= nl + nc + nw + pl.p.ssrams.len() {
         return move_dsp(pl, rng, pick - nl - nc - nw - pl.p.ssrams.len(), t);
     }

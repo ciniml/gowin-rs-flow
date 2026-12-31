@@ -180,6 +180,7 @@ no Veryl wrapper for them, since Veryl would need every one of their several hun
 | `--tries <n>` | Place and route with `n` seeds in parallel and keep the best timing (default 8) |
 | `--route <n>` | Of the placed seeds, route only the `n` with the best estimated timing (default: all). If none gives a usable result, the next `n` are routed |
 | `--seed <n>` | First seed |
+| `--gpu` | Try the LC moves of placement on an NVIDIA GPU (needs a build with the feature `gpu`; see [GPU placement](gpu.md)) |
 | `--fast` | Search less during placement (about 10–20% faster on large designs, fmax 1–2% lower on average) |
 | `--area` | Favor fewer LUTs over speed |
 | `--speed` | Favor speed even when the clock constraints have slack |

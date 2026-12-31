@@ -140,6 +140,7 @@ needed to use the tool.
 - [Usage](doc/usage.md): project settings, constraints, primitives, inference, options
 - [Architecture](doc/architecture.md): the stages, the crates and how each stage is verified
 - [Apicula and vendor data](doc/apicula-and-vendor-data.md): what comes from Apicula and how the rest was studied
+- [GPU placement](doc/gpu.md): placing on an NVIDIA GPU (optional build feature)
 
 ## Relationship to other projects
 

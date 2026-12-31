@@ -139,6 +139,7 @@ GOWIN EDA を動かして、その出力を観察します。これらは各自�
 - [使い方](doc/usage.ja.md): プロジェクトの設定、制約、プリミティブ、推論、オプション
 - [構成](doc/architecture.ja.md): 各段、クレート、各段の検証の方法
 - [Apicula とベンダーのデータ](doc/apicula-and-vendor-data.ja.md): Apicula から使っているものと、それ以外の調べ方
+- [GPU での配置](doc/gpu.ja.md): NVIDIA の GPU で配置する（ビルドの feature で選ぶ）
 
 ## ほかのプロジェクトとの関係
 
