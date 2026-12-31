@@ -240,9 +240,9 @@ enum Goal {
 }
 
 /// `[metadata.gowin] constraints` の .cst をつないだものと、.sdc のクロックの周期（ps）。
-fn constraints(cfg: &gowin_front::GowinConfig, dir: &std::path::Path) -> Result<(String, std::collections::HashMap<String, i64>)> {
+fn constraints(cfg: &gowin_front::GowinConfig, dir: &std::path::Path) -> Result<(String, gowin_sta::sdc::Sdc)> {
     let mut cst = String::new();
-    let mut sdc = std::collections::HashMap::new();
+    let mut sdc = gowin_sta::sdc::Sdc::default();
     for c in &cfg.constraints {
         if c.ends_with(".sdc") {
             sdc.extend(gowin_sta::sdc::parse(&std::fs::read_to_string(dir.join(c))?)?);
@@ -250,6 +250,10 @@ fn constraints(cfg: &gowin_front::GowinConfig, dir: &std::path::Path) -> Result<
         }
         cst.push_str(&std::fs::read_to_string(dir.join(c))?);
         cst.push('\n');
+    }
+    // ほかの名前（PLL の出力の自動の名前など）かもしれないので、エラーにはしない
+    for (ln, c) in sdc.unknown_group_clocks() {
+        eprintln!("警告: SDC {ln} 行目: set_clock_groups のクロック {c} は create_clock・create_generated_clock にない");
     }
     Ok((cst, sdc))
 }
@@ -417,7 +421,7 @@ fn synth_all(
     }
     match goal {
         Goal::Auto => {
-            opts.clock_periods = constraints(cfg, dir)?.1;
+            opts.clock_periods = constraints(cfg, dir)?.1.periods;
             opts.false_path_from = false_path_names(d, &false_path_froms(cfg, dir)?);
             if let Some(p) = default_period {
                 for port in d.ports.iter().filter(|p| p.dir != wir::PortDir::Output && p.width == 1) {
@@ -457,7 +461,7 @@ fn sta(
     arch: &gowin_chipdb::arch::Arch,
     json: &serde_json::Value,
     speed: &str,
-    sdc: &std::collections::HashMap<String, i64>,
+    sdc: &gowin_sta::sdc::Sdc,
     nextpnr_bsram_timing: bool,
 ) -> Result<(gowin_sta::pnr::PnrTiming, gowin_sta::graph::Analysis)> {
     let mut dm = gowin_sta::delay::DelayModel::new(&db.dev, arch, speed)?;
@@ -475,11 +479,14 @@ fn sta_with(
     arch: &gowin_chipdb::arch::Arch,
     dm: &gowin_sta::delay::DelayModel,
     json: &serde_json::Value,
-    sdc: &std::collections::HashMap<String, i64>,
+    sdc: &gowin_sta::sdc::Sdc,
 ) -> Result<(gowin_sta::pnr::PnrTiming, gowin_sta::graph::Analysis)> {
     let t = gowin_sta::pnr::load(arch, dm, json, &|c, p| gowin_route::bel_pin(c, p))?;
     for c in t.unused_constraints(sdc) {
         eprintln!("警告: SDC のクロック {c} に当てはまるネットがない");
+    }
+    for (ln, c) in t.unresolved_generated(sdc) {
+        eprintln!("警告: SDC {ln} 行目: create_generated_clock {c} の源か対象がネットリストにない（無視する）");
     }
     let a = t.analyze(sdc);
     Ok((t, a))
@@ -532,7 +539,7 @@ fn route_timing(
     let (arch, dm) = (&model.arch, &model.dm);
     let mut t = gowin_sta::pnr::load(arch, dm, placed, &|c, p| gowin_route::bel_pin(c, p))?;
     let by_name: HashMap<String, usize> = t.net_names.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
-    let none = HashMap::new();
+    let none = gowin_sta::sdc::Sdc::default();
     let mut opts = gowin_route::router::RouterOptions { quiet: runner.is_some(), runner, ..Default::default() };
     if fast {
         opts.refine_iters = 1;
@@ -590,7 +597,7 @@ fn pnr(
     fast: bool,
     effort: f64,
     runner: Option<Arc<Runner>>,
-    gate: Option<(&Ticket, &std::collections::HashMap<String, i64>)>,
+    gate: Option<(&Ticket, &gowin_sta::sdc::Sdc)>,
 ) -> Result<(serde_json::Value, Vec<String>)> {
     let mut log = Vec::new();
     let t = std::time::Instant::now();
@@ -673,7 +680,7 @@ fn pnr(
 }
 
 /// 配置後の見積もりの良さ（[`timing_score`] と同じ尺度。小さいほど良い）。
-fn estimate_score(model: &PnrModel, placed: &serde_json::Value, est: &[(String, i64)], sdc: &std::collections::HashMap<String, i64>) -> Result<f64> {
+fn estimate_score(model: &PnrModel, placed: &serde_json::Value, est: &[(String, i64)], sdc: &gowin_sta::sdc::Sdc) -> Result<f64> {
     // クロックの制約（PLL を通した分も）は、ネットリストの側で求める
     let t = gowin_sta::pnr::load(&model.arch, &model.dm, placed, &|c, p| gowin_route::bel_pin(c, p))?;
     let period = |name: &str| t.net_names.iter().position(|n| n == name).and_then(|n| t.period(sdc, n));
@@ -682,11 +689,21 @@ fn estimate_score(model: &PnrModel, placed: &serde_json::Value, est: &[(String, 
 
 /// タイミングの良さ（小さいほど良い）: クロックごとの「最小周期 / 制約の周期」の最大。制約のないクロックは 1 µs で割る。
 /// ホールド違反があれば大きくする。
+/// 関係のあるクロックをまたぐ経路は「必要な間隔 / 端の間隔」。
 fn timing_score(a: &gowin_sta::graph::Analysis) -> f64 {
+    let cross = a.cross.iter().filter_map(|x| x.check.as_ref()).map(|k| {
+        (k.rel.setup - k.slack) as f64 / k.rel.setup.max(1) as f64 + if k.hold_slack < 0 { 1e3 } else { 0.0 }
+    });
     a.clocks
         .iter()
         .map(|c| c.min_period as f64 / c.period.unwrap_or(1_000_000) as f64 + if c.hold_slack < 0 { 1e3 } else { 0.0 })
+        .chain(cross)
         .fold(0.0, f64::max)
+}
+
+/// 制約の違反（クロックごとの周期か、関係のあるクロックをまたぐ経路）があるか。
+fn violates(a: &gowin_sta::graph::Analysis) -> bool {
+    a.clocks.iter().any(|c| c.period.is_some_and(|p| p < c.min_period)) || a.cross.iter().any(|x| x.check.as_ref().is_some_and(|k| k.slack < 0))
 }
 
 /// シードを変えて `tries` 回の配置配線を並行して行い、STA の結果がいちばん良いものを選ぶ。
@@ -701,7 +718,7 @@ fn pnr_best(
     seed: u64,
     tries: usize,
     fast: bool,
-    sdc: &std::collections::HashMap<String, i64>,
+    sdc: &gowin_sta::sdc::Sdc,
 ) -> Result<(serde_json::Value, gowin_sta::pnr::PnrTiming, gowin_sta::graph::Analysis)> {
     let mut effort = 1.0;
     let mut r = pnr_seeds(model, netlist, top, cst, device, seed, tries, fast, effort, sdc);
@@ -780,7 +797,7 @@ fn pnr_seeds(
     tries: usize,
     fast: bool,
     effort: f64,
-    sdc: &std::collections::HashMap<String, i64>,
+    sdc: &gowin_sta::sdc::Sdc,
 ) -> Result<(serde_json::Value, gowin_sta::pnr::PnrTiming, gowin_sta::graph::Analysis)> {
     let tries = tries.max(1);
     let t = std::time::Instant::now();
@@ -1057,7 +1074,7 @@ fn main() -> Result<()> {
                 res = place(&d, full, fast);
                 lap("配置配線（やり直し）", &mut laps);
             }
-            let violated = res.as_ref().is_ok_and(|(_, _, a)| a.clocks.iter().any(|c| c.period.is_some_and(|p| p < c.min_period)));
+            let violated = res.as_ref().is_ok_and(|(_, _, a)| violates(a));
             if relaxed && violated {
                 eprintln!("小ささを優先した結果は制約に間に合わないので、速さを優先して合成し直す");
                 d = front.clone().expect("小ささを優先したときは残してある");
@@ -1085,7 +1102,6 @@ fn main() -> Result<()> {
                 lap("配置配線（小ささ優先）", &mut laps);
             }
             // まだ違反なら、違反の経路の上のファンアウトの大きいネットの元のセルを複製してやり直す
-            let violates = |a: &gowin_sta::graph::Analysis| a.clocks.iter().any(|c| c.period.is_some_and(|p| p < c.min_period));
             if !no_replicate
                 && let Ok((routed, t, a)) = &mut res
                 && violates(a)
@@ -1147,6 +1163,27 @@ fn main() -> Result<()> {
                 }
                 if c.hold_slack < 0 {
                     eprintln!("警告: ホールド違反 {:.3} ns", c.hold_slack as f64 / 1000.0);
+                }
+            }
+            for x in &a.cross {
+                let Some(k) = &x.check else { continue };
+                let name = |d: gowin_sta::graph::Domain| {
+                    format!("{}{}", t.net_names[d.net], if d.edge == gowin_sta::delay::Edge::Neg { "（立ち下がり）" } else { "" })
+                };
+                let ok = if k.slack >= 0 {
+                    "満たす".to_string()
+                } else {
+                    format!("違反。終点 {}、余裕の和 {:.3} ns", k.failing, k.tns as f64 / 1000.0)
+                };
+                eprintln!(
+                    "タイミング: {} → {} 余裕 {:.3} ns（端の間隔 {:.3} ns、{ok}）",
+                    name(x.from),
+                    name(x.to),
+                    k.slack as f64 / 1000.0,
+                    k.rel.setup as f64 / 1000.0
+                );
+                if k.hold_slack < 0 {
+                    eprintln!("警告: ホールド違反 {:.3} ns", k.hold_slack as f64 / 1000.0);
                 }
             }
             for w in rep.lines().filter(|l| l.starts_with("警告")) {

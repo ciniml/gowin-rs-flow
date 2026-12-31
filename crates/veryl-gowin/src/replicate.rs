@@ -71,7 +71,7 @@ fn split(mut items: Vec<(usize, (usize, usize))>, group: usize, out: &mut Vec<Ve
 }
 
 /// 違反の経路（と違反に近い経路）の上のファンアウトの大きいネットを複製する。複製しなければ None。
-pub fn replicate(d: &mut Design, routed: &serde_json::Value, t: &mut PnrTiming, sdc: &HashMap<String, i64>) -> Option<Replicated> {
+pub fn replicate(d: &mut Design, routed: &serde_json::Value, t: &mut PnrTiming, sdc: &gowin_sta::sdc::Sdc) -> Option<Replicated> {
     t.graph.report_paths = PATHS;
     let a: Analysis = t.analyze(sdc);
     t.graph.report_paths = 0;

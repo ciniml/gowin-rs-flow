@@ -8,7 +8,46 @@ use gowin_chipdb::arch::{Arch, NodeId, PipId};
 use serde_json::Value;
 
 use crate::delay::{Delay, DelayModel, Edge};
-use crate::graph::{Analysis, CellIn, Domain, PinId, TimingGraph};
+use crate::graph::{Analysis, CellIn, Domain, Path, PinId, Rel, TimingGraph};
+use crate::sdc::{Object, Sdc};
+
+/// 分数（分子, 分母）。分母は正。
+type Frac = (i128, i128);
+
+fn gcd(a: i128, b: i128) -> i128 {
+    if b == 0 { a.abs() } else { gcd(b, a % b) }
+}
+
+fn frac(n: i128, d: i128) -> Frac {
+    let g = gcd(n, d).max(1);
+    let s = if d < 0 { -1 } else { 1 };
+    (s * n / g, s * d / g)
+}
+
+/// 周期 `ta`・位相 `oa` の送り側と、周期 `tb`・位相 `ob` の受け側（源の周期 `p` ps を 1 とした分数）の、
+/// (送り側の端から受け側の次の端までの最小, 送り側の端から受け側のそれ以前の端までの最大)（ps）。
+fn edge_rel(ta: Frac, oa: Frac, tb: Frac, ob: Frac, p: i128) -> (i64, i64) {
+    let l = [ta.1, tb.1, oa.1, ob.1].into_iter().fold(1i128, |l, d| l / gcd(l, d) * d);
+    let at = |f: Frac| f.0 * (l / f.1);
+    let g = gcd(at(ta), at(tb));
+    // 送り側の端 oa + i·ta と受け側の端 ob + j·tb の差は、(ob − oa) を g で割った余りと同じ値をすべてとる
+    let r = (at(ob) - at(oa)).rem_euclid(g);
+    let s = if r == 0 { g } else { r };
+    let ps = |x: i128| ((x * p * 2 + l) / (2 * l)) as i64;
+    (ps(s), -ps(g - s))
+}
+
+/// クロックの源との関係。周期・位相は源の周期を 1 とした分数。
+#[derive(Clone, Copy, Debug)]
+struct Base {
+    root: usize,
+    t: Frac,
+    off: Frac,
+    /// 端の位置が分かる（位相をずらす PLL の出力・DCS・3.5 分周・向きの分からない LUT を通らない）。
+    known: bool,
+    /// 源からのクロックの遅延（PLL と 1 入力の LUT を通る分、ps）。
+    lat: i64,
+}
 
 pub struct PnrTiming {
     pub graph: TimingGraph,
@@ -82,6 +121,49 @@ pub struct Derived {
     pub fclkin_mhz: f64,
     pub mul: i64,
     pub div: i64,
+    /// 出力が入力の反転（1 入力の LUT の NOT）。
+    pub invert: bool,
+    /// 出力の端が入力の立ち上がりの端にそろう（位相のずらしや、デューティを変える設定がない）。そろわなければ、入力の
+    /// クロックとの間の経路は検査しない。
+    pub aligned: bool,
+    /// 1 入力の LUT で作ったクロック: (入力のピン, 出力のピン)。クロックの遅延にこの LUT までの配線とセルの遅延を足す。
+    pub lut: Option<(PinId, PinId)>,
+    /// 入力のクロックからの決まった遅れ（PLL の出力、ps）。
+    pub lat: i64,
+}
+
+impl Derived {
+    fn new(clkin: Option<usize>, fclkin_mhz: f64, mul: i64, div: i64) -> Derived {
+        Derived { clkin, fclkin_mhz, mul, div, invert: false, aligned: true, lut: None, lat: 0 }
+    }
+}
+
+/// パラメータの値が 0（なし・`0`・`000…`・`FALSE`）か。
+fn zeroish(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => {
+            let s = s.trim();
+            s.eq_ignore_ascii_case("false") || s.chars().all(|c| c == '0')
+        }
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::Bool(b) => !b,
+        _ => false,
+    }
+}
+
+/// 1 入力の LUT の INIT: Some(true) = NOT、Some(false) = そのまま、None = 定数。
+fn lut1_invert(init: &Value) -> Option<bool> {
+    let v = match init {
+        Value::String(s) => i64::from_str_radix(s.trim(), 2).ok()?,
+        Value::Number(n) => n.as_i64()?,
+        _ => return None,
+    };
+    match v & 3 {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
 }
 
 /// rPLL のパラメータから、出力ごとの (ポート, 倍率の分子, 分母)。
@@ -189,6 +271,8 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
     let mut derived = HashMap::new();
     let mut nodes: HashMap<(usize, String), NodeId> = HashMap::new();
     let mut extra_sources: HashMap<usize, Vec<NodeId>> = HashMap::new();
+    // 1 入力の LUT で作ったクロック: (出力のネット, セル, 入力のポート, 出力のポート)
+    let mut lut_pins: Vec<(usize, usize, String, String)> = Vec::new();
     for (cname, c) in m["cells"].as_object().into_iter().flatten() {
         let typ = c["type"].as_str().unwrap_or("").to_string();
         if typ == "GOWIN_VCC" || typ == "GOWIN_GND" {
@@ -237,7 +321,11 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
             };
             for (port, mul, div) in pll_ratios(&c["parameters"]) {
                 if let Some(o) = find(port) {
-                    derived.insert(o, Derived { clkin: find("CLKIN"), fclkin_mhz, mul, div });
+                    let mut d = Derived::new(find("CLKIN"), fclkin_mhz, mul, div);
+                    // CLKOUTP は位相をずらせる
+                    d.aligned = port != "CLKOUTP" || zeroish(&c["parameters"]["PSDA_SEL"]);
+                    d.lat = dm.pll_out;
+                    derived.insert(o, d);
                 }
             }
         }
@@ -249,7 +337,12 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
             };
             for (port, mul, div) in plla_ratios(&c["parameters"]) {
                 if let Some(o) = find(&port) {
-                    derived.insert(o, Derived { clkin: find("CLKIN").or_else(|| find("CLKIN_PAD")), fclkin_mhz, mul, div });
+                    let mut d = Derived::new(find("CLKIN").or_else(|| find("CLKIN_PAD")), fclkin_mhz, mul, div);
+                    let i = &port["CLKOUT".len()..];
+                    let pm = &c["parameters"];
+                    d.aligned = zeroish(&pm[format!("CLKOUT{i}_PE_COARSE")]) && zeroish(&pm[format!("CLKOUT{i}_PE_FINE")]) && zeroish(&pm[format!("DE{i}_EN")]);
+                    d.lat = dm.pll_out;
+                    derived.insert(o, d);
                 }
             }
         }
@@ -261,21 +354,24 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
                 _ => 100,
             };
             if let Some(o) = ports.iter().find(|x| x.0 == "OSCOUT").map(|x| x.2) {
-                derived.insert(o, Derived { clkin: None, fclkin_mhz: 210.0, mul: 1, div: div.max(1) });
+                derived.insert(o, Derived::new(None, 210.0, 1, div.max(1)));
             }
         }
         if typ == "DCS" {
             // 出力 = 選んだ入力。周期は CLK0 のもの（SDC で出力のネットにクロックを与えれば、そちらを使う）
             let find = |p: &str| ports.iter().find(|x| x.0 == p).map(|x| x.2);
             if let Some(o) = find("CLKOUT") {
-                derived.insert(o, Derived { clkin: find("CLK0").or_else(|| find("CLK1")), fclkin_mhz: 100.0, mul: 1, div: 1 });
+                // 動作中に入力を切り替えるので、入力のクロックとの間は検査しない
+                let mut d = Derived::new(find("CLK0").or_else(|| find("CLK1")), 100.0, 1, 1);
+                d.aligned = false;
+                derived.insert(o, d);
             }
         }
         if typ == "CLKDIV2"
             && let (Some(o), Some(i)) = (ports.iter().find(|x| x.0 == "CLKOUT").map(|x| x.2), ports.iter().find(|x| x.0 == "HCLKIN").map(|x| x.2))
         {
             // 出力 = 入力（HCLKIN）の 1/2
-            derived.insert(o, Derived { clkin: Some(i), fclkin_mhz: 100.0, mul: 1, div: 2 });
+            derived.insert(o, Derived::new(Some(i), 100.0, 1, 2));
         }
         if typ == "CLKDIV" {
             // 出力 = 入力（HCLKIN）の 1/DIV_MODE
@@ -287,7 +383,11 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
             };
             if let (Some(o), Some(i)) = (find("CLKOUT"), find("HCLKIN")) {
                 // 3.5 分周があるので 2 倍した整数比にする
-                derived.insert(o, Derived { clkin: Some(i), fclkin_mhz: 100.0, mul: 2, div: (div * 2.0).round() as i64 });
+                let div2 = (div * 2.0).round() as i64;
+                let mut d = Derived::new(Some(i), 100.0, 2, div2);
+                // 3.5 分周の端は等間隔でない
+                d.aligned = div2 % 2 == 0;
+                derived.insert(o, d);
             }
         }
         if typ.starts_with("LUT") {
@@ -295,7 +395,17 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
             // 入力と同じ周期のクロックとみなす
             let ins: Vec<usize> = ports.iter().filter(|x| !x.1).map(|x| x.2).collect();
             if let ([i], Some(o)) = (ins.as_slice(), ports.iter().find(|x| x.1).map(|x| x.2)) {
-                derived.insert(o, Derived { clkin: Some(*i), fclkin_mhz: 100.0, mul: 1, div: 1 });
+                let mut d = Derived::new(Some(*i), 100.0, 1, 1);
+                // 向きの分かる LUT1 だけ、入力のクロックとの関係を使う
+                let inv = if typ == "LUT1" { lut1_invert(&c["parameters"]["INIT"]) } else { None };
+                d.invert = inv == Some(true);
+                d.aligned = inv.is_some();
+                if inv.is_some()
+                    && let (Some(a), Some(b)) = (ports.iter().find(|x| !x.1), ports.iter().find(|x| x.1))
+                {
+                    lut_pins.push((o, ci, a.0.clone(), b.0.clone()));
+                }
+                derived.insert(o, d);
             }
         }
         // BSRAM は READ_MODE・RESET_MODE、DSP はレジスタの使い方で遅延の表を選ぶ
@@ -312,6 +422,11 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
         cells.push(CellIn { name: cname.clone(), typ, ports, no_launch });
     }
     let graph = TimingGraph::build(&cells, net_names.len(), dm);
+    for (o, ci, a, b) in lut_pins {
+        if let (Some(d), Some(&a), Some(&b)) = (derived.get_mut(&o), graph.pin_index.get(&(ci, a)), graph.pin_index.get(&(ci, b))) {
+            d.lut = Some((a, b));
+        }
+    }
 
     let nodes: HashMap<PinId, NodeId> = nodes.into_iter().map(|(k, v)| (graph.pin_index[&k], v)).collect();
     let route = vec![Delay::default(); graph.pins.len()];
@@ -345,31 +460,153 @@ impl PnrTiming {
         }
     }
 
-    /// `clocks` = SDC の制約（ポート名またはネット名 → 周期 ps）。
-    /// PLL の出力は、制約がなければ入力の周期（制約、なければ FCLKIN）と分周比から決める。
-    pub fn analyze(&self, clocks: &HashMap<String, i64>) -> Analysis {
-        let period = |n: usize| self.period(clocks, n);
-        let mut a = self.graph.analyze(&self.route, &period);
+    /// `clocks` = SDC の制約。PLL の出力は、制約がなければ入力の周期（制約、なければ FCLKIN）と分周比から決める。
+    /// 関係のあるクロック（源が同じで、端の位置が分かるもの）をまたぐ経路は、端の間隔の最小で検査する。
+    pub fn analyze(&self, clocks: &Sdc) -> Analysis {
+        let sdcd = self.sdc_derived(clocks);
+        let period = |n: usize| self.period_with(clocks, &sdcd, n, 0);
+        let rel = |a: Domain, b: Domain| self.relation(clocks, &sdcd, a, b);
+        let mut a = self.graph.analyze(&self.route, &period, &rel);
         a.iologic = self.iologic_spread(clocks);
         a
     }
 
-    /// ネットのクロックの周期（ps）。
-    pub fn period(&self, clocks: &HashMap<String, i64>, n: usize) -> Option<i64> {
-        let given = clocks
+    /// SDC の `create_clock` で与えた周期（ps）。
+    fn given(&self, clocks: &Sdc, n: usize) -> Option<i64> {
+        clocks
             .get(&self.net_names[n])
             .or_else(|| self.net_port[n].as_ref().and_then(|p| clocks.get(p)))
             .or_else(|| self.net_aliases[n].iter().find_map(|a| clocks.get(a)))
-            .copied();
-        given.or_else(|| {
-            let d = self.derived.get(&n)?;
-            let input = d.clkin.and_then(|i| self.period(clocks, i)).map(|p| p as f64).unwrap_or(1e6 / d.fclkin_mhz);
+            .copied()
+    }
+
+    /// SDC の対象に当たるネット。ピン（`inst/sub/PORT`）は、セルの名前（`.` 区切り。合成で付く `$…` は除く）とポートで探す。
+    pub fn resolve(&self, o: &Object) -> Vec<usize> {
+        let by_name = |k: &str| -> Vec<usize> {
+            (0..self.net_names.len()).filter(|&n| self.net_names[n] == k || self.net_aliases[n].iter().any(|a| a == k)).collect()
+        };
+        let by_port = |k: &str| -> Vec<usize> { (0..self.net_names.len()).filter(|&n| self.net_port[n].as_deref() == Some(k)).collect() };
+        match o {
+            Object::Port(p) => {
+                let v = by_port(p);
+                if v.is_empty() { by_name(p) } else { v }
+            }
+            Object::Net(k) => by_name(k),
+            Object::Name(k) => {
+                let v = by_port(k);
+                if v.is_empty() { by_name(&k.replace('/', ".")) } else { v }
+            }
+            Object::Pin(p) => {
+                let Some((cell, port)) = p.rsplit_once('/') else { return Vec::new() };
+                let cell = cell.replace('/', ".");
+                let g = &self.graph;
+                let cell_ok = |c: &str| {
+                    let c = c.split_once('$').map_or(c, |x| x.0);
+                    crate::sdc::glob_match(&cell, c)
+                };
+                let mut v: Vec<usize> = g.pins.iter().filter(|p| p.port == port && cell_ok(&g.cell_names[p.cell])).map(|p| p.net).collect();
+                v.sort();
+                v.dedup();
+                v
+            }
+        }
+    }
+
+    /// SDC の `create_generated_clock` の対象のネット → 周期の関係（合成した PLL などの関係より先に使う）。
+    fn sdc_derived(&self, clocks: &Sdc) -> HashMap<usize, Derived> {
+        let mut m = HashMap::new();
+        for gc in &clocks.generated {
+            let Some(&src) = self.resolve(&gc.source).first() else { continue };
+            for n in self.resolve(&gc.target) {
+                let mut d = Derived::new(Some(src), 100.0, gc.mul, gc.div);
+                d.invert = gc.invert;
+                // PLL の出力なら、その遅れと位相の設定を引き継ぐ
+                if let Some(o) = self.derived.get(&n) {
+                    d.lat = o.lat;
+                    d.aligned = o.aligned;
+                }
+                m.insert(n, d);
+            }
+        }
+        m
+    }
+
+    /// `create_generated_clock` のうち、源か対象がネットリストに見つからないもの（行, 名前）。
+    pub fn unresolved_generated(&self, clocks: &Sdc) -> Vec<(usize, String)> {
+        let gs = clocks.generated.iter();
+        gs.filter(|g| self.resolve(&g.source).is_empty() || self.resolve(&g.target).is_empty()).map(|g| (g.line, g.name.clone())).collect()
+    }
+
+    /// ネットのクロックの周期（ps）。
+    pub fn period(&self, clocks: &Sdc, n: usize) -> Option<i64> {
+        self.period_with(clocks, &self.sdc_derived(clocks), n, 0)
+    }
+
+    fn period_with(&self, clocks: &Sdc, sdcd: &HashMap<usize, Derived>, n: usize, depth: usize) -> Option<i64> {
+        self.given(clocks, n).or_else(|| {
+            let d = sdcd.get(&n).or_else(|| self.derived.get(&n))?;
+            let input = d
+                .clkin
+                .filter(|_| depth < 32)
+                .and_then(|i| self.period_with(clocks, sdcd, i, depth + 1))
+                .map(|p| p as f64)
+                .unwrap_or(1e6 / d.fclkin_mhz);
             Some((input * d.div as f64 / d.mul as f64).round() as i64)
         })
     }
 
+    fn base(&self, clocks: &Sdc, sdcd: &HashMap<usize, Derived>, n: usize, depth: usize) -> Base {
+        let own = Base { root: n, t: (1, 1), off: (0, 1), known: true, lat: 0 };
+        if self.given(clocks, n).is_some() || depth >= 32 {
+            return own;
+        }
+        let Some(d) = sdcd.get(&n).or_else(|| self.derived.get(&n)) else { return own };
+        let Some(i) = d.clkin else { return own };
+        let b = self.base(clocks, sdcd, i, depth + 1);
+        let t = frac(b.t.0 * d.div as i128, b.t.1 * d.mul as i128);
+        let off = if d.invert { frac(b.off.0 * 2 * t.1 + t.0 * b.off.1, 2 * b.off.1 * t.1) } else { b.off };
+        let lat = d.lat + d.lut.map_or(0, |(a, o)| self.route[a].max + self.graph.comb_delay(a, o).map_or(0, |x| x.max));
+        Base { root: b.root, t, off, known: b.known && d.aligned, lat: b.lat + lat }
+    }
+
+    /// ネットのクロックの名前（SDC の `create_clock`・`create_generated_clock` の名前と、ネット・ポートの名前）。
+    pub fn clock_names(&self, clocks: &Sdc, n: usize) -> Vec<String> {
+        let mut v = vec![self.net_names[n].clone()];
+        v.extend(self.net_aliases[n].iter().cloned());
+        v.extend(self.net_port[n].iter().cloned());
+        let keys = v.clone();
+        v.extend(clocks.names.iter().filter(|(_, k)| keys.contains(k)).map(|(nm, _)| nm.clone()));
+        v.extend(clocks.generated.iter().filter(|g| self.resolve(&g.target).contains(&n)).map(|g| g.name.clone()));
+        // 公式ツールが PLL などの出力に自動で付ける名前（`u_pll/PLLA_inst/CLKOUT0.default_gen_clk`）
+        if self.derived.contains_key(&n)
+            && let Some(p) = self.graph.driver[n]
+        {
+            let cell = &self.graph.cell_names[self.graph.pins[p].cell];
+            let cell = cell.split_once('$').map_or(cell.as_str(), |x| x.0).replace('.', "/");
+            v.push(format!("{cell}/{}.default_gen_clk", self.graph.pins[p].port));
+        }
+        v
+    }
+
+    /// 領域の組の端の関係。源が違うか、源に `create_clock` がないか、端の位置が分からないか、SDC で切り離していれば None。
+    fn relation(&self, clocks: &Sdc, sdcd: &HashMap<usize, Derived>, a: Domain, b: Domain) -> Option<Rel> {
+        let (ba, bb) = (self.base(clocks, sdcd, a.net, 0), self.base(clocks, sdcd, b.net, 0));
+        if ba.root != bb.root || !ba.known || !bb.known {
+            return None;
+        }
+        // 源の周期を SDC の create_clock で与えたときだけ（制約のない設計では、PLL の FCLKIN から決めた周期でも検査しない）
+        let p = self.given(clocks, ba.root)? as i128;
+        if clocks.excluded(&self.clock_names(clocks, a.net), &self.clock_names(clocks, b.net)) {
+            return None;
+        }
+        // 端の位置 = 位相 + 立ち下がりなら半周期
+        let edge = |b: &Base, e: Edge| if e == Edge::Neg { frac(b.off.0 * 2 * b.t.1 + b.t.0 * b.off.1, 2 * b.off.1 * b.t.1) } else { b.off };
+        let (setup, hold) = edge_rel(ba.t, edge(&ba, a.edge), bb.t, edge(&bb, b.edge), p);
+        Some(Rel { setup, hold, shift: ba.lat - bb.lat })
+    }
+
     /// 制約のうち、どのクロックにも当てはまらないもの。
-    pub fn unused_constraints<'a>(&self, clocks: &'a HashMap<String, i64>) -> Vec<&'a str> {
+    pub fn unused_constraints<'a>(&self, clocks: &'a Sdc) -> Vec<&'a str> {
         // クロックの領域のネットか、PLL・CLKDIV の入力のネット
         let nets = self.graph.domains.iter().map(|d| d.net).chain(self.derived.values().filter_map(|d| d.clkin));
         let nets: Vec<usize> = nets.collect();
@@ -386,7 +623,7 @@ impl PnrTiming {
     /// シリアライザのリセットは FCLK（速いクロック）の側の状態を初期化するので、届く時刻のばらつきが FCLK の 1 周期の境を
     /// またぐと、IO ごとに動き出す拍がずれる（DDR3 の試験回路で、書き込みが一部のピンで 1 拍ずれた）。D・TX などは PCLK で
     /// 取り込むので、普通のタイミング解析で足りる。
-    pub fn iologic_spread(&self, clocks: &HashMap<String, i64>) -> Vec<IologicSpread> {
+    pub fn iologic_spread(&self, clocks: &Sdc) -> Vec<IologicSpread> {
         let g = &self.graph;
         // IO ロジックのセル → FCLK のネット
         let mut fclk_net: HashMap<usize, usize> = HashMap::new();
@@ -424,6 +661,39 @@ impl PnrTiming {
         format!("{} {}", self.net_names[d.net], if d.edge == Edge::Pos { "立ち上がり" } else { "立ち下がり" })
     }
 
+    /// 経路の内訳。`shift` = 源からのクロックの遅延の差（送り側 − 受け側）。
+    fn write_path(&self, s: &mut String, path: &Path, shift: i64) {
+        let ns = |p: i64| p as f64 / 1000.0;
+        let g = &self.graph;
+        let mut prev = path.launch_latency;
+        let _ = writeln!(s, "    {:>7} {:>7}", "遅延", "合計");
+        if shift != 0 {
+            let _ = writeln!(s, "    {:>7.3} {:>7.3}  源からのクロックの遅延の差（送り側 − 受け側）", ns(shift), ns(shift));
+        }
+        let _ = writeln!(s, "    {:>7.3} {:>7.3}  クロックの遅延（送り側）", ns(prev), ns(prev + shift));
+        for &(p, t) in &path.pins {
+            let pin = &g.pins[p];
+            let what = if pin.out {
+                if p == path.pins[0].0 { "クロック→Q".to_string() } else { "セル".to_string() }
+            } else {
+                format!("配線 {}", self.net_names[pin.net])
+            };
+            let _ = writeln!(
+                s,
+                "    {:>7.3} {:>7.3}  {}.{}（{}）  {}",
+                ns(t - prev),
+                ns(t + shift),
+                g.cell_names[pin.cell],
+                pin.port,
+                g.cell_types[pin.cell],
+                what
+            );
+            prev = t;
+        }
+        let _ = writeln!(s, "    {:>7.3} {:>7.3}  セットアップ", ns(path.setup), ns(prev + shift + path.setup));
+        let _ = writeln!(s, "    {:>7.3} {:>7.3}  クロックの遅延（受け側）", -ns(path.capture_latency), ns(prev + shift + path.setup - path.capture_latency));
+    }
+
     pub fn report(&self, a: &Analysis) -> String {
         let mut s = String::new();
         let ns = |p: i64| p as f64 / 1000.0;
@@ -454,32 +724,28 @@ impl PnrTiming {
                 let _ = writeln!(s, "  ホールドの余裕 {:.3} ns{}", ns(c.hold_slack), if c.hold_slack < 0 { "  違反" } else { "" });
             }
             let _ = writeln!(s, "  最長経路: {} → {}", self.domain(c.path.from), self.domain(c.path.to));
-            let mut prev = c.path.launch_latency;
-            let _ = writeln!(s, "    {:>7} {:>7}", "遅延", "合計");
-            let _ = writeln!(s, "    {:>7.3} {:>7.3}  クロックの遅延（送り側）", ns(prev), ns(prev));
-            for &(p, t) in &c.path.pins {
-                let pin = &g.pins[p];
-                let what = if pin.out {
-                    if p == c.path.pins[0].0 { "クロック→Q".to_string() } else { "セル".to_string() }
-                } else {
-                    format!("配線 {}", self.net_names[pin.net])
-                };
-                let _ = writeln!(
-                    s,
-                    "    {:>7.3} {:>7.3}  {}.{}（{}）  {}",
-                    ns(t - prev),
-                    ns(t),
-                    g.cell_names[pin.cell],
-                    pin.port,
-                    g.cell_types[pin.cell],
-                    what
-                );
-                prev = t;
-            }
-            let _ = writeln!(s, "    {:>7.3} {:>7.3}  セットアップ", ns(c.path.setup), ns(prev + c.path.setup));
-            let _ = writeln!(s, "    {:>7.3} {:>7.3}  クロックの遅延（受け側）", -ns(c.path.capture_latency), ns(prev + c.path.setup - c.path.capture_latency));
+            self.write_path(&mut s, &c.path, 0);
         }
-        for x in &a.cross {
+        for x in a.cross.iter().filter(|x| x.check.is_some()) {
+            let Some(k) = &x.check else { continue };
+            let _ = writeln!(s, "クロックをまたぐ経路: {} → {}（終点 {}）", self.domain(x.from), self.domain(x.to), x.endpoints);
+            let _ = writeln!(
+                s,
+                "  端の間隔 {:.3} ns: 余裕 {:.3} ns  {}",
+                ns(k.rel.setup),
+                ns(k.slack),
+                if k.slack >= 0 { "満たす" } else { "違反" }
+            );
+            if k.failing > 0 {
+                let _ = writeln!(s, "  違反した終点 {}、余裕の和 {:.3} ns", k.failing, ns(k.tns));
+            }
+            if k.hold_slack != i64::MAX {
+                let _ = writeln!(s, "  ホールドの余裕 {:.3} ns{}", ns(k.hold_slack), if k.hold_slack < 0 { "  違反" } else { "" });
+            }
+            let _ = writeln!(s, "  最長経路:");
+            self.write_path(&mut s, &k.path, k.rel.shift);
+        }
+        for x in a.cross.iter().filter(|x| x.check.is_none()) {
             let _ = writeln!(
                 s,
                 "クロックをまたぐ経路（検査しない）: {} → {}  終点 {}、最大 {:.3} ns",
@@ -542,5 +808,27 @@ mod reset_edge_tests {
         assert_eq!(sp(6600, 6700).edge_margin(), Some(34));
         // FCLK が分からなければ調べない
         assert_eq!(IologicSpread { fclk: None, ..sp(3300, 3400) }.edge_margin(), None);
+    }
+}
+
+#[cfg(test)]
+mod edge_rel_tests {
+    #[test]
+    fn edge_rel() {
+        use super::edge_rel;
+        let z = (0, 1);
+        // 同じ周期: 同じ端なら 1 周期、逆の端なら半周期
+        assert_eq!(edge_rel((1, 1), z, (1, 1), z, 10000), (10000, 0));
+        assert_eq!(edge_rel((1, 1), z, (1, 1), (1, 2), 10000), (5000, -5000));
+        assert_eq!(edge_rel((1, 1), (1, 2), (1, 1), z, 10000), (5000, -5000));
+        // 50 MHz → 300 MHz（6 倍）とその逆
+        assert_eq!(edge_rel((1, 1), z, (1, 6), z, 20000), (3333, 0));
+        assert_eq!(edge_rel((1, 6), z, (1, 1), z, 20000), (3333, 0));
+        // 27 MHz → 74.25 MHz（11/4 倍）: 端の間隔の最小は 37.037 / 11
+        assert_eq!(edge_rel((1, 1), z, (4, 11), z, 37037), (3367, 0));
+        // 2 : 3 の周期（30 ns と 45 ns）: 15 ns ごとに端がそろう
+        assert_eq!(edge_rel((2, 3), z, (1, 1), z, 45000), (15000, 0));
+        // 片方が 1/4 周期ずれる
+        assert_eq!(edge_rel((1, 1), z, (1, 2), (1, 4), 8000), (2000, -2000));
     }
 }

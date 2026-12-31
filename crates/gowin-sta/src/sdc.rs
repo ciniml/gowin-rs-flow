@@ -1,19 +1,130 @@
-//! SDC のうち `create_clock` と、FF から出る経路を外す `set_false_path -from [get_pins {…/Q}]`（[`false_path_froms`]）を読む。
-//! `report_*` は読み飛ばし、ほかのコマンド（`-to` のある `set_false_path` など）は警告して無視する
+//! SDC のうち `create_clock`・`create_generated_clock`・`set_clock_groups`、クロックどうしの `set_false_path`
+//! （`-from [get_clocks …]`・`-to [get_clocks …]`）と、FF から出る経路を外す `set_false_path -from [get_pins {…/Q}]`
+//! （[`false_path_froms`]）を読む。`report_*` は読み飛ばし、ほかのコマンド（`set_multicycle_path` など）は警告して無視する
 //! （無視しても、見る経路が増えるだけで、制約を緩めることはない）。
 //!
-//! `set_clock_groups`（`-asynchronous`・`-exclusive` など）は警告せずに受け付ける: STA はクロックをまたぐ経路を
-//! もともと検査しない（一覧に出すだけ）ので、指定しなくても同じ結果になる。グループに定義のないクロックがあれば警告する。
+//! 関係のあるクロック（同じ源から PLL・CLKDIV などで作ったもの）をまたぐ経路は、端の間隔の最小で検査する
+//! （[`crate::pnr::PnrTiming::analyze`]）。`set_clock_groups` で別のグループにしたクロックどうしと、
+//! `set_false_path` で外したクロックの組は検査しない。
 
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 
 use anyhow::{Result, anyhow, bail};
 
-/// 上位ポート（またはネット）の名前 → 周期（ps）。
-pub fn parse(src: &str) -> Result<HashMap<String, i64>> {
-    let mut res = HashMap::new();
-    let mut names: Vec<String> = Vec::new();
-    let mut groups: Vec<(usize, Vec<String>)> = Vec::new();
+/// SDC の対象（`get_ports`・`get_nets`・`get_pins` と裸の名前）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Object {
+    Port(String),
+    /// 本ツールのネットの名前（`/` を `.` にしたもの）。
+    Net(String),
+    /// 公式ツールのピンの名前（`inst/sub/CLKOUT0`）。
+    Pin(String),
+    /// `get_*` のない名前（ポートかネット）。
+    Name(String),
+}
+
+/// `create_generated_clock`。周期 = 源の周期 × divide_by / multiply_by。
+#[derive(Clone, Debug)]
+pub struct Generated {
+    pub name: String,
+    pub source: Object,
+    pub target: Object,
+    pub mul: i64,
+    pub div: i64,
+    pub invert: bool,
+    pub line: usize,
+}
+
+/// `set_clock_groups` の 1 行。グループが 1 つなら、そのクロックとほかのすべてのクロックが別。
+#[derive(Clone, Debug)]
+pub struct ClockGroups {
+    pub line: usize,
+    pub groups: Vec<Vec<String>>,
+}
+
+/// SDC の制約。[`Deref`] で `create_clock` の周期の表（上位ポートまたはネットの名前 → 周期 ps）になる。
+#[derive(Clone, Debug, Default)]
+pub struct Sdc {
+    pub periods: HashMap<String, i64>,
+    /// `create_clock` の (クロックの名前, 周期の表のキー)。
+    pub names: Vec<(String, String)>,
+    pub generated: Vec<Generated>,
+    pub groups: Vec<ClockGroups>,
+    /// `set_false_path -from [get_clocks a] -to [get_clocks b]` の (from, to)。空はすべてのクロック。
+    pub false_clocks: Vec<(Vec<String>, Vec<String>)>,
+}
+
+impl Deref for Sdc {
+    type Target = HashMap<String, i64>;
+    fn deref(&self) -> &Self::Target {
+        &self.periods
+    }
+}
+
+impl DerefMut for Sdc {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.periods
+    }
+}
+
+impl Sdc {
+    /// ほかのファイルの制約を足す。
+    pub fn extend(&mut self, o: Sdc) {
+        self.periods.extend(o.periods);
+        self.names.extend(o.names);
+        self.generated.extend(o.generated);
+        self.groups.extend(o.groups);
+        self.false_clocks.extend(o.false_clocks);
+    }
+
+    /// クロックの名前の集まり `a`・`b` が `set_clock_groups`・`set_false_path` で切り離されているか（a → b の向き）。
+    pub fn excluded(&self, a: &[String], b: &[String]) -> bool {
+        let hit = |pats: &[String], names: &[String]| pats.iter().any(|p| names.iter().any(|n| glob_match(p, n)));
+        for g in &self.groups {
+            let ia = g.groups.iter().position(|x| hit(x, a));
+            let ib = g.groups.iter().position(|x| hit(x, b));
+            match (ia, ib) {
+                (Some(i), Some(j)) if i != j => return true,
+                (Some(_), None) | (None, Some(_)) if g.groups.len() == 1 => return true,
+                _ => {}
+            }
+        }
+        self.false_clocks.iter().any(|(f, t)| (f.is_empty() || hit(f, a)) && (t.is_empty() || hit(t, b)))
+    }
+}
+
+/// 対象の指定（`get_ports x` など。`[`・`]`・`{`・`}` は外してある）を `t[i..]` から 1 つ読む。読んだ語の数も返す。
+fn object(t: &[&str], i: usize) -> Option<(Object, usize)> {
+    let name = |k: usize| t.get(i + k).filter(|s| !s.starts_with('-')).map(|s| s.to_string());
+    match *t.get(i)? {
+        "get_ports" => Some((Object::Port(name(1)?), 2)),
+        // 階層の区切りは公式ツールの SDC では `/`、本ツールのネットの名前では `.`
+        "get_nets" => Some((Object::Net(name(1)?.replace('/', ".")), 2)),
+        "get_pins" => Some((Object::Pin(name(1)?), 2)),
+        s if !s.starts_with('-') => Some((Object::Name(s.to_string()), 1)),
+        _ => None,
+    }
+}
+
+/// `-from`・`-to` などの後ろの `get_clocks a b …`（または裸の名前）。
+fn clock_list(t: &[&str], mut i: usize) -> (Vec<String>, usize) {
+    let mut v = Vec::new();
+    while let Some(&s) = t.get(i) {
+        if s.starts_with('-') {
+            break;
+        }
+        if s != "get_clocks" {
+            v.push(s.to_string());
+        }
+        i += 1;
+    }
+    (v, i)
+}
+
+/// SDC を読む。
+pub fn parse(src: &str) -> Result<Sdc> {
+    let mut res = Sdc::default();
     for (ln, line) in src.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").split("//").next().unwrap_or("").trim().trim_end_matches(';');
         if line.is_empty() {
@@ -25,28 +136,97 @@ pub fn parse(src: &str) -> Result<HashMap<String, i64>> {
             continue;
         }
         if t[0] == "set_clock_groups" {
-            // クロックの名前（get_clocks の引数と、裸の名前）。-name・-group などのオプションは除く
-            let mut clocks = Vec::new();
+            // -group ごとのクロックの名前（get_clocks の引数と、裸の名前）。-name・-asynchronous などは除く
+            let mut groups: Vec<Vec<String>> = Vec::new();
             let mut i = 1;
             while i < t.len() {
                 match t[i] {
                     "-name" => i += 2,
-                    "get_clocks" => i += 1,
-                    o if o.starts_with('-') => i += 1,
-                    c => {
-                        clocks.push(c.to_string());
-                        i += 1;
+                    "-group" => {
+                        let (v, j) = clock_list(&t, i + 1);
+                        groups.push(v);
+                        i = j;
                     }
+                    _ => i += 1,
                 }
             }
-            groups.push((ln + 1, clocks));
+            res.groups.push(ClockGroups { line: ln + 1, groups });
             continue;
         }
         if t[0] == "set_false_path" && from_only(&t).is_some() {
             continue;
         }
+        if t[0] == "set_false_path" && t.iter().any(|s| *s == "get_clocks") {
+            // クロックどうし（-from・-to の両方か片方。ほかの対象と混ぜたものは扱わない）
+            let (mut from, mut to, mut ok) = (Vec::new(), Vec::new(), true);
+            let mut i = 1;
+            while i < t.len() {
+                match t[i] {
+                    "-from" | "-to" if t.get(i + 1) == Some(&"get_clocks") => {
+                        let (v, j) = clock_list(&t, i + 1);
+                        if t[i] == "-from" { from = v } else { to = v }
+                        i = j;
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && !(from.is_empty() && to.is_empty()) {
+                res.false_clocks.push((from, to));
+            } else {
+                eprintln!("警告: SDC {} 行目: set_false_path は -from・-to の get_clocks だけ（または -from の get_pins だけ）を扱う。無視する", ln + 1);
+            }
+            continue;
+        }
+        if t[0] == "create_generated_clock" {
+            let (mut name, mut source, mut target, mut mul, mut div, mut invert) = (None, None, None, 1i64, 1i64, false);
+            let mut i = 1;
+            while i < t.len() {
+                let num = |k: usize| t.get(i + k).and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0);
+                match t[i] {
+                    "-name" => {
+                        name = t.get(i + 1).map(|s| s.to_string());
+                        i += 2;
+                    }
+                    "-source" => {
+                        let (o, k) = object(&t, i + 1).ok_or_else(|| anyhow!("SDC {} 行目: -source の対象がない", ln + 1))?;
+                        source = Some(o);
+                        i += 1 + k;
+                    }
+                    "-master_clock" => i += 2,
+                    "-multiply_by" => {
+                        mul = num(1).ok_or_else(|| anyhow!("SDC {} 行目: -multiply_by の値", ln + 1))?;
+                        i += 2;
+                    }
+                    "-divide_by" => {
+                        div = num(1).ok_or_else(|| anyhow!("SDC {} 行目: -divide_by の値", ln + 1))?;
+                        i += 2;
+                    }
+                    "-invert" => {
+                        invert = true;
+                        i += 1;
+                    }
+                    "-add" | "-combinational" => i += 1,
+                    o if o.starts_with('-') => bail!("SDC {} 行目: create_generated_clock の {o} は扱わない（-source・-multiply_by・-divide_by・-invert だけ）", ln + 1),
+                    _ => {
+                        let (o, k) = object(&t, i).ok_or_else(|| anyhow!("SDC {} 行目: 対象を読めない", ln + 1))?;
+                        target = Some(o);
+                        i += k;
+                    }
+                }
+            }
+            let source = source.ok_or_else(|| anyhow!("SDC {} 行目: -source がない", ln + 1))?;
+            let target = target.ok_or_else(|| anyhow!("SDC {} 行目: 対象がない", ln + 1))?;
+            let name = name.unwrap_or_else(|| match &target {
+                Object::Port(s) | Object::Net(s) | Object::Pin(s) | Object::Name(s) => s.clone(),
+            });
+            res.generated.push(Generated { name, source, target, mul, div, invert, line: ln + 1 });
+            continue;
+        }
         if t[0] != "create_clock" {
-            eprintln!("警告: SDC {} 行目: {} は無視する（create_clock だけを扱う）", ln + 1, t[0]);
+            eprintln!("警告: SDC {} 行目: {} は無視する", ln + 1, t[0]);
             continue;
         }
         let mut period = None;
@@ -74,7 +254,6 @@ pub fn parse(src: &str) -> Result<HashMap<String, i64>> {
                     i += 2;
                 }
                 "get_nets" => {
-                    // 階層の区切りは公式ツールの SDC では `/`、本ツールのネットの名前では `.`
                     target = t.get(i + 1).map(|s| s.replace('/', "."));
                     i += 2;
                 }
@@ -92,16 +271,25 @@ pub fn parse(src: &str) -> Result<HashMap<String, i64>> {
             bail!("SDC {} 行目: -waveform はデューティ 50%（{{0 {}}}）だけを扱う", ln + 1, period / 2.0);
         }
         let target = target.or(name.clone()).ok_or_else(|| anyhow!("SDC {} 行目: 対象がない", ln + 1))?;
-        names.push(name.unwrap_or_else(|| target.clone()));
-        res.insert(target, (period * 1000.0).round() as i64);
-    }
-    // ほかのファイルや生成クロック（PLL の出力など）の名前かもしれないので、エラーにはしない
-    for (ln, clocks) in groups {
-        for c in clocks.iter().filter(|c| !names.contains(c)) {
-            eprintln!("警告: SDC {ln} 行目: set_clock_groups のクロック {c} はこのファイルの create_clock にない");
-        }
+        res.names.push((name.unwrap_or_else(|| target.clone()), target.clone()));
+        res.periods.insert(target, (period * 1000.0).round() as i64);
     }
     Ok(res)
+}
+
+impl Sdc {
+    /// グループ・`set_false_path` のクロックのうち、`create_clock`・`create_generated_clock` にないもの（行, 名前）。
+    /// ほかのファイルの名前かもしれないので、呼ぶ側で警告だけ出す。
+    pub fn unknown_group_clocks(&self) -> Vec<(usize, String)> {
+        let known = |c: &str| self.names.iter().any(|(n, _)| glob_match(c, n)) || self.generated.iter().any(|g| glob_match(c, &g.name));
+        let mut v = Vec::new();
+        for g in &self.groups {
+            for c in g.groups.iter().flatten().filter(|c| !known(c)) {
+                v.push((g.line, c.clone()));
+            }
+        }
+        v
+    }
 }
 
 /// `set_false_path -from [get_pins {a/b/Q}]`（`get_cells` も）の対象。-from のほかのオプションがあれば None。
@@ -185,6 +373,37 @@ mod tests {
         assert_eq!(v[2], ("dp.x".to_string(), Some(3)));
         assert!(super::glob_match("dp.sync_h.sync*", "dp.sync_h.sync"));
         assert!(!super::glob_match("dp.sync_h.sync*", "dp.sync_h.meta"));
+    }
+
+    #[test]
+    fn generated_and_groups() {
+        use super::Object;
+        let src = "create_clock -name clock -period 20 -waveform {0 10} [get_ports {clock}]
+create_generated_clock -name clock_27 -source [get_ports {clock}] -divide_by 50 -multiply_by 27 [get_pins {pll_27/PLLA_inst/CLKOUT0}]
+create_generated_clock -name clock_byte -source [get_pins {pll_27/PLLA_inst/CLKOUT0}] -divide_by 1 -multiply_by 6 [get_pins {pll_dp/PLLA_inst/CLKOUT0}]
+set_clock_groups -asynchronous -group [get_clocks {clock_27}] -group [get_clocks {clock_byte clock_serial}]
+set_false_path -from [get_clocks {a}] -to [get_clocks {b}]
+";
+        let m = super::parse(src).unwrap();
+        assert_eq!(m["clock"], 20000);
+        assert_eq!(m.generated.len(), 2);
+        let g = &m.generated[0];
+        assert_eq!((g.name.as_str(), g.mul, g.div), ("clock_27", 27, 50));
+        assert_eq!(g.source, Object::Port("clock".into()));
+        assert_eq!(g.target, Object::Pin("pll_27/PLLA_inst/CLKOUT0".into()));
+        assert_eq!(m.generated[1].source, Object::Pin("pll_27/PLLA_inst/CLKOUT0".into()));
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(m.excluded(&v(&["clock_27"]), &v(&["x", "clock_byte"])));
+        assert!(!m.excluded(&v(&["clock_byte"]), &v(&["clock_serial"])));
+        assert!(!m.excluded(&v(&["clock"]), &v(&["clock_27"])));
+        assert!(m.excluded(&v(&["a"]), &v(&["b"])));
+        assert!(!m.excluded(&v(&["b"]), &v(&["a"])));
+        // clock_serial はこのファイルにない
+        assert_eq!(m.unknown_group_clocks(), vec![(4, "clock_serial".to_string())]);
+        // グループが 1 つなら、ほかのすべてと別
+        let m = super::parse("set_clock_groups -asynchronous -group [get_clocks {x}]").unwrap();
+        assert!(m.excluded(&v(&["x"]), &v(&["y"])));
+        assert!(!m.excluded(&v(&["y"]), &v(&["z"])));
     }
 
     #[test]

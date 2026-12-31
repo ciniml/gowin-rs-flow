@@ -89,12 +89,28 @@ flip-flops with both an asynchronous set and an asynchronous reset, asynchronous
   that tile. Without it, PLLs take the free sites in order. On GW2A-18C, Apicula's DB marks the two top sites
   (R10C1, R10C56) unusable, so they are used only through `INS_LOC`; Gowin EDA does place PLLs there.
 - **SDC**: `create_clock` is read (`-period`, `-name`, `-waveform` with a 50% duty cycle, `[get_ports …]`
-  and `[get_nets …]`, where `/` separates hierarchy levels as in Gowin EDA). `set_clock_groups` is accepted: STA never checks paths between different clocks (it lists
-  them), so it changes nothing. `set_false_path -from [get_pins {…/Q}]` (or `get_cells`) removes the paths that start
+  and `[get_nets …]`, where `/` separates hierarchy levels as in Gowin EDA). The outputs of PLLs, CLKDIV, CLKDIV2
+  and DCS get their periods from the input clock and the parameters. `create_generated_clock` (`-source`,
+  `-multiply_by`, `-divide_by`, `-invert`; `[get_pins {inst/sub/CLKOUT0}]`, `[get_ports …]` or `[get_nets …]`)
+  sets the ratio and names the clock.
+- **Paths between related clocks** are checked as Gowin EDA does. Two clocks are related when both come from the same
+  `create_clock` clock through PLLs, CLKDIV/CLKDIV2 or a one-input LUT (a buffer or an inverter). Such a path must
+  meet the smallest interval between a launch edge and the next capture edge (for 27 MHz → 74.25 MHz, 37.037 / 11 =
+  3.367 ns). The PLL output clock arrives a fixed delay after its input clock, measured from Gowin EDA's reports:
+  0.20 ns on GW1N, 1.54 ns on GW2A, 1.33 ns on GW5A-25A and 2.91 ns on GW5AT-60B. Paths are not checked when the
+  edges cannot be placed: PLL outputs with a phase shift or a duty-cycle change, CLKDIV by 3.5, DCS outputs, and
+  clocks whose source has no `create_clock`. `set_clock_groups` (`-asynchronous` or `-exclusive`) separates the
+  clocks of different groups; a clock in no group stays related to its source, and a command with a single group
+  separates that group from every other clock. Groups use the names from `create_clock` and
+  `create_generated_clock`, net names, and Gowin EDA's automatic names for PLL outputs
+  (`u_pll/PLLA_inst/CLKOUT0.default_gen_clk`). `set_false_path -from [get_clocks …] -to [get_clocks …]` (either side
+  may be left out) removes the paths between those clocks. Paths between unrelated clocks are listed but not checked.
+  Crossings that are synchronized on purpose need `set_clock_groups`, as they do in Gowin EDA.
+- **Other SDC**: `set_false_path -from [get_pins {…/Q}]` (or `get_cells`) removes the paths that start
   at the matching flip-flops from STA and from timing-driven placement and routing. The pattern uses Gowin EDA's names
   (`/` between levels, `*` allowed, an `_s<n>` suffix on a register name, `/Q` at the end); it is matched against all
-  net names of the synthesized netlist. `report_*` commands are skipped. Other commands (`create_generated_clock`,
-  `set_false_path` with `-to` or `-through`, and so on) produce a warning and are ignored.
+  net names of the synthesized netlist. `report_*` commands are skipped. Other commands (`set_multicycle_path`,
+  `set_false_path` with `-to [get_pins …]` or `-through`, and so on) produce a warning and are ignored.
 
 The clock constraints also steer synthesis. When every clock has enough slack, synthesis favors area;
 otherwise it favors speed (see `--area` and `--speed` below).
@@ -234,4 +250,4 @@ multiplexers faster (up to 1.7 times), because their wires get longer in placeme
 
 - GW5A-25A PLLA clock input: when CLKIN comes straight from a pin that is a dedicated PLL input (pin functions `xPLLn_T_INm` and `LPLL1_C_IN1`, plus IOB12A, the true side of that pair), a PLLA without `INS_LOC` is placed at that PLL and takes the dedicated input, as the vendor tools do. The table was measured with vendor builds, one per pin. Otherwise the clock goes through the global network. Other PLLAs without `INS_LOC` take the free PLLs in the middle columns (top, then bottom) before the corner ones: on the Primer 25K DisplayPort design, the serial-clock PLL worked at R1C46 but lost the link at R1C1 and R1C92.
 - Families: GW1N-9C, GW2A-18/18C and GW1NS-4, and no PLLVR (GW1NS-4). GW5A-25A: `build` for LUTs, FFs, ALUs, IO, BSRAM, PLLA, OSCA, IO logic and CLKDIV, and DSP blocks (instantiated, or inferred from `*` only), with FFs next to pads put into the IO blocks as on the other families (GW5A has no GW_JTAG), and STA does not time the IO logic or DSP (no data in the DB); `pack` also takes a netlist routed by nextpnr. Its input-only banks get the BANK_VCCIO of their IO standard as on the other families, where gowin_pack uses 1.2 V. GW5AT-60B: `build` for LUTs, FFs, ALUs, IO, BSRAM, SSRAM, PLLA, OSCA and DSP blocks (as on GW5A-25A; Apicula's database lists no DSP tile type for it, so the tiles with DSP BELs are used) and FFs in the IO blocks; CLKDIV, CLKDIV2 and IO logic that needs HCLK, from this tool's own HCLK data (Apicula's database has none for it), with the fast clock from a GCLK pin on the same side, from a GCLK pin on another side through the bridges between HCLKs (two one-way chains, HCLK 0 → 3 → 4 → 1 → 2 and 2 → 1 → 4 → 3 → 0), or from a PLL or the fabric through the global network or general routing into the HCLK entry (L2HCLK) (pins J16, L6 and M17 take plain IO only: Apicula's database has no IO logic pins for them); the SerDes quad (`GTR12_QUADA`, `GTR12_UPARA`) and `GW_JTAG` from this tool's own data, untested on hardware; the input-only banks are handled as on GW5A-25A.
-- SDC: only `create_clock` (and `set_clock_groups`, which changes nothing). Paths between different clocks are never checked, even between related clocks such as two outputs of one PLL.
+- SDC: `create_clock`, `create_generated_clock`, `set_clock_groups` and part of `set_false_path`; no `set_multicycle_path`, `set_max_delay`, input or output delays. Timing-driven placement and routing look only at paths within one clock: paths between related clocks are checked in STA and when choosing the best seed, but placement does not work on them.

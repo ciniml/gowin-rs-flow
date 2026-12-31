@@ -61,6 +61,21 @@ pub struct DelayModel {
     /// MULTALU18X18・MULTADDALU18X18 の遅延の元になる値（[`alu_dsp_base`]）。空なら DSP の ALU を解析しない
     /// （nextpnr は DSP の遅延を持たない）。
     pub dsp_alu: HashMap<&'static str, Delay>,
+    /// PLL の出力のクロックの、入力のクロックのネット（入力バッファの出力）からの遅れ（ps）。関係のあるクロックを
+    /// またぐ経路で使う（[`pll_out_latency`]）。
+    pub pll_out: i64,
+}
+
+/// PLL の出力のクロックの、入力のクロックのネットからの遅れ（ps）。公式ツールのタイミングの報告の、PLL の出力の
+/// クロックの遅延（tCL）− 入力バッファの遅延（tINS）（遅い側の条件）。50 MHz を入れ、6 倍の出力で測った
+/// （GW1N-9C 52 番ピン、GW2A-18C H11、GW5A-25A E2・H11（1.311・1.349）、GW5AT-60B V22）。ピンや PLL の場所で少し変わる
+pub fn pll_out_latency(family: &str) -> i64 {
+    match family {
+        "GW2A-18" | "GW2A-18C" => 1540,
+        "GW5A-25A" => 1330,
+        "GW5AT-60B" => 2912,
+        _ => 196,
+    }
 }
 
 /// 型番の速度グレード（`GW1NR-LV9QN88PC6/I5` → `C6/I5`）。
@@ -181,7 +196,8 @@ impl DelayModel {
             }
         }
         let CellTables { cells, dsp_alu } = cells;
-        Ok(DelayModel { speed: speed.to_string(), pip_class, node_num, cells, bsram_exact: true, dsp_alu })
+        let pll_out = pll_out_latency(&dev.family);
+        Ok(DelayModel { speed: speed.to_string(), pip_class, node_num, cells, bsram_exact: true, dsp_alu, pll_out })
     }
 
     fn class(&self, arch: &Arch, p: PipId) -> Option<&PipClass> {

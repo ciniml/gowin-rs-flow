@@ -327,7 +327,7 @@ pub fn timing_report(
     family: &str,
     arch: &gowin_chipdb::arch::Arch,
     dm: &mut gowin_sta::delay::DelayModel,
-    clocks: &HashMap<String, i64>,
+    clocks: &gowin_sta::sdc::Sdc,
     default_period: Option<i64>,
     paths: usize,
     false_from: &[(String, usize, String)],

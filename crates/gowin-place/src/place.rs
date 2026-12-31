@@ -789,7 +789,7 @@ impl Placer<'_> {
             self.wires[i].delay = v;
             route[self.conns[i].pin] = Delay { min: v as i64, max: v as i64 };
         }
-        let a = g.analyze(&route, &|_| None);
+        let a = g.analyze(&route, &|_| None, &|_, _| None);
         let mut tc = 0.0;
         for (c, w) in self.conns.iter().zip(&mut self.wires) {
             w.crit = (a.crit[c.pin] as f64).powf(exp);

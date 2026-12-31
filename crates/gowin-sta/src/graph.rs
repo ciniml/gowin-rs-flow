@@ -115,6 +115,33 @@ pub struct CrossReport {
     pub to: Domain,
     pub max_delay: i64,
     pub endpoints: usize,
+    /// 関係のあるクロックどうしなら、その検査の結果。
+    pub check: Option<CrossCheck>,
+}
+
+/// 関係のあるクロック（同じ源から作ったもの）の領域の組の、端の関係（ps）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rel {
+    /// 送り側の端から、受け側の次の端までの最小（セットアップの検査の間隔）。
+    pub setup: i64,
+    /// 送り側の端から、受け側のそれ以前の端までの最大（0 以下。ホールドの検査の間隔）。
+    pub hold: i64,
+    /// 源からのクロックの遅延の差（送り側 − 受け側。PLL の出力と、1 入力の LUT で作ったクロックの分）。
+    pub shift: i64,
+}
+
+/// クロックをまたぐ経路の検査の結果。
+#[derive(Clone, Debug)]
+pub struct CrossCheck {
+    pub rel: Rel,
+    /// セットアップの余裕の最小（ps）。
+    pub slack: i64,
+    pub hold_slack: i64,
+    /// 余裕が負の終点の数と、その余裕の和（ps、負）。
+    pub failing: usize,
+    pub tns: i64,
+    /// いちばん余裕の小さい経路。
+    pub path: Path,
 }
 
 /// 終点ごとの到着時刻（検証用）。
@@ -207,6 +234,11 @@ impl TimingGraph {
         })
     }
 
+    /// セル内の組み合わせ遅延（入力 `a` → 出力 `b`）。
+    pub fn comb_delay(&self, a: PinId, b: PinId) -> Option<Delay> {
+        self.comb[a].iter().find(|x| x.0 == b).map(|x| x.1)
+    }
+
     /// ピンの次のピン（出力なら配線先、入力ならセル内の組み合わせ経路の先）。
     fn succ(&self, p: PinId) -> Vec<PinId> {
         if self.pins[p].out { self.sinks[self.pins[p].net].clone() } else { self.comb[p].iter().map(|a| a.0).collect() }
@@ -257,8 +289,17 @@ impl TimingGraph {
     }
 
     /// `route[pin]` = そのシンクまでの配線遅延、`period(net)` = クロックの制約（ps）。
-    pub fn analyze(&self, route: &[Delay], period: &dyn Fn(usize) -> Option<i64>) -> Analysis {
+    /// `rel(送り側, 受け側)` = 関係のあるクロックの領域の組の端の関係（別のネットの組だけ聞く。None なら検査しない）。
+    pub fn analyze(&self, route: &[Delay], period: &dyn Fn(usize) -> Option<i64>, rel: &dyn Fn(Domain, Domain) -> Option<Rel>) -> Analysis {
         let nd = self.domains.len();
+        let mut relm: Vec<Option<Rel>> = vec![None; nd * nd];
+        for l in 0..nd {
+            for c in 0..nd {
+                if self.domains[l].net != self.domains[c].net {
+                    relm[l * nd + c] = rel(self.domains[l], self.domains[c]);
+                }
+            }
+        }
         let np = self.pins.len();
         let at = |p: PinId, d: usize| p * nd + d;
         let mut arr: Vec<Option<Arr>> = vec![None; np * nd];
@@ -303,6 +344,9 @@ impl TimingGraph {
         // 制約のある経路より上に並んで隠してしまう）
         let any_period = self.domains.iter().any(|d| period(d.net).is_some());
         let mut ep_slack: HashMap<(usize, PinId), i64> = HashMap::new(); // (クロック, 終点) → 最悪の余裕
+        // クロックをまたぐ検査: (送り側, 受け側) → (最小の余裕, capture, ホールドの余裕の最小)、(送り側, 受け側, 終点) → 最悪の余裕
+        let mut xworst: HashMap<(usize, usize), (i64, usize, i64)> = HashMap::new();
+        let mut xep: HashMap<(usize, usize, PinId), i64> = HashMap::new();
         for (ci, c) in self.captures.iter().enumerate() {
             let lat = route[c.clk].max;
             for d in 0..nd {
@@ -311,6 +355,21 @@ impl TimingGraph {
                 let need = a.max + c.setup - lat;
                 let hold = a.min - (c.hold + lat);
                 let (dl, dc) = (self.domains[d], self.domains[c.domain]);
+                if let Some(r) = relm[d * nd + c.domain] {
+                    let slack = r.setup - (need + r.shift);
+                    let hold = a.min + r.shift - c.hold - lat - r.hold;
+                    let e = xworst.entry((d, c.domain)).or_insert((i64::MAX, ci, i64::MAX));
+                    if slack < e.0 {
+                        e.0 = slack;
+                        e.1 = ci;
+                    }
+                    e.2 = e.2.min(hold);
+                    let e = xep.entry((d, c.domain, c.pin)).or_insert(i64::MAX);
+                    *e = (*e).min(slack);
+                    if self.report_paths > 0 {
+                        cand.push((slack, ci, d));
+                    }
+                }
                 if dl.net == dc.net
                     && let Some(p) = period(dl.net)
                 {
@@ -358,7 +417,12 @@ impl TimingGraph {
             let (need, ci, hold, n) = worst[&(l, c)];
             let (dl, dc) = (self.domains[l], self.domains[c]);
             if dl.net != dc.net {
-                cross.push(CrossReport { from: dl, to: dc, max_delay: need, endpoints: n });
+                let check = relm[l * nd + c].zip(xworst.get(&(l, c))).map(|(rel, &(slack, ci, hold_slack))| {
+                    let fails = xep.iter().filter(|(k, v)| k.0 == l && k.1 == c && **v < 0).map(|(_, v)| *v);
+                    let (failing, tns) = fails.fold((0, 0), |(n, s), v| (n + 1, s + v));
+                    CrossCheck { rel, slack, hold_slack, failing, tns, path: trace(l, &self.captures[ci]) }
+                });
+                cross.push(CrossReport { from: dl, to: dc, max_delay: need, endpoints: n, check });
                 continue;
             }
             let min_period = if dl.edge == dc.edge { need } else { need * 2 };

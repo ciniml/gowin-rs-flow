@@ -87,12 +87,28 @@ SystemVerilog として使えます。
   タイルの PLL に置きます。指さなければ、空いている場所に順に置きます。GW2A-18C の上の 2 か所（R10C1・R10C56）は
   Apicula の DB で使えないことになっているので、`INS_LOC` で指したときだけ使います（Gowin EDA はそこにも置きます）。
 - **SDC**: `create_clock` を読みます（`-period`、`-name`、デューティ 50% の `-waveform`、`[get_ports …]`、
-  `[get_nets …]`。階層の区切りは Gowin EDA と同じく `/` でもかまいません）。`set_clock_groups` は受け付けます（STA はクロックをまたぐ経路をもともと検査せず一覧に出すだけ
-  なので、結果は変わりません）。`set_false_path -from [get_pins {…/Q}]`（`get_cells` も）は、合う FF から出る経路を
+  `[get_nets …]`。階層の区切りは Gowin EDA と同じく `/` でもかまいません）。PLL・CLKDIV・CLKDIV2・DCS の出力の
+  周期は、入力のクロックとパラメータから決めます。`create_generated_clock`（`-source`・`-multiply_by`・
+  `-divide_by`・`-invert`。対象は `[get_pins {inst/sub/CLKOUT0}]`・`[get_ports …]`・`[get_nets …]`）で比と名前を
+  与えられます。
+- **関係のあるクロックをまたぐ経路**は、Gowin EDA と同じく検査します。関係のあるクロックとは、同じ `create_clock`
+  のクロックから PLL・CLKDIV・CLKDIV2・1 入力の LUT（そのまま・反転）で作ったものどうしです。送り側の端から
+  受け側の次の端までの間隔の最小（27 MHz → 74.25 MHz なら 37.037 / 11 = 3.367 ns）に間に合う必要があります。
+  PLL の出力のクロックは、入力のクロックより決まった時間だけ遅れて届くものとします（Gowin EDA の報告から測った値:
+  GW1N 0.20 ns、GW2A 1.54 ns、GW5A-25A 1.33 ns、GW5AT-60B 2.91 ns）。端の位置が決まらないもの（位相やデューティを
+  変える PLL の出力、3.5 分周の CLKDIV、DCS の出力）と、源に `create_clock` のないクロックの間は検査しません。
+  `set_clock_groups`（`-asynchronous`・`-exclusive`）は、別のグループのクロックどうしを切り離します。どのグループ
+  にもないクロックは源と関係のあるままで、グループが 1 つだけのコマンドは、そのグループをほかのすべてのクロックから
+  切り離します。グループには `create_clock`・`create_generated_clock` の名前、ネットの名前、Gowin EDA が PLL の
+  出力に自動で付ける名前（`u_pll/PLLA_inst/CLKOUT0.default_gen_clk`）を書けます。
+  `set_false_path -from [get_clocks …] -to [get_clocks …]`（片方は省略可）は、そのクロックの間の経路を外します。
+  関係のないクロックをまたぐ経路は、一覧に出すだけで検査しません。わざと同期化してまたぐ経路には、Gowin EDA と
+  同じく `set_clock_groups` が要ります。
+- **ほかの SDC**: `set_false_path -from [get_pins {…/Q}]`（`get_cells` も）は、合う FF から出る経路を
   STA とタイミングを見た配置配線から外します。パターンは Gowin EDA の名前（階層の区切りは `/`、`*` が使えます。
   レジスタの名前の後ろの `_s<n>` と末尾の `/Q` も）で、合成したネットリストのネットの名前（別名をすべて含む）と
-  比べます。`report_*` は読み飛ばします。ほかのコマンド（`create_generated_clock`、`-to`・`-through` のある
-  `set_false_path` など）は、警告を出して無視します。
+  比べます。`report_*` は読み飛ばします。ほかのコマンド（`set_multicycle_path`、`-to [get_pins …]`・`-through`
+  のある `set_false_path` など）は、警告を出して無視します。
 
 クロックの制約は、合成の方針にも使います。どのクロックにも余裕があれば小ささを優先し、そうでなければ速さを
 優先します（下の `--area`・`--speed` も参照）。
@@ -227,4 +243,4 @@ Apicula の DB にあれば使えます。
 
 - GW5A-25A の PLLA のクロック入力: CLKIN が PLL の専用入力のピン（ピンの機能名が `xPLLn_T_INm`・`LPLL1_C_IN1` のものと、その対の T 側の IOB12A）から直接来ていれば、`INS_LOC` のない PLLA はその PLL に置き、専用の入力を使います（公式ツールと同じ）。この表は、ピンごとに公式ツールでビルドして測ったものです。それ以外は、グローバルのクロック網を通します。`INS_LOC` のないほかの PLLA は、空いている PLL のうち中央の列のもの（上、次に下）を、四隅のものより先に使います。Primer 25K の DisplayPort のデザインで、シリアルのクロックの PLL を R1C46 に置くと動き、R1C1・R1C92 ではリンクを保てなかったためです。
 - ファミリ: GW1N-9C、GW2A-18/18C、GW1NS-4。GW1NS-4 の PLLVR には、まだ対応していません。GW5A-25A は、LUT・FF・ALU・IO・BSRAM・PLLA・OSCA・IO ロジック・CLKDIV と、DSP（インスタンスしたものと、`*` から推論したもの）なら `build` が通ります（パッドの隣の FF は、ほかのファミリと同じく IO の中に入れます。GW5A には GW_JTAG がありません。DB に遅延がないので、STA は IO ロジックと DSP を調べません）。`pack` は nextpnr で配置配線したネットリストも扱えます。入力だけのバンクの BANK_VCCIO は、ほかのファミリと同じく IO の規格の電圧にします（gowin_pack は 1.2 V）。GW5AT-60B は、LUT・FF・ALU・IO・BSRAM・SSRAM・PLLA・OSCA・DSP なら `build` が通ります（DSP は GW5A-25A と同じ。Apicula の DB に DSP のタイルの種類がないので、DSP の BEL があるタイルを使います。パッドの隣の FF は IO の中に入れます）。CLKDIV・CLKDIV2 と HCLK を使う IO ロジックも通ります（Apicula の DB に HCLK がないので、本ツールの HCLK の補助データを使います。高速クロックは、同じ辺の GCLK のピンからと、ほかの辺の GCLK のピンから HCLK の間の橋を通って（HCLK 0 → 3 → 4 → 1 → 2 と 2 → 1 → 4 → 3 → 0 の向きの鎖）と、PLL やロジックからグローバル網か一般配線を通って HCLK の入口（L2HCLK）から。J16・L6・M17 のピンは、Apicula の DB に IO ロジックのピンがないので、IO ロジックなしの IO だけに使えます）。SerDes のクアッド（`GTR12_QUADA`・`GTR12_UPARA`）と `GW_JTAG` も、本ツールの補助データで使えます（実機では未確認）。入力だけのバンクは GW5A-25A と同じ扱いです。
-- SDC: `create_clock` だけです（`set_clock_groups` は受け付けますが、結果は変わりません）。クロックをまたぐ経路は、同じ PLL の出力どうしのような関係のあるクロックの間でも検査しません。
+- SDC: `create_clock`・`create_generated_clock`・`set_clock_groups` と `set_false_path` の一部だけです（`set_multicycle_path`・`set_max_delay`・入出力の遅延はありません）。タイミングを見た配置配線は、同じクロックの中の経路だけを見ます: 関係のあるクロックをまたぐ経路は STA といちばん良いシードを選ぶときに検査しますが、配置ではそれを詰めません。
