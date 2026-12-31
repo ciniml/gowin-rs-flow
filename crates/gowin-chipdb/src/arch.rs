@@ -469,7 +469,8 @@ impl Arch {
                         let t = dev.ttyp(x, y);
                         if has("C", t) || has("M", t) {
                             TileClass::Logic
-                        } else if has("I", t) {
+                        } else if has("I", t) || ["IOBA", "IOBB"].iter().any(|b| dev.tile(x, y).bels.contains_key(*b)) {
+                            // GW5AT-60B の J16・L6・M17 の IO のタイル（64・65・462）は Apicula の tile_types の I にない
                             TileClass::Io
                         } else {
                             TileClass::Other
@@ -618,7 +619,8 @@ impl Arch {
                         }
                         // IO ロジック（gowin_arch_gen.create_io_tiletype）。FCLK のワイヤは FCLKA・FCLKB
                         for name in ["IOLOGICA", "IOLOGICB"] {
-                            let Some(bel) = tile.bels.get(name) else { continue };
+                            // ピンのない IO ロジック（tile_types の I にない GW5AT-60B の IO のタイル）は使わない
+                            let Some(bel) = tile.bels.get(name).filter(|b| !b.portmap.is_empty()) else { continue };
                             let mut pins: Vec<(&str, String)> = bel
                                 .portmap
                                 .iter()
