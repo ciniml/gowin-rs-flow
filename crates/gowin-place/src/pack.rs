@@ -4,8 +4,7 @@
 //! 同じ規則に従う。
 //! - ALU チェーン: 先頭にキャリー生成のセル（CIN = 0 なら C2L、1 なら ONE2C。GW5A は代わりにスライス 0 の CIN のマルチプレクサ）を置き、
 //!   タイルの ALU0 から x 方向に 6 個ずつ並べる。
-//!   末尾の COUT を論理で使うなら C2L のセルで取り出す。長さは偶数にそろえる（奇数の鎖どうしを続けて 1 本にし、
-//!   余った 1 本だけ C2L の詰め物を足す。先頭のセルは CIN を見ないので、前の鎖の COUT が入ってきてもよい）。
+//!   末尾の COUT を論理で使うなら C2L のセルで取り出す。長さは偶数にそろえる（奇数の鎖には C2L の詰め物を足す）。
 //!   すべての ALU の I2（C 入力）は VCC
 //! - FF の D は同じ位置の LUT の F（ALU なら SUM）か、SEL（CLS の REGn_SD。LUT は別の論理に使える）から入る。
 //!   SEL から取る FF は関係のある LUT だけの LC に相乗りさせ、相手がいなければ素通しの LUT（I3 → F、INIT = 0xFF00）を付ける
@@ -660,31 +659,20 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         }
         chains.push(alus);
     }
-    // 奇数の長さの鎖を 2 本ずつ続ける。CIN のマルチプレクサを使う GW5A では、鎖ごとに ALU0 から始めるので続けず、
-    // 末尾に埋め草を足す
-    let mut odd: Option<Vec<CellId>> = None;
-    let mut merged = Vec::new();
-    for mut alus in chains {
-        if cin_mux && alus.len() % 2 == 1 {
-            let dummy = d.add_cell(&format!("{}_DUMMY_ALULC", d.cells[*alus.last().unwrap()].name.clone()), "ALU");
-            d.cells[dummy].params.insert("ALU_MODE".into(), json!("C2L"));
-            alus.push(dummy);
-        }
-        if alus.len() % 2 == 0 {
-            merged.push(alus);
-        } else if let Some(mut a) = odd.take() {
-            a.extend(alus);
-            merged.push(a);
-        } else {
-            odd = Some(alus);
-        }
-    }
-    if let Some(mut alus) = odd {
-        let dummy = d.add_cell(&format!("{}_DUMMY_ALULC", d.cells[*alus.last().unwrap()].name.clone()), "ALU");
-        d.cells[dummy].params.insert("ALU_MODE".into(), json!("C2L"));
-        alus.push(dummy);
-        merged.push(alus);
-    }
+    // 奇数の長さの鎖は、末尾に埋め草を足して偶数にする（ALU は 2 個ずつ組になる）。奇数の鎖を 2 本ずつ続けると埋め草は
+    // 減るが、関係のない 2 つの加算器が 1 つの単位になって一緒にしか動けず、片方が相手から遠くに残る（GW5AT-60B の
+    // USB3 で、32 ビットのカウンタが別のカウンタの後ろにつながり、リセットや CE の入力から 70 列離れたままになった）
+    let merged: Vec<Vec<CellId>> = chains
+        .into_iter()
+        .map(|mut alus| {
+            if alus.len() % 2 == 1 {
+                let dummy = d.add_cell(&format!("{}_DUMMY_ALULC", d.cells[*alus.last().unwrap()].name.clone()), "ALU");
+                d.cells[dummy].params.insert("ALU_MODE".into(), json!("C2L"));
+                alus.push(dummy);
+            }
+            alus
+        })
+        .collect();
     let mut chains: Vec<Chain> = merged.into_iter().map(|alus| Chain { ffs: vec![None; alus.len()], alus }).collect();
 
     // MUX2_LUT5〜8
