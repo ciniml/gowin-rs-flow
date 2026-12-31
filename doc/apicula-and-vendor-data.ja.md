@@ -47,7 +47,9 @@ IO がどの HCLK を使うかです。
   （wire の表 48）から取りました。表の並びは GW5A-25A と同じなので、線の名前は Apicula の GW5A-25A のデータベースに
   合わせています。
 - 表にないものは、ベンダーのビットストリームで測りました。20 本の GCLK のピンと各辺について、小さなデザイン
-  （IDES4 と CLKDIV）をベンダーのツールに通し、ビットストリームを比べました。
+  （IDES4 と CLKDIV）をベンダーのツールに通し、ビットストリームを比べました。ロジックからの入口（L2HCLK）は、各辺で
+  FF の出力を 4 つの OSER4 の FCLK に入れて、HCLK の間の橋は、10 本の GCLK のピンからほかの 4 辺の OSER4 を動かして
+  測りました。
 - `scripts/gw5at60b_hclk.py` で、GOWIN EDA（`--ide` か `GOWIN_IDE`）と Apicula から作り直せます。`.fse` の読み方は
   Apicula の `fse_parser` に沿っています。
 

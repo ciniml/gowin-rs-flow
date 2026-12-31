@@ -238,6 +238,32 @@ for pin, io, h, j, via in PINS:
     w = x if via is None else wname(123 + via, h)
     nodes[f'HCLK{h}_{w}'].add((pr, pc, 'F5'))
 
+# HCLK の間の橋（ベンダーで、GCLK のピン 10 本 × ほかの辺の IO の 40 通りを測った）。一方向の鎖が 2 つある:
+#   A: HCLK 0 → 3 → 4 → 1 → 2。TO_IHCLK{h}0 → 次の FROM_IHCLK1、TO_IHCLK{h}2 → 次の FROM_IHCLK3
+#   B: HCLK 2 → 1 → 4 → 3 → 0。TO_IHCLK{h}1 → 次の FROM_IHCLK0、TO_IHCLK{h}3 → 次の FROM_IHCLK2
+# 送る側の HCLK のブロックのタイルには、鎖ごとに 1 つのヒューズ（shortval 50 の 77・78 が A、79・80 が B）が要る。
+# 鎖の端から先（A の 2 → 0、B の 0 → 2）は測れなかったので作らない。
+# ヒューズのない PIP（25A と同じ）: GCLK_MUX{[0,2,1,3][j]} → TO_IHCLK j、FROM_IHCLK j → DELTA j（j = 1・3。0・2 は表にある）、
+# GAMMA j → BUF_BI j（j = 1・3）
+CHAINS = [([0, 3, 4, 1, 2], {0: 1, 2: 3}, 2469), ([2, 1, 4, 3, 0], {1: 0, 3: 2}, 2384)]
+for h, d in HCLKS.items():
+    r, c = d['loc']
+    t = grid[r][c]
+    for j in (1, 3):
+        pip(h, (r, c), f'HCLK_FROM_IHCLK{h}{j}', f'HCLK_MUX_DELTA{h}{j}')
+        pip(h, (r, c), f'HCLK_MUX_GAMMA{h}{j}', f'HCLK_BUF_BI{h}{j}')
+    for j in range(4):
+        en = next(fuses(t, [f]) for _, links, f in CHAINS if j in links)
+        dst = f'HCLK_TO_IHCLK{h}{j}'
+        pip(h, (r, c), f'HCLK_GCLK_MUX{h}{[0, 2, 1, 3][j]}', dst)
+        for src, fz in hclk_pips[(r, c)][dst].items():
+            hclk_pips[(r, c)][dst][src] = sorted({tuple(x) for x in fz} | set(en))
+            hclk_pips[(r, c)][dst][src] = [list(x) for x in hclk_pips[(r, c)][dst][src]]
+for order, links, _ in CHAINS:
+    for a, b in zip(order, order[1:]):
+        for j, k in links.items():
+            nodes[f'HCLK{a}_HCLK_TO_IHCLK{a}{j}'] |= nodes.pop(f'HCLK{b}_HCLK_FROM_IHCLK{b}{k}')
+
 nodes = {k: sorted(v) for k, v in nodes.items() if len(v) > 1 or k.startswith('HCLK')}
 out = {
     'hclk_pips': [[r, c, {d: s for d, s in m.items()}] for (r, c), m in sorted(hclk_pips.items())],

@@ -48,7 +48,9 @@ GCLK pins, the IO logic and the global clock, the CLKDIV sites and which HCLK ea
   file Apicula builds its databases from. The table has the same layout as GW5A-25A's, so the wires are named as
   in Apicula's GW5A-25A database.
 - What the table does not give was measured from the vendor's bitstreams: for each of the 20 GCLK pins and each
-  side, a small design (IDES4 with CLKDIV) went through the vendor tools, and the bitstreams were compared.
+  side, a small design (IDES4 with CLKDIV) went through the vendor tools, and the bitstreams were compared. The
+  entry from the fabric (L2HCLK) was measured with FFs clocking four OSER4s on each side, and the bridges between
+  HCLKs with 10 GCLK pins, each clocking an OSER4 on each of the other four sides.
 - `scripts/gw5at60b_hclk.py` writes the file again from a GOWIN EDA installation (`--ide` or `GOWIN_IDE`) and
   Apicula. Its reader of the `.fse` file follows Apicula's `fse_parser`.
 

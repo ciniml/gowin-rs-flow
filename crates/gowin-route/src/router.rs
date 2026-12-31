@@ -246,6 +246,11 @@ struct NodeState {
 }
 
 /// 費用 1 に相当する遅延（ps）。PIP 1 本の平均的な遅延。
+/// L2HCLK の入口の PIP（[`usable::L2H`]）に入る費用（ノードの数で）。
+const L2HCLK_COST: f32 = 40.0;
+fn extra_cost(u: u8) -> f32 {
+    if u & usable::L2H != 0 { L2HCLK_COST } else { 0.0 }
+}
 const DELAY_UNIT: f32 = 400.0;
 
 impl Default for RouterOptions {
@@ -263,10 +268,12 @@ pub fn is_global_pip(arch: &Arch, p: PipId) -> bool {
 
 /// この PIP を配線に使ってよいか（LW の網の PIP は [`lw_pip`] で LW のネットだけに使わせる）。
 /// HCLK のうち、バンクをまたぐもの（HCLK_BANK_OUT・HCLK_TO_IHCLK）はビットストリームが未対応なので使わない。
+/// ただし HCLK_TO_IHCLK が別の HCLK の HCLK_FROM_IHCLK と同じノードなら使う（GW5AT-60B の HCLK の間の橋。本ツールの補助データ）
 pub fn pip_allowed(arch: &Arch, p: PipId) -> bool {
     let pp = &arch.pips[p as usize];
     let d = arch.strs.name(pp.dest);
-    if pp.kind == PipKind::Hclk && (d.starts_with("HCLK_BANK_OUT") || d.starts_with("HCLK_TO_IHCLK")) {
+    let bridge = || arch.downhill(pp.to).iter().any(|&q| arch.strs.name(arch.pips[q as usize].src).starts_with("HCLK_FROM_IHCLK"));
+    if pp.kind == PipKind::Hclk && (d.starts_with("HCLK_BANK_OUT") || (d.starts_with("HCLK_TO_IHCLK") && !bridge())) {
         return false;
     }
     lw_pip(arch, p) != LwPip::Never
@@ -395,6 +402,9 @@ mod usable {
     /// ロジック（LUT・FF の出力）で作ったクロックの、一般配線から HCLK の入口の LSR2 へ（L2HCLK の 4 本目。
     /// ベンダーは X07 → LSR2 で入る）。PLL などのクロックは使わない（GB から CLK0〜2 で入る）。
     pub const FABCLK: u8 = 16;
+    /// 相手ではなく印: ロジックから HCLK への入口（L2HCLK。CLK0〜2・LSR2）。専用の経路（GCLK のピンから・HCLK の間の
+    /// 橋）があればそちらを使うように重くする（ベンダーと同じ。入口はグローバル網を通るので遅く、ずれも大きい）
+    pub const L2H: u8 = 32;
     /// 相手ではなく印: 行き先から出る PIP がない（LUT の入力ピンなど）。終点でなければ入っても無駄。
     pub const DEAD_END: u8 = 128;
     /// 同じく、行き先から出る PIP の先が行き止まりだけ。そのどれかが終点でなければ入っても無駄。
@@ -438,6 +448,9 @@ fn pip_usable(arch: &Arch, p: PipId) -> u8 {
         u |= usable::CLOCK;
     } else if hclk_entry && d == "LSR2" && !is_global_wire(s) {
         u |= usable::FABCLK;
+    }
+    if hclk_entry {
+        u |= usable::L2H;
     }
     // LW の終点の手前（LB → X05 → LSR0 など）
     if s.len() == 3 && s.starts_with("X0") && u & usable::DATA != 0 && !is_lw_entry(arch, p) {
@@ -553,7 +566,7 @@ impl State<'_> {
                     continue;
                 }
                 let node_cost = (1.0 + s.hist) * (1.0 + self.pres * s.occ as f32);
-                let ng = g + crit * e.delay + (1.0 - crit) * node_cost;
+                let ng = g + crit * e.delay + (1.0 - crit) * node_cost + extra_cost(e.usable);
                 if s.stamp == cur && s.cost <= ng {
                     continue;
                 }
@@ -605,7 +618,9 @@ impl State<'_> {
                     continue;
                 }
                 // もう使っているノードに入る費用はかからない
-                let ng = g + if free { 0.0 } else { (1.0 + s.hist) * (1.0 + self.pres * s.occ as f32) };
+                let ng = g
+                    + if free { 0.0 } else { (1.0 + s.hist) * (1.0 + self.pres * s.occ as f32) }
+                    + extra_cost(self.model.usable[p as usize]);
                 if s.stamp == cur && s.cost <= ng {
                     continue;
                 }

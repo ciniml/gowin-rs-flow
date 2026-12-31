@@ -715,7 +715,8 @@ impl Packer<'_> {
                 && let Some(srcs) = h.get(&pip.dest)
                 && let Some(bits) = srcs.get(&pip.src)
             {
-                if pip.dest.starts_with("HCLK_BANK_OUT") || pip.dest.starts_with("HCLK_TO_IHCLK") {
+                // HCLK の間の橋は GW5AT-60B だけ（本ツールの補助データ。送る側のタイルの有効のヒューズも PIP に入れてある）
+                if pip.dest.starts_with("HCLK_BANK_OUT") || (pip.dest.starts_with("HCLK_TO_IHCLK") && db.dev.family != "GW5AT-60B") {
                     bail!("未対応の HCLK の PIP: X{}Y{}/{}/{}", pip.x, pip.y, pip.dest, pip.src);
                 }
                 self.fuses.set(db, pip.x, pip.y, bits.iter().copied());
