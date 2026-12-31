@@ -144,6 +144,7 @@ impl Rng {
     }
 }
 
+#[derive(Clone)]
 struct Placer<'a> {
     /// 費用を評価した移動の数。
     evals: usize,
@@ -207,6 +208,8 @@ struct Placer<'a> {
     /// 費用の重み。
     w_wire: f64,
     w_time: f64,
+    /// 直前の [`Placer::update_timing`] の、クロックごとの必要な周期（ps）。
+    periods: Vec<i64>,
     /// DSP: 中身の組（最初のサイトの番号）→ いまのサイト。
     dsp_site: Vec<usize>,
     /// 中身の組 → セル（`DspPlan::cells` の番号）。
@@ -232,7 +235,7 @@ struct Placer<'a> {
 
 /// 単位の多いネット（リセット・CE など）は、動かすたびに全部の単位の位置を見直すと遅い。
 /// 列・行ごとの単位の数を持っておき、動いた単位の分だけ直して外接矩形を求める。
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct BigNets {
     /// ネット → 番号（単位の多いネットでなければ u32::MAX）
     id: Vec<u32>,
@@ -348,6 +351,10 @@ const STRAY_SCAN: i64 = 8;
 const STRAY_NEAR: i64 = 1;
 /// 入れ替える相手 1 つについて試す、空きの位置の数（近い順）。
 const STRAY_FREE_TRIES: usize = 4;
+/// 最後の貪欲な移動のあとにもう一度戻す LC の、接続の数の上限（戻すのは、重要度が [`CLUSTER_SEED_CRIT`] 以上の接続のある LC だけ）。
+const LATE_STRAY_MAX_CONNS: usize = 8;
+/// 同じく、相手の中央値からの距離の下限（タイル）。遠くへ追い出されたものだけを戻し、焼きなましで決まった近くの位置は変えない。
+const LATE_STRAY_DIST: i64 = 32;
 /// 群れとして動かす LC の、相手の中央値からの距離（これより遠いもの）。
 const CLUSTER_DIST: i64 = 6;
 /// 群れにまとめる、つながった LC どうしの距離。
@@ -365,6 +372,7 @@ fn span(h: &[u32]) -> (u32, u32) {
     (lo as u32, hi as u32)
 }
 
+#[derive(Clone)]
 struct Conn {
     /// グラフのシンクのピン。
     pin: usize,
@@ -391,7 +399,7 @@ struct Term {
 
 /// 焼きなましの中で引く、全部の単位の位置とネットの端点。種類ごとの表（`lc_loc` など）を引くより、分岐もハッシュも要らない。
 /// 位置は `delta` で動いた単位だけ直し、採用されなければ次の `delta` の前に戻す。
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Flat {
     pos: Vec<(u32, u32)>,
     /// 種類ごとの番号の始まり: LC、チェーン、Wide、SSRAM、DSP（固定の単位はそのあと）。
@@ -435,7 +443,7 @@ impl Flat {
 }
 
 /// 単位 → ネット（や接続）の表を 1 本にまとめたもの（CSR 形式）。
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Lists {
     start: Vec<u32>,
     items: Vec<usize>,
@@ -780,6 +788,7 @@ impl Placer<'_> {
         let wc = self.total().max(1.0);
         // 費用全体を配線長の単位（総配線長）にそろえる
         (self.w_wire, self.w_time) = if opts.timing > 0.0 && tc > 0.0 { (1.0 - opts.timing, opts.timing * wc / tc) } else { (1.0, 0.0) };
+        self.periods = a.clocks.iter().map(|c| c.min_period).collect();
         a.clocks.iter().map(|c| c.min_period).max().unwrap_or(0)
     }
 
@@ -1267,6 +1276,7 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         chain_conns: vec![Vec::new(); p.chains.len()],
         w_wire: 1.0,
         w_time: 0.0,
+        periods: Vec::new(),
         dsp_site: (0..ngroups).collect(),
         dsp_group,
         dsp_pin_dx,
@@ -1501,7 +1511,7 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         if clusters > 0 {
             log::debug!("取り残された LC の群れを {clusters} 個戻した");
         }
-        let strays = rescue_strays(&mut pl, &mut rng);
+        let strays = rescue_strays(&mut pl, &mut rng, false);
         if strays > 0 {
             log::debug!("取り残された LC を {strays} 個戻した");
         }
@@ -1510,6 +1520,22 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
             pl.update_timing(&graph, opts, opts.crit_exp);
             for _ in 0..inner {
                 try_move(&mut pl, &mut rng, 2.0, 0.0);
+            }
+        }
+        // 貪欲な入れ替えで、そのとき重要でなかった LC が遠くへ追い出されることがある（USB3 の seed 18 で、相手から 77 タイル
+        // 離れた LUT が最長経路になった）。重要度を計算し直して、もう一度戻す。接続の多い LC は、相手の中央値が重要な相手の
+        // 位置を表さない（seed 9 で、CE の LUT が、重要でない別のクロックのカウンタの方へ 65 タイル動いた）ので動かさない。
+        // 重要な接続のない LC も動かさない。戻したあとの見積もりで、どれかのクロックの必要な周期が延びれば取り消す
+        pl.update_timing(&graph, opts, opts.crit_exp);
+        let (before, saved) = (pl.periods.clone(), pl.clone());
+        let late = rescue_strays(&mut pl, &mut rng, true);
+        if late > 0 {
+            pl.update_timing(&graph, opts, opts.crit_exp);
+            if pl.periods.iter().zip(&before).any(|(a, b)| a > b) {
+                log::debug!("貪欲な移動のあとに取り残された LC を {late} 個戻すと見積もりが悪くなる（{before:?} → {:?} ps）ので取り消す", pl.periods);
+                pl = saved;
+            } else {
+                log::debug!("貪欲な移動のあとに取り残された LC を {late} 個戻した（{before:?} → {:?} ps）", pl.periods);
             }
         }
     }
@@ -1602,13 +1628,19 @@ fn place_lcs(pl: &mut Placer, tiles: &[(usize, usize)], order: Vec<usize>) -> bo
 /// [`STRAY_DIST`] より離れた LC について、中央値に近い空きの位置から順に、費用が下がる最初の位置へ動かす。どの空きでも
 /// 下がらなければ、中央値のすぐ近くの LC を空きへずらして、空いた位置へ入れる（2 つの合計で費用が下がるときだけ）。
 /// 動かした数を返す。
-fn rescue_strays(pl: &mut Placer, rng: &mut Rng) -> usize {
+fn rescue_strays(pl: &mut Placer, rng: &mut Rng, late: bool) -> usize {
     let mut moved = 0;
     let (mut xs, mut ys) = (Vec::new(), Vec::new());
     for i in 0..pl.lc_loc.len() {
+        if late
+            && (pl.lc_conns[i].len() > LATE_STRAY_MAX_CONNS
+                || !pl.lc_conns[i].iter().any(|&c| pl.wires[c].crit >= CLUSTER_SEED_CRIT))
+        {
+            continue;
+        }
         let Some((mx, my)) = partner_median(pl, i, &mut xs, &mut ys) else { continue };
         let (x, y, _) = pl.lc_loc[i];
-        if (x as i64 - mx).abs() + (y as i64 - my).abs() <= STRAY_DIST {
+        if (x as i64 - mx).abs() + (y as i64 - my).abs() <= if late { LATE_STRAY_DIST } else { STRAY_DIST } {
             continue;
         }
         // 中央値のまわりの LC の位置と空きの位置（近い順）
