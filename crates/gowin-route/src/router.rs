@@ -392,6 +392,9 @@ mod usable {
     pub const ANY: u8 = 4;
     /// 長配線（LW）に載せたネットの、スパインから終点まで（LW の網と、X0 などから先）。
     pub const LW: u8 = 8;
+    /// ロジック（LUT・FF の出力）で作ったクロックの、一般配線から HCLK の入口の LSR2 へ（L2HCLK の 4 本目。
+    /// ベンダーは X07 → LSR2 で入る）。PLL などのクロックは使わない（GB から CLK0〜2 で入る）。
+    pub const FABCLK: u8 = 16;
     /// 相手ではなく印: 行き先から出る PIP がない（LUT の入力ピンなど）。終点でなければ入っても無駄。
     pub const DEAD_END: u8 = 128;
     /// 同じく、行き先から出る PIP の先が行き止まりだけ。そのどれかが終点でなければ入っても無駄。
@@ -433,6 +436,8 @@ fn pip_usable(arch: &Arch, p: PipId) -> u8 {
     };
     if ok && !dcs {
         u |= usable::CLOCK;
+    } else if hclk_entry && d == "LSR2" && !is_global_wire(s) {
+        u |= usable::FABCLK;
     }
     // LW の終点の手前（LB → X05 → LSR0 など）
     if s.len() == 3 && s.starts_with("X0") && u & usable::DATA != 0 && !is_lw_entry(arch, p) {
@@ -834,6 +839,17 @@ pub fn route_timing(
                 }
             }
             let on_lw = net.lw.as_ref().is_some_and(|lw| st.in_tree(lw.entry));
+            // ロジックで作ったクロック: 出発点が論理タイルの LUT・FF の出力
+            let fabric_clk = net.is_clock
+                && net.sources.len() == 1
+                && {
+                    let (x, y, w) = arch.node_root[net.sources[0] as usize];
+                    let w = arch.strs.name(w).as_bytes();
+                    arch.tile_class[y as usize][x as usize] == gowin_chipdb::arch::TileClass::Logic
+                        && w.len() == 2
+                        && matches!(w[0], b'F' | b'Q')
+                        && w[1].is_ascii_digit()
+                };
             for &sink in &sinks {
                 let c = if net.is_clock || net.sources.len() != 1 { 0.0 } else { crit_of(sink) };
                 if st.in_tree(sink) {
@@ -848,7 +864,11 @@ pub fn route_timing(
                             let d = arch.strs.name(arch.pips[q as usize].dest);
                             is_clk_pin(d) || is_hclk_sink(d)
                         }));
-                let mode = if clk_sink { usable::CLOCK } else { usable::DATA };
+                let mode = match clk_sink {
+                    true if fabric_clk => usable::CLOCK | usable::FABCLK,
+                    true => usable::CLOCK,
+                    false => usable::DATA,
+                };
                 // 定数の終点と、専用網で行くクロックの終点は逆向きに探す（見つからなければ、下で前から探す）
                 // LW の終点は、スパインから区間・LB を通って逆向きに探す（見つからなければ、下で一般配線で探す）
                 // GW5AT-60B: 出発点に近い終点は LW を通さない（入口・中心を回ると 2 ns ほどかかる）

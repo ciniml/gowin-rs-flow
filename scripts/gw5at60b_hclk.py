@@ -166,6 +166,10 @@ for h, d in HCLKS.items():
         hclk_pips[(gr, gc)].setdefault(dst, {})[src] = [list(x) for x in fuses(t, fz)]
         nodes[f'HCLK{h}_{src}'].add((gr, gc, src))
         nodes[dst].add((gr, gc, dst))
+    # ロジックから HCLK へ（L2HCLK{h}0〜3）: HCLK のブロックのタイルの CLK0・CLK1・CLK2・LSR2 と同じノード（25A と同じ形。
+    # ベンダーで、ロジックの FF の出力を辺ごとに 4 つの OSER4 の FCLK に入れて測った。CLK は GB から、LSR2 は X07 から入る）
+    for j, w in enumerate(['CLK0', 'CLK1', 'CLK2', 'LSR2']):
+        nodes[f'HCLK{h}_L2HCLK{h}{j}'].add((r, c, w))
 
 # グローバルクロックのゲートの線を、それを源とするクロックの PIP のあるタイルにつなぐ
 gate_wires = {n for n in nodes if not n.startswith('HCLK')}

@@ -12,7 +12,7 @@
 //!   - GW2A: 1 つの辺の HCLK が 2 つのセクションを持ち、セクション 0 が辺の片側（HCLK_OUT0 など）、セクション 1 が
 //!     もう片側（HCLK_OUT1 など）に出す。辺の両側の IO ロジックは、同じ HCLK の別の HCLK_OUT を使う。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Result, anyhow, bail};
 use gowin_chipdb::Device;
@@ -114,6 +114,11 @@ pub fn pseudo_diff_io(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> R
     Ok(())
 }
 
+/// IO のタイルのサイトに IO ロジックがあるか（GW5AT-60B の J16・L6・M17 の IO には、Apicula の DB でピンがない）。
+fn has_iologic(dev: &Device, x: usize, y: usize, site: &str) -> bool {
+    dev.tile(x, y).bels.get(&format!("IOLOGIC{site}")).is_some_and(|b| !b.portmap.is_empty())
+}
+
 fn is_out(t: &str) -> bool {
     matches!(t, "OSER4" | "OSER8" | "OSER10" | "ODDR" | "ODDRC")
 }
@@ -129,7 +134,7 @@ fn remove_port(d: &mut Design, c: CellId, port: &str) {
 /// pack_iodelay と同じ）。DI を出力の IO ロジック（ODDR など）が駆動していればそのセルの遅延にし、そうでなければ
 /// 中身のない IO ロジック `IOLOGICO_EMPTY`（OUTMODE=EMPTY）を同じ IO に置いて、DI のネットをバッファの I へ直接つなぐ。
 /// 遅延は C_STATIC_DLY の固定の値だけ（SDTAP・VALUE・SETN は定数のときだけ）。
-fn output_iodelay(d: &mut Design, fixed: &mut Vec<Fixed>, used: &mut HashSet<(usize, usize, String)>) -> Result<()> {
+fn output_iodelay(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>, used: &mut HashSet<(usize, usize, String)>) -> Result<()> {
     let (drv, users) = d.net_users();
     for c in 0..d.cells.len() {
         if d.cells[c].dead || d.cells[c].typ != "IODELAY" {
@@ -167,6 +172,9 @@ fn output_iodelay(d: &mut Design, fixed: &mut Vec<Fixed>, used: &mut HashSet<(us
         }
         let (x, y, ib) = d.cells[ob].bel.clone().ok_or_else(|| anyhow!("{} のピンが決まっていない", d.cells[ob].name))?;
         let site = ib.strip_prefix("IOB").ok_or_else(|| anyhow!("{} が IOB に置かれていない", d.cells[ob].name))?.to_string();
+        if !has_iologic(dev, x, y, &site) {
+            bail!("{name}: X{x}Y{y}/IOB{site} のピンには IO ロジックがない");
+        }
         let bel = format!("IOLOGIC{site}O");
         if !used.insert((x, y, bel.clone())) {
             bail!("X{x}Y{y}/{bel} を複数の IO ロジックが使う（{name}）");
@@ -189,7 +197,7 @@ fn output_iodelay(d: &mut Design, fixed: &mut Vec<Fixed>, used: &mut HashSet<(us
 
 pub fn pack(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> {
     let mut used: HashSet<(usize, usize, String)> = HashSet::new();
-    output_iodelay(d, fixed, &mut used)?;
+    output_iodelay(d, dev, fixed, &mut used)?;
     let (drv, users) = d.net_users();
     for c in 0..d.cells.len() {
         let t = d.cells[c].typ.clone();
@@ -295,6 +303,9 @@ pub fn pack(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> 
         let mk = if out { "OUTMODE" } else { "INMODE" };
         d.cells[c].params.insert(mk.into(), json!(mode));
         let io = if out { "O" } else { "I" };
+        if !has_iologic(dev, x, y, &site) {
+            bail!("{name}（{t}）: X{x}Y{y}/IOB{site} のピンには IO ロジックがない");
+        }
         let bel = format!("IOLOGIC{site}{io}");
         if !used.insert((x, y, bel.clone())) {
             bail!("X{x}Y{y}/{bel} を複数の IO ロジックが使う（{name}）");
@@ -338,6 +349,22 @@ fn place_clkdiv_5a(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Resu
         let (x, y, _) = d.cells[c].bel.clone()?;
         dev.io2hclk.get(&(y as u32, x as u32)).copied()
     };
+    // HCLK の線は辺ごとに 4 本: FCLK のネットが 5 本以上ある辺は配線できない（配線の混雑が解けないまま反復を使い切る）
+    let mut fclks: BTreeMap<u8, BTreeSet<usize>> = BTreeMap::new();
+    for u in 0..d.cells.len() {
+        if !d.cells[u].dead
+            && (is_out(&d.cells[u].typ) || is_in(&d.cells[u].typ))
+            && let (Some(n), Some(h)) = (d.cells[u].port("FCLK"), side_of(d, u))
+        {
+            fclks.entry(h).or_default().insert(n);
+        }
+    }
+    for (h, nets) in &fclks {
+        if nets.len() > 4 {
+            let names: Vec<&str> = nets.iter().map(|&n| d.nets[n].name.as_str()).collect();
+            bail!("HCLK {h} の辺の IO ロジックの FCLK が {} 本ある（HCLK の線は 4 本）: {}", nets.len(), names.join("、"));
+        }
+    }
     let (drivers, _) = d.net_users();
     let mut taken: HashSet<(u32, u32, u8)> = HashSet::new();
     for c in 0..d.cells.len() {
@@ -472,7 +499,7 @@ fn out_ff_candidate(d: &Design, dev: &Device, drv: &[Option<(CellId, String)>], 
     let ok = d.cells[*ff].typ.starts_with("DFF")
         && users[n].len() == 1
         && d.nets[n].top_port.is_none()
-        && dev.tile(x, y).bels.contains_key(&format!("IOLOGIC{site}"));
+        && has_iologic(dev, x, y, site);
     ok.then_some(*ff)
 }
 
@@ -544,7 +571,7 @@ pub fn pack_in_ffs(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>, buf: &s
         let ffs: Vec<usize> = users[n].iter().filter(|(c, p)| p == "D" && d.cells[*c].typ.starts_with("DFF")).map(|u| u.0).collect();
         let tile = dev.tile(x, y);
         // IO タイルに論理セルがあれば、F0・Q0 はその出力なので使えない
-        if ffs.len() != 1 || !tile.bels.contains_key(&format!("IOLOGIC{site}")) || tile.bels.contains_key("LUT0") {
+        if ffs.len() != 1 || !has_iologic(dev, x, y, site) || tile.bels.contains_key("LUT0") {
             continue;
         }
         let ff = ffs[0];
