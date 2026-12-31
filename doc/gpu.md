@@ -43,17 +43,16 @@ whether it runs alone or with 31 others. The results differ from the CPU placer'
 
 ## Results
 
-`build` with `--tries 8`, 4 groups of 8 seeds (32 seeds), on the Tang Console 60K USB 3.0 design (GW5AT-60B, pclk
-constrained to 125 MHz, `--no-replicate`). "P&R" is the place-and-route time of one group.
+`pnr --tries 8` on the synthesized netlist of the Tang Console 60K USB 3.0 design (GW5AT-60B, pclk constrained to
+125 MHz), 4 groups of 8 seeds (32 seeds). "P&R" is the place-and-route time of one group.
 
-| | pclk mean of 32 seeds | Seeds meeting 125 MHz | Best of each group (MHz) | P&R |
-|---|---:|---:|---|---:|
-| CPU | 122.3 MHz | 12 | 131.5, 129.4, 132.7, 130.5 | 37 s |
-| GPU | 119.2 MHz | 8 | 129.6, 132.6, 125.0, 131.7 | 32 s |
-| GPU, `--route 4` | — | — | 129.6, 132.6, 125.0, 131.7 | 30 s |
+| | pclk mean of 32 seeds | Seeds meeting 125 MHz | Seeds below 110 MHz | Best of each group (MHz) | P&R |
+|---|---:|---:|---:|---|---:|
+| CPU | 126.1 MHz | 22 | 2 | 132.0, 134.9, 140.5, 133.9 | 17–22 s |
+| GPU | 125.4 MHz | 18 | 2 | 133.4, 134.4, 136.3, 135.0 | 19–20 s |
 
-With `--route 4`, the 4 routed placements included the best one in all 4 groups. Here the routing (about 16 s per seed)
-is most of the time, so the GPU saves less than on the design below.
+On this design the routing (about 15 s per seed) is most of the time, so the GPU does not shorten place and route.
+In an earlier measurement with `build`, `--route 4` always routed the best placement of the group.
 
 On a private SoC that nearly fills a GW2A-18C (17,000 LUTs), measured during development with `pnr` and its clock
 constraints:
@@ -74,8 +73,9 @@ Other designs (default options, one build each):
 All met their constraints. The second GPU run of the RISC-V CPU was placed and routed twice because the IO logic reset
 of the first result arrived too close to an FCLK edge; one round took 33.5 s against 39.7 s on the CPU.
 
-In short: on large designs the GPU makes placement faster and lets more seeds be tried in the same time. The quality per
-seed is about the same, better on some designs and worse on others (the USB 3.0 design above). On small designs the CPU
+In short: on large designs the GPU makes placement faster and lets more seeds be tried in the same time; it helps most
+when placement, not routing, takes the time. The quality per seed is about the same, slightly better on some designs and
+slightly worse on others. On small designs the CPU
 is faster (sha256 on a GW2A-18C: GPU 10.9 s, CPU 7.3 s for 16 seeds).
 
 ## Environment variables for experiments
