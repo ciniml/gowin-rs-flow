@@ -276,7 +276,8 @@ fn name_unnamed_ffs(d: &mut Design) {
     }
     // ネット → それを入力に持つ FF（LUT などを 1 段まで通す）
     let mut sink_ff: HashMap<Net, Net> = HashMap::new();
-    let mut via: HashMap<Net, Vec<Net>> = HashMap::new();
+    // 順序を決めるために BTreeMap（HashMap だと、どの FF の名前が付くかが実行ごとに変わり、配置まで変わった）
+    let mut via: BTreeMap<Net, Vec<Net>> = BTreeMap::new();
     for (i, c) in d.cells.iter().enumerate() {
         let id = CellId(i as u32);
         let mut ins = Vec::new();
