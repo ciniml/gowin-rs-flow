@@ -110,6 +110,7 @@ pub fn bel_pin<'a>(cell_type: &str, port: &'a str) -> Option<&'a str> {
         // IO ロジック（ピン名はポート名と同じ。IOB とのあいだの Q・D はパッキングで外してあり、専用の配線）
         _ if is_iologic(t) => Some(p),
         "CLKDIV" => same(&["HCLKIN", "RESETN", "CALIB", "CLKOUT"]),
+        "CLKDIV2" => same(&["HCLKIN", "RESETN", "CLKOUT"]),
         // SerDes のハードブロック（ピンの名前は BEL と同じ。バスは `PORT[i]`）
         "GTR12_QUADA" | "GTR12_UPARA" => Some(p),
         _ => None,

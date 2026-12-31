@@ -386,7 +386,8 @@ fn is_clk_pin(name: &str) -> bool {
 
 /// HCLK を通って届く終点（IO ロジックの FCLK、CLKDIV の HCLKIN）。
 fn is_hclk_sink(name: &str) -> bool {
-    name == "FCLKA" || name == "FCLKB" || (name.starts_with("CLKDIV") && name.ends_with("_HCLKIN"))
+    // HCLK_BUF_BO は CLKDIV2 の HCLKIN（GW5AT-60B）
+    name == "FCLKA" || name == "FCLKB" || (name.starts_with("CLKDIV") && name.ends_with("_HCLKIN")) || name.starts_with("HCLK_BUF_BO")
 }
 
 /// PIP を使える相手（ビットの組）。

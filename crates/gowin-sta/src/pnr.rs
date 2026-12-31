@@ -271,6 +271,12 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
                 derived.insert(o, Derived { clkin: find("CLK0").or_else(|| find("CLK1")), fclkin_mhz: 100.0, mul: 1, div: 1 });
             }
         }
+        if typ == "CLKDIV2"
+            && let (Some(o), Some(i)) = (ports.iter().find(|x| x.0 == "CLKOUT").map(|x| x.2), ports.iter().find(|x| x.0 == "HCLKIN").map(|x| x.2))
+        {
+            // 出力 = 入力（HCLKIN）の 1/2
+            derived.insert(o, Derived { clkin: Some(i), fclkin_mhz: 100.0, mul: 1, div: 2 });
+        }
         if typ == "CLKDIV" {
             // 出力 = 入力（HCLKIN）の 1/DIV_MODE
             let find = |p: &str| ports.iter().find(|x| x.0 == p).map(|x| x.2);

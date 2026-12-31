@@ -110,6 +110,8 @@ pub struct Device {
     pub plla: Vec<Plla>,
     /// GW5A 系の CLKDIV（`extra_func[(row, col)]['clkdiv']`）。(row, col, 番号) の順に並べる。
     pub clkdiv5a: Vec<Clkdiv5a>,
+    /// GW5A 系の CLKDIV2（GW5AT-60B だけ。本ツールの補助データ）。(row, col, 番号) の順に並べる。
+    pub clkdiv2_5a: Vec<Clkdiv5a>,
     /// クロックの切り替え器 DCS（`extra_func[(row, col)]['dcs']`）。(row, col, 番号) の順に並べる。
     pub dcs: Vec<Dcs>,
     /// 内蔵発振器の BEL (row, col, 種類)（`extra_func[(row, col)]['osc']['type']`。GW5A 系は `OSCA`）。

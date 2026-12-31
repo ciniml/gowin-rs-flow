@@ -827,6 +827,10 @@ impl Arch {
                     let pins: Vec<(&str, String)> = c.pins.iter().map(|(k, w)| (k.as_str(), w.clone())).collect();
                     b.bel(x, y, &format!("CLKDIV_{}", c.idx), BelType::Clkdiv, &pins);
                 }
+                for c in dev.clkdiv2_5a.iter().filter(|c| (c.col as usize, c.row as usize) == (x, y)) {
+                    let pins: Vec<(&str, String)> = c.pins.iter().map(|(k, w)| (k.as_str(), w.clone())).collect();
+                    b.bel(x, y, &format!("CLKDIV2_{}", c.idx), BelType::Clkdiv, &pins);
+                }
                 // DCS（gowin_arch_gen の extra_func の 'dcs'。BEL の名前は nextpnr と同じ DCS{番号}。入力から出力への PIP は作らない:
                 // DCS の出力のネットは、配線でスパインを出発点にする）
                 for c in dev.dcs.iter().filter(|c| (c.col as usize, c.row as usize) == (x, y)) {

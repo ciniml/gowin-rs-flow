@@ -450,7 +450,7 @@ impl CellKind {
             || matches!(self, CellKind::Target { prim, .. } if prim.starts_with("DFF"))
             // IO ロジック（入出力ともクロックで取り込む）と CLKDIV
             || matches!(self, CellKind::Target { prim, .. } if matches!(prim.as_str(),
-                "OSER4" | "OSER8" | "OSER10" | "ODDR" | "ODDRC" | "IDES4" | "IDES8" | "IDES10" | "IDDR" | "IDDRC" | "CLKDIV"))
+                "OSER4" | "OSER8" | "OSER10" | "ODDR" | "ODDRC" | "IDES4" | "IDES8" | "IDES10" | "IDDR" | "IDDRC" | "CLKDIV" | "CLKDIV2"))
             // SerDes のハードブロック（出力はクロックで取り込んだ値か、ブロックの中で作るクロック。life クロックを CK_AHB_I に
             // 戻すのが決まりの使い方）
             || matches!(self, CellKind::Target { prim, .. } if matches!(prim.as_str(), "GTR12_QUADA" | "GTR12_UPARA"))

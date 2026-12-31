@@ -143,9 +143,10 @@ for h, d in HCLKS.items():
     for s, dd, *fz in fse[t]['wire'][48]:
         if s >= NWIRES or dd >= NWIRES:
             continue
-        # HCLK_GCLK → EPSILON は使わない。ベンダーは GCLK のピンから HCLK_GCLK → X(188+j) を通す（ピンごとに測った）。
-        # 表にはあるが、使うとベンダーと違うビットになる
-        if s in range(123, 131) and dd in range(131, 139):
+        # HCLK_GCLK → EPSILON（偶数）は使わない。ベンダーは GCLK のピンから HCLK_GCLK → X(188+j) → EPSILON(2j) を通す
+        # （ピンごとに測った）。表にはあるが、使うとベンダーと違うビットになる。奇数の EPSILON へは使う（ベンダーは
+        # CLKDIV2 などで HCLK_GCLK → EPSILON(奇数) → GAMMA の線に入る）
+        if s in range(123, 131) and dd in range(131, 139) and (dd - 131) % 2 == 0:
             continue
         pip(h, (r, c), wname(s, h), wname(dd, h), fuses(t, fz))
     # 表にない、ヒューズのない PIP（Apicula の gw5_make_hclk_pips の既定の PIP と同じ）
@@ -208,6 +209,18 @@ for h, d in HCLKS.items():
         nodes[f'HCLK{h}_CLKDIV_O{h}{i}'].add((r, c, f'CLKDIV_O{h}{i}'))
         clkdiv.append({'row': r, 'col': c, 'hclk': h, 'idx': i, 'pins': pins})
 
+# CLKDIV2: HCLK の線ごとに 1 個（Apicula の GW5A-25A と同じ形）。入力は線 i の HCLK_BUF_BO、出力 CLKDIV2_O から
+# HCLK_MUX_ALPHA i へはヒューズのない PIP（BUF_BO → ALPHA などの迂回のヒューズを立てないと、線は CLKDIV2 を通る）、
+# CLKDIV_I i へは表 48 の PIP。CLKDIV2 自身の設定のヒューズはない。RESETN は B2〜B5
+# （ベンダーで、辺ごとに GCLK のピン → CLKDIV2 → OSER4 の FCLK と CLKDIV、1 つの辺に CLKDIV2 4 個で測った）
+clkdiv2 = []
+for h, d in HCLKS.items():
+    r, c = d['loc']
+    for i in range(4):
+        pins = {'HCLKIN': f'HCLK_BUF_BO{h}{i}', 'RESETN': f'B{i + 2}', 'CLKOUT': f'CLKDIV2_O{h}{i}'}
+        pip(h, (r, c), f'CLKDIV2_O{h}{i}', f'HCLK_MUX_ALPHA{h}{i}')
+        clkdiv2.append({'row': r, 'col': c, 'hclk': h, 'idx': i, 'pins': pins})
+
 # GCLK のピン → HCLK（ベンダーで、ピンごとにクロックにして同じ辺の IDES4 と CLKDIV を置いて測った）。
 # 2 本ずつが HCLK の線 j を分け合う。片方（via なし）はヒューズなしで X(188+j) に入り、もう片方は HCLK_GCLK{via} から
 # X(188+j) への PIP（表 48 にある）を通る。X(188+j) は EPSILON(2j) にヒューズなしでつながる（BUF_AI{j} → BUF_AO{j} → ALPHA{j}）
@@ -269,6 +282,7 @@ out = {
     'hclk_pips': [[r, c, {d: s for d, s in m.items()}] for (r, c), m in sorted(hclk_pips.items())],
     'nodes': {k: [list(w) for w in v] for k, v in sorted(nodes.items()) if v},
     'clkdiv': clkdiv,
+    'clkdiv2': clkdiv2,
     'io2hclk': [[r, c, h] for (r, c), h in sorted(io2hclk.items())],
 }
 json.dump(out, open(out_path, 'w'), separators=(',', ':'))

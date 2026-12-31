@@ -362,6 +362,26 @@ pub module CLKDIV #(
     }
 }
 
+/// HCLK の 2 分周器（GW5AT-60B）。HCLKIN は GCLK のピンなど（HCLK を通る）、CLKOUT は HCLK のまま IO ロジックの FCLK や
+/// CLKDIV の HCLKIN に使う。
+pub module CLKDIV2 #(
+    param GSREN: string = "false",
+) (
+    HCLKIN: input  'h clock,
+    RESETN: input  'h logic,
+    CLKOUT: output 'd clock,
+) {
+    unsafe (cdc) {
+        inst u_prim: $sv::CLKDIV2 #(
+            GSREN,
+        ) (
+            CLKOUT,
+            HCLKIN,
+            RESETN,
+        );
+    }
+}
+
 /// エミュレーションの LVDS 出力（2 本のシングルエンドの出力を逆相で駆動する）。IO 規格は LVCMOS33D など。
 pub module ELVDS_OBUF (
     I : input  logic,

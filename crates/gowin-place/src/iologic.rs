@@ -338,6 +338,11 @@ pub fn pack(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> 
             fixed.push(Fixed { cell: aux, x, y });
         }
     }
+    if dev.clkdiv2_5a.is_empty()
+        && let Some(c) = d.cells.iter().find(|c| !c.dead && c.typ == "CLKDIV2")
+    {
+        bail!("{} の CLKDIV2 は未対応（GW5AT-60B だけ）: {}", dev.family, c.name);
+    }
     if dev.clkdiv5a.is_empty() { place_clkdiv(d, dev, fixed) } else { place_clkdiv_5a(d, dev, fixed) }
 }
 
@@ -365,19 +370,34 @@ fn place_clkdiv_5a(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Resu
             bail!("HCLK {h} の辺の IO ロジックの FCLK が {} 本ある（HCLK の線は 4 本）: {}", nets.len(), names.join("、"));
         }
     }
+    // CLKDIV2 を先に置く（CLKDIV2 の出力を HCLKIN にする CLKDIV は、同じ線の CLKDIV に置く）
+    place_div_5a(d, dev, fixed, "CLKDIV2", &dev.clkdiv2_5a)?;
+    place_div_5a(d, dev, fixed, "CLKDIV", &dev.clkdiv5a)
+}
+
+/// [`place_clkdiv_5a`] の、CLKDIV（`typ` = `CLKDIV`）か CLKDIV2 の 1 種類を置く。CLKDIV2 は出力の、CLKDIV は入力のネットを
+/// FCLK に使う IO ロジックの辺に置く。
+fn place_div_5a(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>, typ: &str, sites: &[gowin_chipdb::Clkdiv5a]) -> Result<()> {
+    let side_of = |d: &Design, c: CellId| -> Option<u8> {
+        let (x, y, _) = d.cells[c].bel.clone()?;
+        dev.io2hclk.get(&(y as u32, x as u32)).copied()
+    };
+    let div2 = typ == "CLKDIV2";
     let (drivers, _) = d.net_users();
     let mut taken: HashSet<(u32, u32, u8)> = HashSet::new();
     for c in 0..d.cells.len() {
-        if d.cells[c].dead || d.cells[c].typ != "CLKDIV" {
+        if d.cells[c].dead || d.cells[c].typ != typ {
             continue;
         }
         let name = d.cells[c].name.clone();
         let hin = d.cells[c].port("HCLKIN").ok_or_else(|| anyhow!("{name} の HCLKIN がつながっていない"))?;
+        let fclk = if div2 { d.cells[c].port("CLKOUT") } else { Some(hin) };
         let mut count: BTreeMap<u8, usize> = BTreeMap::new();
         for u in 0..d.cells.len() {
             if !d.cells[u].dead
                 && (is_out(&d.cells[u].typ) || is_in(&d.cells[u].typ))
-                && d.cells[u].port("FCLK") == Some(hin)
+                && fclk.is_some()
+                && d.cells[u].port("FCLK") == fclk
                 && let Some(h) = side_of(d, u)
             {
                 *count.entry(h).or_default() += 1;
@@ -393,11 +413,24 @@ fn place_clkdiv_5a(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Resu
         // HCLK の 4 本のうち 1 本にしか入らない）。届くものがなければ、空いている最初のもの
         let reach = drivers[hin].as_ref().and_then(|(dc, port)| {
             let (x, y, bel) = d.cells[*dc].bel.clone()?;
-            let w = dev.tile(x, y).bels.get(&bel)?.portmap.get(port)?.clone();
+            // CLKDIV2 の BEL は本ツールの補助データにだけある
+            let w = match bel.strip_prefix("CLKDIV2_").and_then(|i| i.parse::<u8>().ok()) {
+                Some(i) => dev
+                    .clkdiv2_5a
+                    .iter()
+                    .find(|b| (b.col as usize, b.row as usize, b.idx) == (x, y, i))?
+                    .pins
+                    .iter()
+                    .find(|(p, _)| p == port)?
+                    .1
+                    .clone(),
+                None => dev.tile(x, y).bels.get(&bel)?.portmap.get(port)?.clone(),
+            };
             Some(hclk_reach(dev, (y as u32, x as u32, w)))
         });
+        // nextpnr と同じく、CLKDIV の 0 と 1、2 と 3 は片方しか使わない（CLKDIV2 は 4 個とも使える。ベンダーで確かめた）
         let free = |b: &&gowin_chipdb::Clkdiv5a| {
-            b.hclk == side && !taken.contains(&(b.row, b.col, b.idx)) && !taken.contains(&(b.row, b.col, b.idx ^ 1))
+            b.hclk == side && !taken.contains(&(b.row, b.col, b.idx)) && (div2 || !taken.contains(&(b.row, b.col, b.idx ^ 1)))
         };
         let reachable = |b: &&gowin_chipdb::Clkdiv5a| {
             let pin = b.pins.iter().find(|(p, _)| p == "HCLKIN").map(|(_, w)| w.clone());
@@ -406,12 +439,12 @@ fn place_clkdiv_5a(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Resu
                 _ => false,
             }
         };
-        let Some(b) = dev.clkdiv5a.iter().filter(free).find(reachable).or_else(|| dev.clkdiv5a.iter().find(free)) else {
-            bail!("{name} を置く CLKDIV が HCLK {side} に空いていない");
+        let Some(b) = sites.iter().filter(free).find(reachable).or_else(|| sites.iter().find(free)) else {
+            bail!("{name} を置く {typ} が HCLK {side} に空いていない");
         };
         taken.insert((b.row, b.col, b.idx));
         let (x, y) = (b.col as usize, b.row as usize);
-        d.cells[c].bel = Some((x, y, format!("CLKDIV_{}", b.idx)));
+        d.cells[c].bel = Some((x, y, format!("{typ}_{}", b.idx)));
         fixed.push(Fixed { cell: c, x, y });
     }
     Ok(())

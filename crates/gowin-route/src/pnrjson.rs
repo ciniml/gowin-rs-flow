@@ -102,7 +102,7 @@ pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
                 let bsram_clk = matches!(typ, "SP" | "SDP" | "DP" | "ROM") && matches!(port.as_str(), "CLK" | "CLKA" | "CLKB");
                 let ssram_clk = typ.starts_with("RAM16SDP") && port == "CLK";
                 let iol_clk = crate::is_iologic(typ) && matches!(port.as_str(), "FCLK" | "PCLK" | "CLK");
-                let div_clk = typ == "CLKDIV" && port == "HCLKIN";
+                let div_clk = matches!(typ, "CLKDIV" | "CLKDIV2") && port == "HCLKIN";
                 if crate::is_iologic(typ) && matches!(port.as_str(), "RESET" | "CLEAR") {
                     iol_reset.insert(node);
                 }

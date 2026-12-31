@@ -79,6 +79,12 @@ pub fn merge_gw5at60b_hclk(dev: &mut Device) -> Result<()> {
         dev.clkdiv5a.push(Clkdiv5a { row: u(&c["row"])?, col: u(&c["col"])?, hclk: u(&c["hclk"])? as u8, idx: u(&c["idx"])? as u8, pins });
     }
     dev.clkdiv5a.sort_by_key(|c| (c.row, c.col, c.idx));
+    for c in top.get("clkdiv2").map(a).transpose()?.into_iter().flatten() {
+        let mut pins: Vec<(String, String)> = o(&c["pins"])?.iter().map(|(k, v)| Ok((k.clone(), s(v)?))).collect::<Result<_>>()?;
+        pins.sort();
+        dev.clkdiv2_5a.push(Clkdiv5a { row: u(&c["row"])?, col: u(&c["col"])?, hclk: u(&c["hclk"])? as u8, idx: u(&c["idx"])? as u8, pins });
+    }
+    dev.clkdiv2_5a.sort_by_key(|c| (c.row, c.col, c.idx));
     for e in a(&top["io2hclk"])? {
         let e = a(e)?;
         dev.io2hclk.insert((u(&e[0])?, u(&e[1])?), u(&e[2])? as u8);

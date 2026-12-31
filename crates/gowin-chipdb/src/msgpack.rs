@@ -318,6 +318,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
             clkdiv5a.sort_by_key(|c: &Clkdiv5a| (c.row, c.col, c.idx));
             clkdiv5a
         },
+        clkdiv2_5a: Vec::new(),
         dcs: {
             dcs.sort_by_key(|c: &Dcs| (c.row, c.col, c.idx));
             dcs

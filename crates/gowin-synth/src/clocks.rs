@@ -38,6 +38,7 @@ fn walk(d: &Design, clocks: &HashMap<String, i64>, n: Net, depth: usize) -> Opti
         // GW5A 系の内蔵発振器。OSCOUT = 210 MHz / FREQ_DIV
         "OSCA" => Some(1e6 / 210.0 * num(params, "FREQ_DIV", 100.0)?),
         "CLKDIV" => Some(input("HCLKIN")? * num(params, "DIV_MODE", 2.0)?),
+        "CLKDIV2" => Some(input("HCLKIN")? * 2.0),
         "rPLL" => {
             // 分周比を動かす使い方やバイパスは扱わない
             let on = |k: &str| matches!(params.get(k), Some(Param::Str(s)) if s.trim().eq_ignore_ascii_case("true"));

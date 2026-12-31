@@ -936,6 +936,8 @@ impl Packer<'_> {
                 let b = self.db.shortval_fuses(self.db.dev.ttyp(c.x, c.y), &av, "HCLK")?;
                 self.fuses.set(self.db, c.x, c.y, b);
             }
+            // GW5AT-60B の CLKDIV2: 設定のヒューズはない（線 i の CLKDIV2 は、迂回の PIP を立てなければ通る。配線だけ）
+            "CLKDIV2" if self.db.dev.family == "GW5AT-60B" => {}
             "GSR" => self.gsr()?,
             "GW_JTAG" => self.jtag(c)?,
             "BUFG" => {}
