@@ -135,12 +135,16 @@ impl std::error::Error for Congested {}
 
 /// 混雑がほとんど減らなくなったか: この回数の反復で 1 割も減っていない（残りがわずかなら、そのまま続ける）。
 const STALL_ITERS: usize = 4;
+/// 混雑がこれより少なければ、一時的に減らなくなっても解けることが多いので、長く待つ。
+const STALL_FEW: usize = 2000;
+const STALL_FEW_ITERS: usize = 12;
 const STALL_MIN: usize = 200;
 
 fn stalled(history: &[usize]) -> bool {
     let Some(&over) = history.last() else { return false };
     let n = history.len();
-    n > 2 * STALL_ITERS && over > STALL_MIN && over * 10 > history[n - 1 - STALL_ITERS] * 9
+    let iters = if over > STALL_FEW { STALL_ITERS } else { STALL_FEW_ITERS };
+    n > 2 * iters && over > STALL_MIN && over * 10 > history[n - 1 - iters] * 9
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +154,11 @@ pub struct RouterOptions {
     pub pres_fac: f32,
     pub pres_mult: f32,
     pub hist_fac: f32,
+    /// 混雑の係数の上限。上げ続けると、1 か所を避けるために全体を探すようになる（1 本で十数万ノード）。上限があれば残りわずかの
+    /// 反復はごく軽いので、`max_iters` を多くして、履歴（`hist_fac`）で解く。
+    pub pres_max: f32,
+    /// 配線し直したネットがこの割合（1/1000）になるごとに、重要度を計算し直す。
+    pub crit_every: usize,
     /// A* の見積もり（タイル 1 個あたりの費用）。
     pub astar_fac: f32,
     /// 遅延を重視する度合いの上限（重要度 1 の終点の重み）。
@@ -241,7 +250,7 @@ const DELAY_UNIT: f32 = 400.0;
 
 impl Default for RouterOptions {
     fn default() -> Self {
-        RouterOptions { max_iters: 50, pres_fac: 0.5, pres_mult: 1.3, hist_fac: 1.0, astar_fac: 0.6, max_crit: 0.98, refine_iters: 3, quiet: false, runner: None }
+        RouterOptions { max_iters: 200, pres_fac: 0.5, pres_mult: 1.3, hist_fac: 1.0, pres_max: 8.0, crit_every: 20, astar_fac: 0.6, max_crit: 0.98, refine_iters: 3, quiet: false, runner: None }
     }
 }
 
@@ -742,6 +751,7 @@ pub fn route_timing(
     let stats = std::env::var_os("GOWIN_ROUTE_STATS").is_some();
     let mut history = Vec::new();
     let mut pops = 0;
+    let mut moved = 0;
     for iter in 0..opts.max_iters {
         let ti = std::time::Instant::now();
         st.pops = 0;
@@ -933,8 +943,11 @@ pub fn route_timing(
             return Ok(routes);
         }
         let tc = std::time::Instant::now();
-        if timing {
+        // 配線し直すネットがわずかなら、重要度はほとんど変わらない（計算は、わずかなネットの配線し直しより重い）
+        moved += rerouted;
+        if timing && (iter <= opts.refine_iters || moved * 1000 >= nets.len() * opts.crit_every) {
             crit = crits(&routes);
+            moved = 0;
         }
         if stats {
             eprintln!(
@@ -949,7 +962,7 @@ pub fn route_timing(
                 s.hist += opts.hist_fac * (s.occ - 1) as f32;
             }
         }
-        st.pres *= opts.pres_mult;
+        st.pres = (st.pres * opts.pres_mult).min(opts.pres_max);
     }
     Err(Congested { iters: opts.max_iters, over: history.last().copied().unwrap_or(0) }.into())
 }
@@ -966,6 +979,10 @@ mod stall_tests {
         // 残りがわずかなら、減らなくても続ける
         assert!(!stalled(&[900, 500, 100, 50, 30, 30, 30, 30, 30, 30]));
         assert!(stalled(&[25761, 22933, 19753, 17064, 14488, 12508, 11529, 11398, 11313, 11734, 11700]));
+        // 残りが少ないときは、しばらく減らなくても続ける（20K の SoC のシード 5: 300 個前後で足踏みしてから解けた）
+        let slow = [18609, 14232, 7801, 4302, 2155, 1001, 533, 454, 420, 371, 340, 304, 300, 288, 290, 304];
+        assert!(!stalled(&slow));
+        assert!(stalled(&[&slow[..], &[300; 12]].concat()));
     }
 }
 
