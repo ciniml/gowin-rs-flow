@@ -354,6 +354,9 @@ const GLOBAL_UNITS: usize = 3000;
 const STRAY_DIST: i64 = 12;
 /// 取り残された LC の行き先を探す、中央値のまわりの範囲（タイル）。
 const STRAY_SCAN: i64 = 8;
+/// 空きが [`STRAY_FREE_TRIES`] 個より少ないときに、空きを探して広げる範囲の上限（チップの端や混んだ所の近くでは、
+/// [`STRAY_SCAN`] の中に空きがないことがある。USB3 の GPU の配置の seed 14 で、右端の近くへ戻すべき LC が 55 列離れて残った）。
+const STRAY_SCAN_MAX: i64 = 32;
 /// 取り残された LC と入れ替える相手を探す、中央値のまわりの範囲（タイル）。
 const STRAY_NEAR: i64 = 1;
 /// 入れ替える相手 1 つについて試す、空きの位置の数（近い順）。
@@ -1681,9 +1684,12 @@ fn rescue_strays(pl: &mut Placer, rng: &mut Rng, late: bool) -> usize {
         if (x as i64 - mx).abs() + (y as i64 - my).abs() <= if late { LATE_STRAY_DIST } else { STRAY_DIST } {
             continue;
         }
-        // 中央値のまわりの LC の位置と空きの位置（近い順）
+        // 中央値のまわりの LC の位置と空きの位置（近い順）。空きが少なければ、ずらす先の空きが見つかるまで広げる
         let (mut near, mut free) = (Vec::new(), Vec::new());
-        for r in 0..=STRAY_SCAN {
+        for r in 0..=STRAY_SCAN_MAX {
+            if r > STRAY_SCAN && free.len() >= STRAY_FREE_TRIES {
+                break;
+            }
             for dy in -r..=r {
                 for dx in -r..=r {
                     if dx.abs().max(dy.abs()) != r {
