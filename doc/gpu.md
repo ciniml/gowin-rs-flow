@@ -44,15 +44,15 @@ whether it runs alone or with 31 others. The results differ from the CPU placer'
 ## Results
 
 `pnr --tries 8` on the synthesized netlist of the Tang Console 60K USB 3.0 design (GW5AT-60B, pclk constrained to
-125 MHz), 4 groups of 8 seeds (32 seeds). "P&R" is the place-and-route time of one group.
+125 MHz), 4 groups of 8 seeds (32 seeds). "P&R" is the time to place and route the 8 seeds of the first group.
 
 | | pclk mean of 32 seeds | Seeds meeting 125 MHz | Seeds below 110 MHz | Best of each group (MHz) | P&R |
 |---|---:|---:|---:|---|---:|
-| CPU | 126.1 MHz | 22 | 2 | 132.0, 134.9, 140.5, 133.9 | 17–22 s |
-| GPU | 125.4 MHz | 18 | 2 | 133.4, 134.4, 136.3, 135.0 | 19–20 s |
+| CPU | 126.1 MHz | 24 | 2 | 131.3, 133.1, 133.1, 135.5 | 26.6 s |
+| GPU | 124.7 MHz | 19 | 3 | 133.6, 133.1, 132.9, 133.8 | 21.1 s |
 
-On this design the routing (about 15 s per seed) is most of the time, so the GPU does not shorten place and route.
-In an earlier measurement with `build`, `--route 4` always routed the best placement of the group.
+For one seed, placement takes 12.9 s on the CPU and 6.7 s with the GPU; routing takes 5.5 s either way. In an earlier
+measurement with `build`, `--route 4` always routed the best placement of the group.
 
 On a private SoC that nearly fills a GW2A-18C (17,000 LUTs), measured during development with `pnr` and its clock
 constraints:
