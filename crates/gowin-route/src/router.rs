@@ -866,7 +866,14 @@ pub fn route_timing(
                     }
                     b
                 } else {
-                    (clk_sink || (!net.is_clock && net.sources.len() != 1)).then(|| st.backward(i as u32, mode, sink)).flatten()
+                    // 定数のネットは、CLK にもつながってクロックの扱いになっていても、CLK でない終点まで逆向きに探す
+                    // （前から探すと、終点ごとに全タイルの出発点を並べ直す。USB3 で GND の 3,860 個の終点に毎回 0.86 秒かかった）
+                    // クロックの最初の終点（木が出発点だけ）は前から探す。逆向きでは出発点に届くまでチップ全体に広がる
+                    // （USB3 の osc・pclk で、最初の終点だけで 30〜70 万ノード）
+                    let first = (clk_sink && tree.len() == 1 && net.sources.len() == 1)
+                        .then(|| st.astar(i as u32, mode, &tree, sink, 0.0, None))
+                        .flatten();
+                    first.or_else(|| (clk_sink || net.sources.len() != 1).then(|| st.backward(i as u32, mode, sink)).flatten())
                 };
                 let mut path = back;
                 if path.is_none() {
