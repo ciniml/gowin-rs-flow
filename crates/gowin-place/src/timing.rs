@@ -30,6 +30,8 @@ pub fn build_graph(d: &Design, dm: &DelayModel) -> (TimingGraph, Vec<CellId>) {
             no_launch: c.attrs.contains_key(gowin_sta::graph::FALSE_PATH_FROM),
             mc_from: c.attrs.get(gowin_sta::graph::MULTICYCLE_FROM).and_then(|v| v.as_str()).and_then(gowin_sta::graph::Multi::from_attr),
             mc_to: c.attrs.get(gowin_sta::graph::MULTICYCLE_TO).and_then(|v| v.as_str()).and_then(gowin_sta::graph::Multi::from_attr),
+            path_from: c.attrs.get(gowin_sta::graph::PATH_FROM).and_then(|v| v.as_str()).map(gowin_sta::graph::parse_path_from).unwrap_or_default(),
+            path_to: c.attrs.get(gowin_sta::graph::PATH_TO).and_then(|v| v.as_str()).map(gowin_sta::graph::parse_path_to).unwrap_or_default(),
         });
         ids.push(i);
     }

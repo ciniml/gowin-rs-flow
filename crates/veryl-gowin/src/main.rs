@@ -340,12 +340,47 @@ fn tag_false_paths(mapped: &mut serde_json::Value, froms: &[(String, usize, Stri
 }
 
 /// 合成したネットリストで、FF で指定した `set_multicycle_path` の対象の FF に属性 MULTICYCLE_FROM・MULTICYCLE_TO を付ける。
+/// 両側を FF で指定した `set_false_path`・`set_multicycle_path` は、-from の FF に属性 PATH_FROM、-to の FF に PATH_TO を付ける。
 fn tag_multicycles(mapped: &mut serde_json::Value, sdc: &gowin_sta::sdc::Sdc) {
     let ms = sdc.reg_multis();
-    if ms.is_empty() {
+    let pairs = sdc.reg_pairs();
+    if ms.is_empty() && pairs.is_empty() {
         return;
     }
     let names = net_bits(mapped);
+    for (e, (ln, froms, tos, exc)) in pairs.iter().enumerate() {
+        let bits = |pats: &[String]| {
+            let mut b = std::collections::HashSet::new();
+            for p in pats {
+                b.extend(pattern_bits(&names, p));
+            }
+            b
+        };
+        let e = e as u32;
+        let nf = edit_ffs(mapped, &bits(froms), &mut |a| {
+            let mut v = a[gowin_sta::graph::PATH_FROM].as_str().map(gowin_sta::graph::parse_path_from).unwrap_or_default();
+            if !v.contains(&e) {
+                v.push(e);
+            }
+            a[gowin_sta::graph::PATH_FROM] = serde_json::json!(v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+        });
+        let nt = edit_ffs(mapped, &bits(tos), &mut |a| {
+            let mut v = a[gowin_sta::graph::PATH_TO].as_str().map(gowin_sta::graph::parse_path_to).unwrap_or_default();
+            if !v.iter().any(|x| x.0 == e) {
+                v.push((e, *exc));
+            }
+            a[gowin_sta::graph::PATH_TO] = serde_json::json!(gowin_sta::graph::path_to_attr(&v));
+        });
+        let what = match exc {
+            gowin_sta::graph::PathExc::False => "見ない".to_string(),
+            gowin_sta::graph::PathExc::Multi(m) => format!("の倍率をセットアップ {}・ホールド {} にする", m.setup, m.hold),
+        };
+        if nf == 0 || nt == 0 {
+            eprintln!("警告: SDC {ln} 行目: {} に合う FF がない", if nf == 0 { froms.join(" ") } else { tos.join(" ") });
+        } else {
+            eprintln!("タイミング: SDC {ln} 行目: FF {nf} 個から FF {nt} 個への経路{}{what}", if matches!(exc, gowin_sta::graph::PathExc::False) { "は" } else { "" });
+        }
+    }
     for (ln, from, pats, m) in ms {
         let mut bits = std::collections::HashSet::new();
         for pat in pats {
@@ -406,6 +441,11 @@ fn pattern_bits(names: &[(String, Vec<i64>)], pat: &str) -> std::collections::Ha
 
 /// Q が `bits` のどれかの FF に属性 `key` = `val` を付ける。付けた数を返す。
 fn tag_ffs(mapped: &mut serde_json::Value, bits: &std::collections::HashSet<i64>, key: &str, val: &str) -> usize {
+    edit_ffs(mapped, bits, &mut |a| a[key] = serde_json::json!(val))
+}
+
+/// Q が `bits` のどれかの FF の属性を `f` で書き換える。書き換えた FF の数を返す。
+fn edit_ffs(mapped: &mut serde_json::Value, bits: &std::collections::HashSet<i64>, f: &mut dyn FnMut(&mut serde_json::Value)) -> usize {
     let Some(m) = mapped["modules"].as_object_mut().and_then(|ms| ms.values_mut().find(|m| m["attributes"]["top"].is_string())) else {
         return 0;
     };
@@ -415,7 +455,7 @@ fn tag_ffs(mapped: &mut serde_json::Value, bits: &std::collections::HashSet<i64>
             let is_ff = c["type"].as_str().is_some_and(|t| t.starts_with("DFF"));
             let q = c["connections"]["Q"][0].as_i64();
             if is_ff && q.is_some_and(|q| bits.contains(&q)) {
-                c["attributes"][key] = serde_json::json!(val);
+                f(&mut c["attributes"]);
                 n += 1;
             }
         }
@@ -1173,7 +1213,7 @@ fn main() -> Result<()> {
                 let mut mapped: serde_json::Value = serde_json::from_str(&mapped_s)?;
                 tag_false_paths(&mut mapped, &froms);
                 tag_multicycles(&mut mapped, &sdc);
-                let tagged = !froms.is_empty() || !sdc.reg_multis().is_empty();
+                let tagged = !froms.is_empty() || !sdc.reg_multis().is_empty() || !sdc.reg_pairs().is_empty();
                 std::fs::write(out_dir.join("mapped.json"), if tagged { serde_json::to_string(&mapped)? } else { mapped_s })?;
                 Ok(mapped)
             };

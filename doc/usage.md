@@ -115,18 +115,20 @@ flip-flops with both an asynchronous set and an asynchronous reset, asynchronous
   only accepts a crossing between domains inside `unsafe (cdc)`. Domains are followed through the hierarchy by the
   clock ports of each instance. To have a crossing checked (say, a PLL output that runs in step with its input),
   declare both clocks in the same domain. The build prints the domains it found.
-- **Other SDC**: `set_false_path -from [get_pins {…/Q}]` (or `get_cells`) removes the paths that start
+- **Other SDC**: `set_false_path -from [get_pins {…/Q}]` (or `get_cells`, `get_regs`) removes the paths that start
   at the matching flip-flops from STA and from timing-driven placement and routing. The pattern uses Gowin EDA's names
   (`/` between levels, `*` allowed, an `_s<n>` suffix on a register name, `/Q` at the end); it is matched against all
-  net names of the synthesized netlist. `report_*` commands are skipped. Other commands (`set_false_path` with
-  `-to [get_pins …]` or `-through`, `set_max_delay`, and so on) produce a warning and are ignored.
+  net names of the synthesized netlist. With flip-flops on both sides (`-from […] -to […]`), only the paths from the
+  `-from` flip-flops to the `-to` flip-flops are removed. `report_*` commands are skipped. Other commands
+  (`set_false_path` with only `-to` flip-flops or with `-through`, `set_max_delay`, and so on) produce a warning and
+  are ignored.
 - **`set_multicycle_path`** (`-setup`, `-hold`, `-start`, `-end`) applies to a pair of clocks (`-from` and/or
   `-to` with `[get_clocks …]`, or neither for all paths), or to the flip-flops on one side (`-from` or `-to` with
   `[get_pins …]`, `[get_cells …]`, `[get_regs …]` or a bare name, matched as for `set_false_path`; the other side
-  left out). As in standard SDC, `-setup N` checks setup N − 1 periods of the capture clock later (of the launch
-  clock with `-start`) and moves the hold check along with it, so it is usually paired with `-hold N−1`. With `-from`
-  on flip-flops, the period is that of the launching clock. The reported maximum frequency divides the path delay by
-  the multiplier. `-through` and commands naming flip-flops on both sides are not supported. Placement does not read
+  left out), or to the paths between flip-flops on both sides. As in standard SDC, `-setup N` checks setup N − 1
+  periods of the capture clock later (of the launch clock with `-start`) and moves the hold check along with it, so
+  it is usually paired with `-hold N−1`. With `-from` on flip-flops, the period is that of the launching clock. The
+  reported maximum frequency divides the path delay by the multiplier. `-through` and commands that mix flip-flops and clocks are not supported. Placement does not read
   multicycle constraints.
 
 The clock constraints also steer synthesis. When every clock has enough slack, synthesis favors area;

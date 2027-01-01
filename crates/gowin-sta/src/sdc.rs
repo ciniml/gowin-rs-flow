@@ -1,6 +1,7 @@
 //! SDC のうち `create_clock`・`create_generated_clock`・`set_clock_groups`、クロックどうしの `set_false_path`
 //! （`-from [get_clocks …]`・`-to [get_clocks …]`）と、FF から出る経路を外す `set_false_path -from [get_pins {…/Q}]`
-//! （[`false_path_froms`]）、`set_multicycle_path`（クロックの組か、片側の FF）を読む。`report_*` は読み飛ばし、ほかの
+//! （[`false_path_froms`]）、`set_multicycle_path`（クロックの組か、片側の FF）、両側を FF で指定した `set_false_path`・
+//! `set_multicycle_path`（[`Sdc::reg_pairs`]）を読む。`report_*` は読み飛ばし、ほかの
 //! コマンドは警告して無視する（無視しても、見る経路が増えるだけで、制約を緩めることはない）。
 //!
 //! 関係のあるクロック（同じ源から PLL・CLKDIV などで作ったもの）をまたぐ経路は、端の間隔の最小で検査する
@@ -12,7 +13,7 @@ use std::ops::{Deref, DerefMut};
 
 use anyhow::{Result, anyhow, bail};
 
-pub use crate::graph::Multi;
+pub use crate::graph::{Multi, PathExc};
 
 /// SDC の対象（`get_ports`・`get_nets`・`get_pins` と裸の名前）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +77,8 @@ pub struct Sdc {
     /// `set_false_path -from [get_clocks a] -to [get_clocks b]` の (from, to)。空はすべてのクロック。
     pub false_clocks: Vec<(Vec<String>, Vec<String>)>,
     pub multicycles: Vec<Multicycle>,
+    /// `set_false_path -from [get_regs a] -to [get_regs b]`（両側を FF で指定したもの）の (行, from, to)。
+    pub false_regs: Vec<(usize, Vec<String>, Vec<String>)>,
 }
 
 impl Deref for Sdc {
@@ -100,6 +103,7 @@ impl Sdc {
         self.groups.extend(o.groups);
         self.false_clocks.extend(o.false_clocks);
         self.multicycles.extend(o.multicycles);
+        self.false_regs.extend(o.false_regs);
     }
 
     /// クロックの名前の集まり `a`・`b` が `set_clock_groups`・`set_false_path` で切り離されているか（a → b の向き）。
@@ -134,11 +138,28 @@ impl Sdc {
         self.multicycles
             .iter()
             .filter_map(|x| match (&x.from, &x.to) {
+                (McEnd::Regs(_), McEnd::Regs(_)) => None,
                 (McEnd::Regs(p), _) => Some((x.line, true, p.as_slice(), x.m)),
                 (_, McEnd::Regs(p)) => Some((x.line, false, p.as_slice(), x.m)),
                 _ => None,
             })
             .collect()
+    }
+
+    /// 両側を FF で指定した例外（`set_false_path` と `set_multicycle_path`）:（行, -from のパターン, -to のパターン, 中身）。
+    /// 行の順（後の行が勝つ）。
+    pub fn reg_pairs(&self) -> Vec<(usize, &[String], &[String], PathExc)> {
+        let mut v: Vec<_> = self
+            .multicycles
+            .iter()
+            .filter_map(|x| match (&x.from, &x.to) {
+                (McEnd::Regs(f), McEnd::Regs(t)) => Some((x.line, f.as_slice(), t.as_slice(), PathExc::Multi(x.m))),
+                _ => None,
+            })
+            .chain(self.false_regs.iter().map(|(l, f, t)| (*l, f.as_slice(), t.as_slice(), PathExc::False)))
+            .collect();
+        v.sort_by_key(|x| x.0);
+        v
     }
 }
 
@@ -194,8 +215,8 @@ fn multicycle(res: &mut Sdc, t: &[&str], line: usize) -> Result<()> {
         }
     }
     let n = n.ok_or_else(|| anyhow!("SDC {line} 行目: set_multicycle_path の倍率がない"))?;
-    if matches!((&from, &to), (McEnd::Regs(_), McEnd::Regs(_)) | (McEnd::Regs(_), McEnd::Clocks(_)) | (McEnd::Clocks(_), McEnd::Regs(_))) {
-        eprintln!("警告: SDC {line} 行目: set_multicycle_path の FF の指定は -from か -to の片側だけを扱う（もう片側は指定なし）。無視する");
+    if matches!((&from, &to), (McEnd::Regs(_), McEnd::Clocks(_)) | (McEnd::Clocks(_), McEnd::Regs(_))) {
+        eprintln!("警告: SDC {line} 行目: set_multicycle_path の FF とクロックを混ぜた指定は扱わない。無視する");
         return Ok(());
     }
     if !hold {
@@ -281,6 +302,17 @@ pub fn parse(src: &str) -> Result<Sdc> {
             continue;
         }
         if t[0] == "set_false_path" && from_only(&t).is_some() {
+            continue;
+        }
+        if t[0] == "set_false_path" && !t.iter().any(|s| *s == "get_clocks") {
+            // 両側を FF で指定したもの
+            match reg_ends(&t) {
+                Some((f, to)) if !f.is_empty() && !to.is_empty() => res.false_regs.push((ln + 1, f, to)),
+                _ => eprintln!(
+                    "警告: SDC {} 行目: set_false_path の FF の指定は -from だけか、-from と -to の両方だけを扱う。無視する",
+                    ln + 1
+                ),
+            }
             continue;
         }
         if t[0] == "set_false_path" && t.iter().any(|s| *s == "get_clocks") {
@@ -429,9 +461,32 @@ impl Sdc {
     }
 }
 
-/// `set_false_path -from [get_pins {a/b/Q}]`（`get_cells` も）の対象。-from のほかのオプションがあれば None。
+/// `set_false_path` の `-from`・`-to` の FF のパターン（`get_pins`・`get_cells`・`get_regs` か裸の名前）。
+/// ほかのオプションがあれば None。
+fn reg_ends(t: &[&str]) -> Option<(Vec<String>, Vec<String>)> {
+    let (mut from, mut to) = (Vec::new(), Vec::new());
+    let mut i = 1;
+    while i < t.len() {
+        let side = match t[i] {
+            "-from" => &mut from,
+            "-to" => &mut to,
+            _ => return None,
+        };
+        i += 1;
+        if matches!(t.get(i), Some(&"get_pins") | Some(&"get_cells") | Some(&"get_regs")) {
+            i += 1;
+        }
+        while let Some(&x) = t.get(i).filter(|x| !x.starts_with('-')) {
+            side.push(x.to_string());
+            i += 1;
+        }
+    }
+    Some((from, to))
+}
+
+/// `set_false_path -from [get_pins {a/b/Q}]`（`get_cells`・`get_regs` も）の対象。-from のほかのオプションがあれば None。
 fn from_only(t: &[&str]) -> Option<Vec<String>> {
-    if t.get(1) != Some(&"-from") || !matches!(t.get(2), Some(&"get_pins") | Some(&"get_cells")) || t.len() < 4 {
+    if t.get(1) != Some(&"-from") || !matches!(t.get(2), Some(&"get_pins") | Some(&"get_cells") | Some(&"get_regs")) || t.len() < 4 {
         return None;
     }
     let pins = &t[3..];
@@ -533,6 +588,23 @@ mod tests {
         assert_eq!(Multi { setup: 2, hold: 0, start: false }.shifts(10), (10, 10));
         assert_eq!(Multi { setup: 2, hold: 1, start: false }.shifts(10), (10, 0));
         assert!(super::parse("set_multicycle_path 2 -through [get_pins {a}]\n").is_err());
+        // 両側を FF で指定したもの
+        let src = "set_multicycle_path -from [get_regs {a/b*}] -to [get_regs {c/d*}] -setup -end 2\n\
+                   set_multicycle_path -from [get_regs {a/b*}] -to [get_regs {c/d*}] -hold -end 1\n\
+                   set_false_path -from [get_regs {x*}] -to [get_regs {y* z}]\n\
+                   set_false_path -from [get_regs {u/dly_* u/step*}]\n";
+        let s = super::parse(src).unwrap();
+        assert!(s.reg_multis().is_empty());
+        let r = s.reg_pairs();
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].0, r[0].1.to_vec(), r[0].2.to_vec()), (1, n(&["a/b*"]), n(&["c/d*"])));
+        assert_eq!(r[0].3, super::PathExc::Multi(Multi { setup: 2, hold: 1, start: false }));
+        assert_eq!((r[1].0, r[1].1.to_vec(), r[1].2.to_vec(), r[1].3), (3, n(&["x*"]), n(&["y*", "z"]), super::PathExc::False));
+        assert_eq!(super::false_path_froms(src), vec![(4, "u/dly_*".to_string()), (4, "u/step*".to_string())]);
+        use crate::graph::{parse_path_from, parse_path_to, path_to_attr};
+        let v = vec![(3, super::PathExc::False), (1, super::PathExc::Multi(Multi { setup: 2, hold: 1, start: false }))];
+        assert_eq!(parse_path_to(&path_to_attr(&v)), v);
+        assert_eq!(parse_path_from("1,3"), vec![1, 3]);
     }
 
     #[test]

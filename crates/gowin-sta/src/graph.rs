@@ -19,6 +19,50 @@ pub struct CellIn {
     /// この FF から出る経路・この FF で受ける経路の `set_multicycle_path`。
     pub mc_from: Option<Multi>,
     pub mc_to: Option<Multi>,
+    /// 両側を FF で指定した例外（`set_false_path`・`set_multicycle_path` の `-from` と `-to`）のうち、この FF が
+    /// `-from` に当たるものの番号（属性 [`PATH_FROM`]）。
+    pub path_from: Vec<u32>,
+    /// この FF が `-to` に当たるものの番号と中身（属性 [`PATH_TO`]）。
+    pub path_to: Vec<(u32, PathExc)>,
+}
+
+/// 両側を FF で指定した例外の中身。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathExc {
+    False,
+    Multi(Multi),
+}
+
+/// セルの属性: 両側を FF で指定した例外の `-from` の FF（値は番号を `,` でつないだもの）。
+pub const PATH_FROM: &str = "PATH_FROM";
+/// セルの属性: 両側を FF で指定した例外の `-to` の FF（値は `番号=F` か `番号=倍率`（[`Multi::to_attr`]）を `;` でつないだもの）。
+pub const PATH_TO: &str = "PATH_TO";
+
+/// 属性 [`PATH_FROM`] の値を読む。
+pub fn parse_path_from(s: &str) -> Vec<u32> {
+    s.split(',').filter_map(|x| x.trim().parse().ok()).collect()
+}
+
+/// 属性 [`PATH_TO`] の値を読む。
+pub fn parse_path_to(s: &str) -> Vec<(u32, PathExc)> {
+    s.split(';')
+        .filter_map(|x| {
+            let (e, v) = x.split_once('=')?;
+            let exc = if v.trim() == "F" { PathExc::False } else { PathExc::Multi(Multi::from_attr(v)?) };
+            Some((e.trim().parse().ok()?, exc))
+        })
+        .collect()
+}
+
+/// 属性 [`PATH_TO`] の値を書く。
+pub fn path_to_attr(v: &[(u32, PathExc)]) -> String {
+    v.iter()
+        .map(|(e, x)| match x {
+            PathExc::False => format!("{e}=F"),
+            PathExc::Multi(m) => format!("{e}={}", m.to_attr()),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// セルの属性: SDC の `set_false_path -from` の対象の FF（[`CellIn::no_launch`]）。
@@ -71,7 +115,8 @@ pub struct Pin {
 struct Launch {
     q: PinId,
     clk: PinId,
-    domain: usize,
+    /// 到着の枠（[`TimingGraph::slots`]。領域と、両側を FF で指定した例外の `-from` の組）。
+    slot: usize,
     delay: Delay,
     mc: Option<Multi>,
 }
@@ -84,6 +129,7 @@ struct Capture {
     setup: i64,
     hold: i64,
     mc: Option<Multi>,
+    path_to: Vec<(u32, PathExc)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -106,6 +152,10 @@ pub struct TimingGraph {
     launches: Vec<Launch>,
     captures: Vec<Capture>,
     pub domains: Vec<Domain>,
+    /// 到着の枠: (領域, 例外の `-from` の組の番号（[`TimingGraph::froms`]。0 は空）)。例外の FF から出る経路は、
+    /// ほかの経路と別に到着を持つ。
+    slots: Vec<(usize, usize)>,
+    froms: Vec<Vec<u32>>,
     topo: Vec<PinId>,
     /// 組み合わせループに含まれるなどで順序の決まらなかったピンの数。
     pub loop_pins: usize,
@@ -221,6 +271,8 @@ impl TimingGraph {
             launches: Vec::new(),
             captures: Vec::new(),
             domains: Vec::new(),
+            slots: Vec::new(),
+            froms: vec![Vec::new()],
             topo: Vec::new(),
             loop_pins: 0,
             report_paths: 0,
@@ -254,13 +306,27 @@ impl TimingGraph {
                 }
                 if let (Some(q), Some(clk)) = (pin(&g, q), pin(&g, clk)) {
                     let domain = g.domain(clk, *edge);
-                    g.launches.push(Launch { q, clk, domain, delay: *d, mc: c.mc_from });
+                    let tag = match g.froms.iter().position(|x| *x == c.path_from) {
+                        Some(t) => t,
+                        None => {
+                            g.froms.push(c.path_from.clone());
+                            g.froms.len() - 1
+                        }
+                    };
+                    let slot = match g.slots.iter().position(|x| *x == (domain, tag)) {
+                        Some(k) => k,
+                        None => {
+                            g.slots.push((domain, tag));
+                            g.slots.len() - 1
+                        }
+                    };
+                    g.launches.push(Launch { q, clk, slot, delay: *d, mc: c.mc_from });
                 }
             }
             for (p, clk, edge, setup, hold) in &t.setup_hold {
                 if let (Some(pin), Some(clk)) = (pin(&g, p), pin(&g, clk)) {
                     let domain = g.domain(clk, *edge);
-                    g.captures.push(Capture { pin, clk, domain, setup: *setup, hold: *hold, mc: c.mc_to });
+                    g.captures.push(Capture { pin, clk, domain, setup: *setup, hold: *hold, mc: c.mc_to, path_to: c.path_to.clone() });
                 }
             }
         }
@@ -359,7 +425,10 @@ impl TimingGraph {
         };
         let np = self.pins.len();
         let at = |p: PinId, d: usize| p * nd + d;
-        let mut arr: Vec<Option<Arr>> = vec![None; np * nd];
+        // 到着は枠（領域と、両側を FF で指定した例外の -from の組）ごと
+        let ns = self.slots.len();
+        let ats = |p: PinId, s: usize| p * ns + s;
+        let mut arr: Vec<Option<Arr>> = vec![None; np * ns];
         let mut launch_of: HashMap<(PinId, usize), i64> = HashMap::new();
         fn relax(slot: &mut Option<Arr>, max: i64, min: i64, prev: Option<PinId>, n: i64) {
             match slot {
@@ -376,43 +445,69 @@ impl TimingGraph {
         }
         for l in &self.launches {
             let lat = route[l.clk].max;
-            launch_of.insert((l.q, l.domain), lat);
+            launch_of.insert((l.q, l.slot), lat);
             // FF から出る経路の倍率は、送り出しを早めて表す（受け側の周期は分からないので、送り側の周期で）
-            let (ss, sh) = shifts(l.mc, l.domain, l.domain);
-            relax(&mut arr[at(l.q, l.domain)], lat + l.delay.max - ss, lat + l.delay.min - sh, None, l.mc.map_or(1, |m| m.setup));
+            let ld = self.slots[l.slot].0;
+            let (ss, sh) = shifts(l.mc, ld, ld);
+            relax(&mut arr[ats(l.q, l.slot)], lat + l.delay.max - ss, lat + l.delay.min - sh, None, l.mc.map_or(1, |m| m.setup));
         }
         for &p in &self.topo {
-            for d in 0..nd {
-                let Some(a) = arr[at(p, d)] else { continue };
+            for d in 0..ns {
+                let Some(a) = arr[ats(p, d)] else { continue };
                 if self.pins[p].out {
                     for &s in &self.sinks[self.pins[p].net] {
-                        relax(&mut arr[at(s, d)], a.max + route[s].max, a.min + route[s].min, Some(p), a.n);
+                        relax(&mut arr[ats(s, d)], a.max + route[s].max, a.min + route[s].min, Some(p), a.n);
                     }
                 } else {
                     for &(s, dl) in &self.comb[p] {
-                        relax(&mut arr[at(s, d)], a.max + dl.max, a.min + dl.min, Some(p), a.n);
+                        relax(&mut arr[ats(s, d)], a.max + dl.max, a.min + dl.min, Some(p), a.n);
                     }
                 }
             }
         }
 
         // 領域の組ごとに最悪の終点
-        let mut worst: HashMap<(usize, usize), (i64, usize, i64, usize)> = HashMap::new(); // (遅延, capture, hold, 終点数)
+        let mut worst: HashMap<(usize, usize), (i64, usize, i64, usize, usize)> = HashMap::new(); // (遅延, capture, hold, 終点数, 枠)
         let mut endpoints = Vec::new();
-        let mut cand: Vec<(i64, usize, usize)> = Vec::new(); // (余裕, capture, 送り側の領域)
+        let mut cand: Vec<(i64, usize, usize)> = Vec::new(); // (余裕, capture, 送り側の枠)
         // 制約のあるクロックがあれば、遅い経路には制約のないクロックの経路を入れない（余裕が「0 − 遅延」になり、
         // 制約のある経路より上に並んで隠してしまう）
         let any_period = self.domains.iter().any(|d| period(d.net).is_some());
         let mut ep_slack: HashMap<(usize, PinId), i64> = HashMap::new(); // (クロック, 終点) → 最悪の余裕
         // クロックをまたぐ検査: (送り側, 受け側) → (最小の余裕, capture, ホールドの余裕の最小)、(送り側, 受け側, 終点) → 最悪の余裕
-        let mut xworst: HashMap<(usize, usize), (i64, usize, i64)> = HashMap::new();
+        let mut xworst: HashMap<(usize, usize), (i64, usize, i64, usize)> = HashMap::new();
         let mut xep: HashMap<(usize, usize, PinId), i64> = HashMap::new();
         for (ci, c) in self.captures.iter().enumerate() {
             let lat = route[c.clk].max;
-            for d in 0..nd {
-                let Some(a) = arr[at(c.pin, d)] else { continue };
-                endpoints.push(Endpoint { pin: c.pin, from: self.domains[d], to: self.domains[c.domain], arrival: a.max });
-                let cm = c.mc.or(mcm[d * nd + c.domain]);
+            // 終点の数は領域ごとに 1 回（同じ領域の枠が別でも）
+            let mut counted: Vec<usize> = Vec::new();
+            for s in 0..ns {
+                let (d, tag) = self.slots[s];
+                let Some(a) = arr[ats(c.pin, s)] else { continue };
+                // 両側を FF で指定した例外（後の行が勝つ。set_false_path は倍率より強い）
+                let mut exc = None;
+                if tag != 0 {
+                    let hits = c.path_to.iter().filter(|(e, _)| self.froms[tag].contains(e));
+                    for (e, x) in hits {
+                        exc = match (exc, x) {
+                            (Some((_, PathExc::False)), _) => exc,
+                            (_, PathExc::False) => Some((*e, *x)),
+                            (Some((e0, _)), _) if e0 > *e => exc,
+                            _ => Some((*e, *x)),
+                        };
+                    }
+                }
+                let pair_mc = match exc {
+                    Some((_, PathExc::False)) => continue,
+                    Some((_, PathExc::Multi(m))) => Some(m),
+                    None => None,
+                };
+                let first = !counted.contains(&d);
+                if first {
+                    counted.push(d);
+                    endpoints.push(Endpoint { pin: c.pin, from: self.domains[d], to: self.domains[c.domain], arrival: a.max });
+                }
+                let cm = pair_mc.or(c.mc).or(mcm[d * nd + c.domain]);
                 let (ss, sh) = shifts(cm, d, c.domain);
                 let need = a.max + c.setup - lat - ss;
                 // 最小周期（最大周波数）は、倍率の周期の分を足し戻して倍率の和で割る（周期が t なら、ずれは (倍率 − 1) × t）
@@ -426,16 +521,17 @@ impl TimingGraph {
                 if let Some(r) = relm[d * nd + c.domain] {
                     let slack = r.setup - (need + r.shift);
                     let hold = a.min + r.shift - c.hold - lat - r.hold - sh;
-                    let e = xworst.entry((d, c.domain)).or_insert((i64::MAX, ci, i64::MAX));
+                    let e = xworst.entry((d, c.domain)).or_insert((i64::MAX, ci, i64::MAX, s));
                     if slack < e.0 {
                         e.0 = slack;
                         e.1 = ci;
+                        e.3 = s;
                     }
                     e.2 = e.2.min(hold);
                     let e = xep.entry((d, c.domain, c.pin)).or_insert(i64::MAX);
                     *e = (*e).min(slack);
                     if self.report_paths > 0 {
-                        cand.push((slack, ci, d));
+                        cand.push((slack, ci, s));
                     }
                 }
                 if dl.net == dc.net
@@ -447,15 +543,16 @@ impl TimingGraph {
                 }
                 if self.report_paths > 0 && dl.net == dc.net && (!any_period || period(dl.net).is_some()) {
                     let eff = if dl.edge == dc.edge { need } else { need * 2 };
-                    cand.push((period(dl.net).unwrap_or(0) - eff, ci, d));
+                    cand.push((period(dl.net).unwrap_or(0) - eff, ci, s));
                 }
-                let e = worst.entry((d, c.domain)).or_insert((i64::MIN, ci, i64::MAX, 0));
+                let e = worst.entry((d, c.domain)).or_insert((i64::MIN, ci, i64::MAX, 0, s));
                 if need_p > e.0 {
                     e.0 = need_p;
                     e.1 = ci;
+                    e.4 = s;
                 }
                 e.2 = e.2.min(hold);
-                e.3 += 1;
+                e.3 += first as usize;
             }
         }
 
@@ -463,13 +560,13 @@ impl TimingGraph {
             let mut pins = Vec::new();
             let mut p = Some(cap.pin);
             while let Some(q) = p {
-                let a = arr[at(q, launch)].unwrap();
+                let a = arr[ats(q, launch)].unwrap();
                 pins.push((q, a.max));
                 p = a.prev;
             }
             pins.reverse();
             Path {
-                from: self.domains[launch],
+                from: self.domains[self.slots[launch].0],
                 to: self.domains[cap.domain],
                 launch_latency: launch_of.get(&(pins[0].0, launch)).copied().unwrap_or(0),
                 capture_latency: route[cap.clk].max,
@@ -482,13 +579,13 @@ impl TimingGraph {
         let mut clocks: Vec<ClockReport> = Vec::new();
         let mut cross = Vec::new();
         for (l, c) in keys {
-            let (need, ci, hold, n) = worst[&(l, c)];
+            let (need, ci, hold, n, ls) = worst[&(l, c)];
             let (dl, dc) = (self.domains[l], self.domains[c]);
             if dl.net != dc.net {
-                let check = relm[l * nd + c].zip(xworst.get(&(l, c))).map(|(rel, &(slack, ci, hold_slack))| {
+                let check = relm[l * nd + c].zip(xworst.get(&(l, c))).map(|(rel, &(slack, ci, hold_slack, xs))| {
                     let fails = xep.iter().filter(|(k, v)| k.0 == l && k.1 == c && **v < 0).map(|(_, v)| *v);
                     let (failing, tns) = fails.fold((0, 0), |(n, s), v| (n + 1, s + v));
-                    CrossCheck { rel, slack, hold_slack, failing, tns, path: trace(l, &self.captures[ci]) }
+                    CrossCheck { rel, slack, hold_slack, failing, tns, path: trace(xs, &self.captures[ci]) }
                 });
                 cross.push(CrossReport { from: dl, to: dc, max_delay: need, endpoints: n, check });
                 continue;
@@ -501,7 +598,7 @@ impl TimingGraph {
                 min_period,
                 fmax_mhz: 1e6 / min_period.max(1) as f64,
                 period: period(dl.net),
-                path: trace(l, &self.captures[ci]),
+                path: trace(ls, &self.captures[ci]),
                 hold_slack: hold,
                 endpoints: n,
                 failing: 0,
@@ -557,8 +654,9 @@ impl TimingGraph {
         }
         let mut crit = vec![0f32; np];
         for (p, cr) in crit.iter_mut().enumerate() {
-            for l in 0..nd {
-                let Some(a) = arr[at(p, l)] else { continue };
+            for s in 0..ns {
+                let l = self.slots[s].0;
+                let Some(a) = arr[ats(p, s)] else { continue };
                 for c in 0..nd {
                     let r = req[at(p, c)];
                     let (dl, dc) = (self.domains[l], self.domains[c]);

@@ -421,7 +421,9 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
         let no_launch = !c["attributes"][crate::graph::FALSE_PATH_FROM].is_null();
         let mc = |k: &str| c["attributes"][k].as_str().and_then(crate::graph::Multi::from_attr);
         let (mc_from, mc_to) = (mc(crate::graph::MULTICYCLE_FROM), mc(crate::graph::MULTICYCLE_TO));
-        cells.push(CellIn { name: cname.clone(), typ, ports, no_launch, mc_from, mc_to });
+        let path_from = c["attributes"][crate::graph::PATH_FROM].as_str().map(crate::graph::parse_path_from).unwrap_or_default();
+        let path_to = c["attributes"][crate::graph::PATH_TO].as_str().map(crate::graph::parse_path_to).unwrap_or_default();
+        cells.push(CellIn { name: cname.clone(), typ, ports, no_launch, mc_from, mc_to, path_from, path_to });
     }
     let graph = TimingGraph::build(&cells, net_names.len(), dm);
     for (o, ci, a, b) in lut_pins {
