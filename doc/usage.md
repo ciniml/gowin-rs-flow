@@ -113,8 +113,16 @@ flip-flops with both an asynchronous set and an asynchronous reset, asynchronous
 - **Other SDC**: `set_false_path -from [get_pins {…/Q}]` (or `get_cells`) removes the paths that start
   at the matching flip-flops from STA and from timing-driven placement and routing. The pattern uses Gowin EDA's names
   (`/` between levels, `*` allowed, an `_s<n>` suffix on a register name, `/Q` at the end); it is matched against all
-  net names of the synthesized netlist. `report_*` commands are skipped. Other commands (`set_multicycle_path`,
-  `set_false_path` with `-to [get_pins …]` or `-through`, and so on) produce a warning and are ignored.
+  net names of the synthesized netlist. `report_*` commands are skipped. Other commands (`set_false_path` with
+  `-to [get_pins …]` or `-through`, `set_max_delay`, and so on) produce a warning and are ignored.
+- **`set_multicycle_path`** (`-setup`, `-hold`, `-start`, `-end`) applies to a pair of clocks (`-from` and/or
+  `-to` with `[get_clocks …]`, or neither for all paths), or to the flip-flops on one side (`-from` or `-to` with
+  `[get_pins …]`, `[get_cells …]`, `[get_regs …]` or a bare name, matched as for `set_false_path`; the other side
+  left out). As in standard SDC, `-setup N` checks setup N − 1 periods of the capture clock later (of the launch
+  clock with `-start`) and moves the hold check along with it, so it is usually paired with `-hold N−1`. With `-from`
+  on flip-flops, the period is that of the launching clock. The reported maximum frequency divides the path delay by
+  the multiplier. `-through` and commands naming flip-flops on both sides are not supported. Placement does not read
+  multicycle constraints.
 
 The clock constraints also steer synthesis. When every clock has enough slack, synthesis favors area;
 otherwise it favors speed (see `--area` and `--speed` below).
@@ -254,4 +262,4 @@ multiplexers faster (up to 1.7 times), because their wires get longer in placeme
 
 - GW5A-25A PLLA clock input: when CLKIN comes straight from a pin that is a dedicated PLL input (pin functions `xPLLn_T_INm` and `LPLL1_C_IN1`, plus IOB12A, the true side of that pair), a PLLA without `INS_LOC` is placed at that PLL and takes the dedicated input, as the vendor tools do. The table was measured with vendor builds, one per pin. Otherwise the clock goes through the global network. Other PLLAs without `INS_LOC` take the free PLLs in the middle columns (top, then bottom) before the corner ones: on the Primer 25K DisplayPort design, the serial-clock PLL worked at R1C46 but lost the link at R1C1 and R1C92.
 - Families: GW1N-9C, GW2A-18/18C and GW1NS-4, and no PLLVR (GW1NS-4). GW5A-25A: `build` for LUTs, FFs, ALUs, IO, BSRAM, PLLA, OSCA, IO logic and CLKDIV, and DSP blocks (instantiated, or inferred from `*` only), with FFs next to pads put into the IO blocks as on the other families (GW5A has no GW_JTAG), and STA does not time the IO logic or DSP (no data in the DB); `pack` also takes a netlist routed by nextpnr. Its input-only banks get the BANK_VCCIO of their IO standard as on the other families, where gowin_pack uses 1.2 V. GW5AT-60B: `build` for LUTs, FFs, ALUs, IO, BSRAM, SSRAM, PLLA, OSCA and DSP blocks (as on GW5A-25A; Apicula's database lists no DSP tile type for it, so the tiles with DSP BELs are used) and FFs in the IO blocks; CLKDIV, CLKDIV2 and IO logic that needs HCLK, from this tool's own HCLK data (Apicula's database has none for it), with the fast clock from a GCLK pin on the same side, from a GCLK pin on another side through the bridges between HCLKs (two one-way chains, HCLK 0 → 3 → 4 → 1 → 2 and 2 → 1 → 4 → 3 → 0), or from a PLL or the fabric through the global network or general routing into the HCLK entry (L2HCLK) (pins J16, L6 and M17 take plain IO only: Apicula's database has no IO logic pins for them); the SerDes quad (`GTR12_QUADA`, `GTR12_UPARA`) and `GW_JTAG` from this tool's own data, untested on hardware; the input-only banks are handled as on GW5A-25A.
-- SDC: `create_clock`, `create_generated_clock`, `set_clock_groups` and part of `set_false_path`; no `set_multicycle_path`, `set_max_delay`, input or output delays. Timing-driven placement and routing also work on paths between related clocks (their criticality is the needed time over the edge interval).
+- SDC: `create_clock`, `create_generated_clock`, `set_clock_groups`, part of `set_false_path` and of `set_multicycle_path`; no `set_max_delay`, input or output delays. Timing-driven placement and routing also work on paths between related clocks (their criticality is the needed time over the edge interval).

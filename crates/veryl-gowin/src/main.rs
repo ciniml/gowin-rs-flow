@@ -326,44 +326,101 @@ fn tag_false_paths(mapped: &mut serde_json::Value, froms: &[(String, usize, Stri
     if froms.is_empty() {
         return;
     }
-    let Some(m) = mapped["modules"].as_object_mut().and_then(|ms| ms.values_mut().find(|m| m["attributes"]["top"].is_string())) else {
-        return;
-    };
-    let names: Vec<(String, Vec<i64>)> = m["netnames"]
-        .as_object()
-        .map(|o| o.iter().map(|(k, v)| (k.clone(), v["bits"].as_array().map(|a| a.iter().filter_map(|b| b.as_i64()).collect()).unwrap_or_default())).collect())
-        .unwrap_or_default();
+    let names = net_bits(mapped);
     let mut bits = std::collections::HashSet::new();
     for (file, ln, pat) in froms {
-        let mut found = std::collections::HashSet::new();
-        for (p, bit) in gowin_sta::sdc::vendor_name_patterns(pat) {
-            for (_, bs) in names.iter().filter(|(n, _)| gowin_sta::sdc::glob_match(&p, n)) {
-                match bit {
-                    Some(k) => found.extend(bs.get(k).copied()),
-                    None => found.extend(bs.iter().copied()),
-                }
-            }
-            if !found.is_empty() {
-                break;
-            }
-        }
+        let found = pattern_bits(&names, pat);
         if found.is_empty() {
             eprintln!("警告: {file} {ln} 行目: set_false_path -from の {pat} に合うネットがない");
         }
         bits.extend(found);
     }
+    let n = tag_ffs(mapped, &bits, gowin_sta::graph::FALSE_PATH_FROM, "1");
+    eprintln!("タイミング: set_false_path -from の FF {n} 個から出る経路を見ない");
+}
+
+/// 合成したネットリストで、FF で指定した `set_multicycle_path` の対象の FF に属性 MULTICYCLE_FROM・MULTICYCLE_TO を付ける。
+fn tag_multicycles(mapped: &mut serde_json::Value, sdc: &gowin_sta::sdc::Sdc) {
+    let ms = sdc.reg_multis();
+    if ms.is_empty() {
+        return;
+    }
+    let names = net_bits(mapped);
+    for (ln, from, pats, m) in ms {
+        let mut bits = std::collections::HashSet::new();
+        for pat in pats {
+            bits.extend(pattern_bits(&names, pat));
+        }
+        let key = if from { gowin_sta::graph::MULTICYCLE_FROM } else { gowin_sta::graph::MULTICYCLE_TO };
+        let n = tag_ffs(mapped, &bits, key, &m.to_attr());
+        if n == 0 {
+            eprintln!("警告: SDC {ln} 行目: set_multicycle_path の {} に合う FF がない", pats.join(" "));
+        } else {
+            eprintln!(
+                "タイミング: set_multicycle_path（SDC {ln} 行目）: FF {n} 個{}経路の倍率をセットアップ {}・ホールド {} にする",
+                if from { "から出る" } else { "で受ける" },
+                m.setup,
+                m.hold
+            );
+        }
+    }
+}
+
+/// トップのモジュールのネットの名前と、そのビット。
+fn net_bits(mapped: &serde_json::Value) -> Vec<(String, Vec<i64>)> {
+    let Some(m) = mapped["modules"].as_object().and_then(|ms| ms.values().find(|m| m["attributes"]["top"].is_string())) else {
+        return Vec::new();
+    };
+    m["netnames"]
+        .as_object()
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v["bits"].as_array().map(|a| a.iter().filter_map(|b| b.as_i64()).collect()).unwrap_or_default())).collect())
+        .unwrap_or_default()
+}
+
+/// 公式ツールの名前のパターンに合うネットのビット（[`gowin_sta::sdc::vendor_name_patterns`] の候補を順に試す）。
+fn pattern_bits(names: &[(String, Vec<i64>)], pat: &str) -> std::collections::HashSet<i64> {
+    let mut found = std::collections::HashSet::new();
+    for (p, bit) in gowin_sta::sdc::vendor_name_patterns(pat) {
+        for (_, bs) in names.iter().filter(|(n, _)| gowin_sta::sdc::glob_match(&p, n)) {
+            match bit {
+                Some(k) => found.extend(bs.get(k).copied()),
+                None => found.extend(bs.iter().copied()),
+            }
+        }
+        // 配置配線のあとのネットリスト（nextpnr の形）は、複数ビットのネットを `x[3]` のように 1 ビットずつの名前にする
+        if found.is_empty() {
+            let each = match bit {
+                Some(k) => format!("{p}[{k}]"),
+                None => format!("{p}[*]"),
+            };
+            for (_, bs) in names.iter().filter(|(n, _)| gowin_sta::sdc::glob_match(&each, n)) {
+                found.extend(bs.iter().copied());
+            }
+        }
+        if !found.is_empty() {
+            break;
+        }
+    }
+    found
+}
+
+/// Q が `bits` のどれかの FF に属性 `key` = `val` を付ける。付けた数を返す。
+fn tag_ffs(mapped: &mut serde_json::Value, bits: &std::collections::HashSet<i64>, key: &str, val: &str) -> usize {
+    let Some(m) = mapped["modules"].as_object_mut().and_then(|ms| ms.values_mut().find(|m| m["attributes"]["top"].is_string())) else {
+        return 0;
+    };
     let mut n = 0;
     if let Some(cells) = m["cells"].as_object_mut() {
         for c in cells.values_mut() {
             let is_ff = c["type"].as_str().is_some_and(|t| t.starts_with("DFF"));
             let q = c["connections"]["Q"][0].as_i64();
             if is_ff && q.is_some_and(|q| bits.contains(&q)) {
-                c["attributes"][gowin_sta::graph::FALSE_PATH_FROM] = serde_json::json!("1");
+                c["attributes"][key] = serde_json::json!(val);
                 n += 1;
             }
         }
     }
-    eprintln!("タイミング: set_false_path -from の FF {n} 個から出る経路を見ない");
+    n
 }
 
 /// プロジェクトを WIR に下ろす。`sv` を渡すか、Veryl.toml がなく gowin.toml があれば SV のプロジェクトとして
@@ -1035,13 +1092,20 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Pnr { netlist, output, cst, device, family, top, seed, gpio_pins, sdc, tries, route, gpu } => {
-            let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
+            let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
             let mut model = PnrModel::load(&family, &device)?;
             model.gpio_pins = gpio_pins;
             model.route_best = route;
             model.gpu = gpu;
             let sdc = match sdc {
-                Some(f) => gowin_sta::sdc::parse(&std::fs::read_to_string(f)?)?,
+                Some(f) => {
+                    let src = std::fs::read_to_string(f)?;
+                    let froms: Vec<_> = gowin_sta::sdc::false_path_froms(&src).into_iter().map(|(ln, p)| ("SDC".to_string(), ln, p)).collect();
+                    tag_false_paths(&mut json, &froms);
+                    let sdc = gowin_sta::sdc::parse(&src)?;
+                    tag_multicycles(&mut json, &sdc);
+                    sdc
+                }
                 None => Default::default(),
             };
             if tries > 1 {
@@ -1108,7 +1172,9 @@ fn main() -> Result<()> {
                 let mapped_s = wir::yosys_json::to_string(d);
                 let mut mapped: serde_json::Value = serde_json::from_str(&mapped_s)?;
                 tag_false_paths(&mut mapped, &froms);
-                std::fs::write(out_dir.join("mapped.json"), if froms.is_empty() { mapped_s } else { serde_json::to_string(&mapped)? })?;
+                tag_multicycles(&mut mapped, &sdc);
+                let tagged = !froms.is_empty() || !sdc.reg_multis().is_empty();
+                std::fs::write(out_dir.join("mapped.json"), if tagged { serde_json::to_string(&mapped)? } else { mapped_s })?;
                 Ok(mapped)
             };
             let place = |d: &wir::Design, tries: usize, fast: bool| -> Result<_> {
@@ -1254,11 +1320,18 @@ fn main() -> Result<()> {
             );
         }
         Cmd::Sta { netlist, device, family, speed, sdc, endpoints, nextpnr_bsram_timing } => {
-            let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
+            let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
             let db = gowin_chipdb::ChipDb::load(&gowin_chipdb::find_apycula_dir()?, &family)?;
             let arch = gowin_chipdb::arch::Arch::build(&db.dev);
             let sdc = match sdc {
-                Some(f) => gowin_sta::sdc::parse(&std::fs::read_to_string(f)?)?,
+                Some(f) => {
+                    let src = std::fs::read_to_string(f)?;
+                    let froms: Vec<_> = gowin_sta::sdc::false_path_froms(&src).into_iter().map(|(ln, p)| ("SDC".to_string(), ln, p)).collect();
+                    tag_false_paths(&mut json, &froms);
+                    let sdc = gowin_sta::sdc::parse(&src)?;
+                    tag_multicycles(&mut json, &sdc);
+                    sdc
+                }
                 None => Default::default(),
             };
             let speed = speed.map_or_else(|| gowin_sta::delay::speed_of(&db.dev, &device), Ok)?;

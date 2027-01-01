@@ -343,6 +343,7 @@ pub fn timing_report(
     let mut json = wir::yosys_json::to_json(d);
     // set_false_path -from の FF から出る経路は見ない（配置配線のあとの STA と同じ）
     crate::tag_false_paths(&mut json, false_from);
+    crate::tag_multicycles(&mut json, clocks);
     let mut t = gowin_sta::pnr::load(arch, dm, &json, &|c, p| gowin_route::bel_pin(c, p))?;
     let g = &t.graph;
     let clk_nets: std::collections::HashSet<usize> = g.domains.iter().map(|x| x.net).collect();

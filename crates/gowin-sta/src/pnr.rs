@@ -419,7 +419,9 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
             }
         });
         let no_launch = !c["attributes"][crate::graph::FALSE_PATH_FROM].is_null();
-        cells.push(CellIn { name: cname.clone(), typ, ports, no_launch });
+        let mc = |k: &str| c["attributes"][k].as_str().and_then(crate::graph::Multi::from_attr);
+        let (mc_from, mc_to) = (mc(crate::graph::MULTICYCLE_FROM), mc(crate::graph::MULTICYCLE_TO));
+        cells.push(CellIn { name: cname.clone(), typ, ports, no_launch, mc_from, mc_to });
     }
     let graph = TimingGraph::build(&cells, net_names.len(), dm);
     for (o, ci, a, b) in lut_pins {
@@ -466,7 +468,8 @@ impl PnrTiming {
         let sdcd = self.sdc_derived(clocks);
         let period = |n: usize| self.period_with(clocks, &sdcd, n, 0);
         let rel = |a: Domain, b: Domain| self.relation(clocks, &sdcd, a, b);
-        let mut a = self.graph.analyze(&self.route, &period, &rel);
+        let mc = |a: Domain, b: Domain| clocks.clock_multi(&self.clock_names(clocks, a.net), &self.clock_names(clocks, b.net));
+        let mut a = self.graph.analyze(&self.route, &period, &rel, &mc);
         a.iologic = self.iologic_spread(clocks);
         a
     }

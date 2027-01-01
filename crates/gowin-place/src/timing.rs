@@ -28,6 +28,8 @@ pub fn build_graph(d: &Design, dm: &DelayModel) -> (TimingGraph, Vec<CellId>) {
             typ,
             ports: c.ports.iter().filter_map(|p| Some((gowin_sta::delay::timing_port(&c.typ, &p.name), p.dir == Dir::Out, p.net?))).collect(),
             no_launch: c.attrs.contains_key(gowin_sta::graph::FALSE_PATH_FROM),
+            mc_from: c.attrs.get(gowin_sta::graph::MULTICYCLE_FROM).and_then(|v| v.as_str()).and_then(gowin_sta::graph::Multi::from_attr),
+            mc_to: c.attrs.get(gowin_sta::graph::MULTICYCLE_TO).and_then(|v| v.as_str()).and_then(gowin_sta::graph::Multi::from_attr),
         });
         ids.push(i);
     }

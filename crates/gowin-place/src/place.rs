@@ -799,7 +799,7 @@ impl Placer<'_> {
             let (na, nb) = (&d.nets[a.net].name, &d.nets[b.net].name);
             opts.cross.iter().find(|x| x.1 == a.edge && x.3 == b.edge && &x.0 == na && &x.2 == nb).map(|x| x.4)
         };
-        let a = g.analyze(&route, &|_| None, &rel);
+        let a = g.analyze(&route, &|_| None, &rel, &|_, _| None);
         let mut tc = 0.0;
         for (c, w) in self.conns.iter().zip(&mut self.wires) {
             w.crit = (a.crit[c.pin] as f64).powf(exp);

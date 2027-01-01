@@ -16,10 +16,48 @@ pub struct CellIn {
     pub ports: Vec<(String, bool, usize)>,
     /// この FF から出る経路を見ない（SDC の `set_false_path -from`）。
     pub no_launch: bool,
+    /// この FF から出る経路・この FF で受ける経路の `set_multicycle_path`。
+    pub mc_from: Option<Multi>,
+    pub mc_to: Option<Multi>,
 }
 
 /// セルの属性: SDC の `set_false_path -from` の対象の FF（[`CellIn::no_launch`]）。
 pub const FALSE_PATH_FROM: &str = "FALSE_PATH_FROM";
+/// セルの属性: `set_multicycle_path -from`・`-to` の対象の FF（値は [`Multi::to_attr`]）。
+pub const MULTICYCLE_FROM: &str = "MULTICYCLE_FROM";
+pub const MULTICYCLE_TO: &str = "MULTICYCLE_TO";
+
+/// `set_multicycle_path` の倍率。セットアップは端を (setup − 1) 周期あと、ホールドは (setup − 1 − hold) 周期あとの端で
+/// 検査する（SDC の決まり。`-setup N` だけならホールドも N − 1 周期ずれるので、普通は `-hold N−1` と組にする）。
+/// 周期は受け側のクロックのもの（`-start` なら送り側）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Multi {
+    pub setup: i64,
+    pub hold: i64,
+    pub start: bool,
+}
+
+impl Default for Multi {
+    fn default() -> Self {
+        Multi { setup: 1, hold: 0, start: false }
+    }
+}
+
+impl Multi {
+    /// 周期 `t` のときの、セットアップとホールドの端のずれ（ps）。
+    pub fn shifts(&self, t: i64) -> (i64, i64) {
+        ((self.setup - 1) * t, (self.setup - 1 - self.hold) * t)
+    }
+
+    pub fn to_attr(&self) -> String {
+        format!("{},{},{}", self.setup, self.hold, self.start as u8)
+    }
+
+    pub fn from_attr(s: &str) -> Option<Multi> {
+        let mut it = s.split(',').map(|x| x.trim().parse::<i64>().ok());
+        Some(Multi { setup: it.next()??, hold: it.next()??, start: it.next()?? != 0 })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Pin {
@@ -35,6 +73,7 @@ struct Launch {
     clk: PinId,
     domain: usize,
     delay: Delay,
+    mc: Option<Multi>,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +83,7 @@ struct Capture {
     domain: usize,
     setup: i64,
     hold: i64,
+    mc: Option<Multi>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,6 +118,8 @@ struct Arr {
     max: i64,
     min: i64,
     prev: Option<PinId>,
+    /// 最も遅い経路の送り側の FF の、セットアップの倍率（`set_multicycle_path -from`。ないなら 1）。
+    n: i64,
 }
 
 /// クロックごとの結果。
@@ -212,13 +254,13 @@ impl TimingGraph {
                 }
                 if let (Some(q), Some(clk)) = (pin(&g, q), pin(&g, clk)) {
                     let domain = g.domain(clk, *edge);
-                    g.launches.push(Launch { q, clk, domain, delay: *d });
+                    g.launches.push(Launch { q, clk, domain, delay: *d, mc: c.mc_from });
                 }
             }
             for (p, clk, edge, setup, hold) in &t.setup_hold {
                 if let (Some(pin), Some(clk)) = (pin(&g, p), pin(&g, clk)) {
                     let domain = g.domain(clk, *edge);
-                    g.captures.push(Capture { pin, clk, domain, setup: *setup, hold: *hold });
+                    g.captures.push(Capture { pin, clk, domain, setup: *setup, hold: *hold, mc: c.mc_to });
                 }
             }
         }
@@ -290,27 +332,43 @@ impl TimingGraph {
 
     /// `route[pin]` = そのシンクまでの配線遅延、`period(net)` = クロックの制約（ps）。
     /// `rel(送り側, 受け側)` = 関係のあるクロックの領域の組の端の関係（別のネットの組だけ聞く。None なら検査しない）。
-    pub fn analyze(&self, route: &[Delay], period: &dyn Fn(usize) -> Option<i64>, rel: &dyn Fn(Domain, Domain) -> Option<Rel>) -> Analysis {
+    /// `mc`: クロックの組の `set_multicycle_path`（FF ごとのものは [`CellIn::mc_from`]・[`CellIn::mc_to`]）。
+    pub fn analyze(
+        &self,
+        route: &[Delay],
+        period: &dyn Fn(usize) -> Option<i64>,
+        rel: &dyn Fn(Domain, Domain) -> Option<Rel>,
+        mc: &dyn Fn(Domain, Domain) -> Option<Multi>,
+    ) -> Analysis {
         let nd = self.domains.len();
         let mut relm: Vec<Option<Rel>> = vec![None; nd * nd];
+        let mut mcm: Vec<Option<Multi>> = vec![None; nd * nd];
         for l in 0..nd {
             for c in 0..nd {
                 if self.domains[l].net != self.domains[c].net {
                     relm[l * nd + c] = rel(self.domains[l], self.domains[c]);
                 }
+                mcm[l * nd + c] = mc(self.domains[l], self.domains[c]);
             }
         }
+        // 倍率のずれ（ps）。周期が分からなければずらさない
+        let shifts = |m: Option<Multi>, l: usize, c: usize| -> (i64, i64) {
+            let Some(m) = m else { return (0, 0) };
+            let d = if m.start { self.domains[l] } else { self.domains[c] };
+            period(d.net).map_or((0, 0), |t| m.shifts(t))
+        };
         let np = self.pins.len();
         let at = |p: PinId, d: usize| p * nd + d;
         let mut arr: Vec<Option<Arr>> = vec![None; np * nd];
         let mut launch_of: HashMap<(PinId, usize), i64> = HashMap::new();
-        fn relax(slot: &mut Option<Arr>, max: i64, min: i64, prev: Option<PinId>) {
+        fn relax(slot: &mut Option<Arr>, max: i64, min: i64, prev: Option<PinId>, n: i64) {
             match slot {
-                None => *slot = Some(Arr { max, min, prev }),
+                None => *slot = Some(Arr { max, min, prev, n }),
                 Some(a) => {
                     if max > a.max {
                         a.max = max;
                         a.prev = prev;
+                        a.n = n;
                     }
                     a.min = a.min.min(min);
                 }
@@ -319,18 +377,20 @@ impl TimingGraph {
         for l in &self.launches {
             let lat = route[l.clk].max;
             launch_of.insert((l.q, l.domain), lat);
-            relax(&mut arr[at(l.q, l.domain)], lat + l.delay.max, lat + l.delay.min, None);
+            // FF から出る経路の倍率は、送り出しを早めて表す（受け側の周期は分からないので、送り側の周期で）
+            let (ss, sh) = shifts(l.mc, l.domain, l.domain);
+            relax(&mut arr[at(l.q, l.domain)], lat + l.delay.max - ss, lat + l.delay.min - sh, None, l.mc.map_or(1, |m| m.setup));
         }
         for &p in &self.topo {
             for d in 0..nd {
                 let Some(a) = arr[at(p, d)] else { continue };
                 if self.pins[p].out {
                     for &s in &self.sinks[self.pins[p].net] {
-                        relax(&mut arr[at(s, d)], a.max + route[s].max, a.min + route[s].min, Some(p));
+                        relax(&mut arr[at(s, d)], a.max + route[s].max, a.min + route[s].min, Some(p), a.n);
                     }
                 } else {
                     for &(s, dl) in &self.comb[p] {
-                        relax(&mut arr[at(s, d)], a.max + dl.max, a.min + dl.min, Some(p));
+                        relax(&mut arr[at(s, d)], a.max + dl.max, a.min + dl.min, Some(p), a.n);
                     }
                 }
             }
@@ -352,12 +412,20 @@ impl TimingGraph {
             for d in 0..nd {
                 let Some(a) = arr[at(c.pin, d)] else { continue };
                 endpoints.push(Endpoint { pin: c.pin, from: self.domains[d], to: self.domains[c.domain], arrival: a.max });
-                let need = a.max + c.setup - lat;
-                let hold = a.min - (c.hold + lat);
+                let cm = c.mc.or(mcm[d * nd + c.domain]);
+                let (ss, sh) = shifts(cm, d, c.domain);
+                let need = a.max + c.setup - lat - ss;
+                // 最小周期（最大周波数）は、倍率の周期の分を足し戻して倍率の和で割る（周期が t なら、ずれは (倍率 − 1) × t）
+                let mult = cm.map_or(1, |m| m.setup) + a.n - 1;
+                let need_p = match period(self.domains[d].net) {
+                    Some(t) if mult > 1 && self.domains[d].net == self.domains[c.domain].net => (need + (mult - 1) * t + mult - 1) / mult,
+                    _ => need,
+                };
+                let hold = a.min - (c.hold + lat) - sh;
                 let (dl, dc) = (self.domains[d], self.domains[c.domain]);
                 if let Some(r) = relm[d * nd + c.domain] {
                     let slack = r.setup - (need + r.shift);
-                    let hold = a.min + r.shift - c.hold - lat - r.hold;
+                    let hold = a.min + r.shift - c.hold - lat - r.hold - sh;
                     let e = xworst.entry((d, c.domain)).or_insert((i64::MAX, ci, i64::MAX));
                     if slack < e.0 {
                         e.0 = slack;
@@ -382,8 +450,8 @@ impl TimingGraph {
                     cand.push((period(dl.net).unwrap_or(0) - eff, ci, d));
                 }
                 let e = worst.entry((d, c.domain)).or_insert((i64::MIN, ci, i64::MAX, 0));
-                if need > e.0 {
-                    e.0 = need;
+                if need_p > e.0 {
+                    e.0 = need_p;
                     e.1 = ci;
                 }
                 e.2 = e.2.min(hold);

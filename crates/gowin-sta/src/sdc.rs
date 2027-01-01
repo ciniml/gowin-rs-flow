@@ -1,7 +1,7 @@
 //! SDC のうち `create_clock`・`create_generated_clock`・`set_clock_groups`、クロックどうしの `set_false_path`
 //! （`-from [get_clocks …]`・`-to [get_clocks …]`）と、FF から出る経路を外す `set_false_path -from [get_pins {…/Q}]`
-//! （[`false_path_froms`]）を読む。`report_*` は読み飛ばし、ほかのコマンド（`set_multicycle_path` など）は警告して無視する
-//! （無視しても、見る経路が増えるだけで、制約を緩めることはない）。
+//! （[`false_path_froms`]）、`set_multicycle_path`（クロックの組か、片側の FF）を読む。`report_*` は読み飛ばし、ほかの
+//! コマンドは警告して無視する（無視しても、見る経路が増えるだけで、制約を緩めることはない）。
 //!
 //! 関係のあるクロック（同じ源から PLL・CLKDIV などで作ったもの）をまたぐ経路は、端の間隔の最小で検査する
 //! （[`crate::pnr::PnrTiming::analyze`]）。`set_clock_groups` で別のグループにしたクロックどうしと、
@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
 use anyhow::{Result, anyhow, bail};
+
+pub use crate::graph::Multi;
 
 /// SDC の対象（`get_ports`・`get_nets`・`get_pins` と裸の名前）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +45,26 @@ pub struct ClockGroups {
     pub groups: Vec<Vec<String>>,
 }
 
+/// `set_multicycle_path` の片側（`-from`・`-to`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McEnd {
+    /// 指定なし（すべて）。
+    Any,
+    /// `get_clocks` のクロックの名前。
+    Clocks(Vec<String>),
+    /// FF（`get_pins`・`get_cells`・`get_regs` か裸の名前。公式ツールの名前のパターン）。
+    Regs(Vec<String>),
+}
+
+/// `set_multicycle_path`（同じ -from・-to の `-setup` と `-hold` をまとめたもの）。
+#[derive(Clone, Debug)]
+pub struct Multicycle {
+    pub line: usize,
+    pub from: McEnd,
+    pub to: McEnd,
+    pub m: Multi,
+}
+
 /// SDC の制約。[`Deref`] で `create_clock` の周期の表（上位ポートまたはネットの名前 → 周期 ps）になる。
 #[derive(Clone, Debug, Default)]
 pub struct Sdc {
@@ -53,6 +75,7 @@ pub struct Sdc {
     pub groups: Vec<ClockGroups>,
     /// `set_false_path -from [get_clocks a] -to [get_clocks b]` の (from, to)。空はすべてのクロック。
     pub false_clocks: Vec<(Vec<String>, Vec<String>)>,
+    pub multicycles: Vec<Multicycle>,
 }
 
 impl Deref for Sdc {
@@ -76,6 +99,7 @@ impl Sdc {
         self.generated.extend(o.generated);
         self.groups.extend(o.groups);
         self.false_clocks.extend(o.false_clocks);
+        self.multicycles.extend(o.multicycles);
     }
 
     /// クロックの名前の集まり `a`・`b` が `set_clock_groups`・`set_false_path` で切り離されているか（a → b の向き）。
@@ -92,6 +116,109 @@ impl Sdc {
         }
         self.false_clocks.iter().any(|(f, t)| (f.is_empty() || hit(f, a)) && (t.is_empty() || hit(t, b)))
     }
+}
+
+impl Sdc {
+    /// クロックの名前の集まり `a` → `b` の経路の `set_multicycle_path`（クロックで指定したもの。後の行が勝つ）。
+    pub fn clock_multi(&self, a: &[String], b: &[String]) -> Option<Multi> {
+        let hit = |e: &McEnd, names: &[String]| match e {
+            McEnd::Any => true,
+            McEnd::Clocks(ps) => ps.iter().any(|p| names.iter().any(|n| glob_match(p, n))),
+            McEnd::Regs(_) => false,
+        };
+        self.multicycles.iter().rev().find(|x| hit(&x.from, a) && hit(&x.to, b)).map(|x| x.m)
+    }
+
+    /// FF で指定した `set_multicycle_path`:（行, -from か, パターン, 倍率）。
+    pub fn reg_multis(&self) -> Vec<(usize, bool, &[String], Multi)> {
+        self.multicycles
+            .iter()
+            .filter_map(|x| match (&x.from, &x.to) {
+                (McEnd::Regs(p), _) => Some((x.line, true, p.as_slice(), x.m)),
+                (_, McEnd::Regs(p)) => Some((x.line, false, p.as_slice(), x.m)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// `set_multicycle_path` の 1 行を読んで `res` に足す（同じ -from・-to の行とまとめる）。
+fn multicycle(res: &mut Sdc, t: &[&str], line: usize) -> Result<()> {
+    let (mut from, mut to) = (McEnd::Any, McEnd::Any);
+    let (mut setup, mut hold, mut start, mut n) = (false, false, false, None);
+    let int = |s: &str| s.parse::<i64>().ok();
+    let mut i = 1;
+    while i < t.len() {
+        match t[i] {
+            "-setup" | "-hold" => {
+                if t[i] == "-setup" { setup = true } else { hold = true }
+                if let Some(v) = t.get(i + 1).and_then(|s| int(s)) {
+                    n = Some(v);
+                    i += 1;
+                }
+                i += 1;
+            }
+            "-start" => {
+                start = true;
+                i += 1;
+            }
+            "-end" => i += 1,
+            "-from" | "-to" => {
+                let mut j = i + 1;
+                let kind = t.get(j).copied().unwrap_or("");
+                let clocks = kind == "get_clocks";
+                if matches!(kind, "get_clocks" | "get_pins" | "get_cells" | "get_regs") {
+                    j += 1;
+                }
+                let mut v = Vec::new();
+                while let Some(&x) = t.get(j) {
+                    // 最後の数は倍率
+                    if x.starts_with('-') || (j == t.len() - 1 && int(x).is_some()) {
+                        break;
+                    }
+                    v.push(x.to_string());
+                    j += 1;
+                }
+                if v.is_empty() {
+                    bail!("SDC {line} 行目: {} の対象がない", t[i]);
+                }
+                let e = if clocks { McEnd::Clocks(v) } else { McEnd::Regs(v) };
+                if t[i] == "-from" { from = e } else { to = e }
+                i = j;
+            }
+            x if int(x).is_some() => {
+                n = int(x);
+                i += 1;
+            }
+            o => bail!("SDC {line} 行目: set_multicycle_path の {o} は扱わない（-setup・-hold・-start・-end・-from・-to だけ）"),
+        }
+    }
+    let n = n.ok_or_else(|| anyhow!("SDC {line} 行目: set_multicycle_path の倍率がない"))?;
+    if matches!((&from, &to), (McEnd::Regs(_), McEnd::Regs(_)) | (McEnd::Regs(_), McEnd::Clocks(_)) | (McEnd::Clocks(_), McEnd::Regs(_))) {
+        eprintln!("警告: SDC {line} 行目: set_multicycle_path の FF の指定は -from か -to の片側だけを扱う（もう片側は指定なし）。無視する");
+        return Ok(());
+    }
+    if !hold {
+        setup = true;
+    }
+    if (setup && n < 1) || n < 0 {
+        bail!("SDC {line} 行目: set_multicycle_path の倍率 {n}");
+    }
+    let idx = match res.multicycles.iter().position(|x| x.from == from && x.to == to) {
+        Some(k) => k,
+        None => {
+            res.multicycles.push(Multicycle { line, from, to, m: Multi::default() });
+            res.multicycles.len() - 1
+        }
+    };
+    let m = &mut res.multicycles[idx].m;
+    if setup {
+        m.setup = n;
+        m.start = start;
+    } else {
+        m.hold = n;
+    }
+    Ok(())
 }
 
 /// 対象の指定（`get_ports x` など。`[`・`]`・`{`・`}` は外してある）を `t[i..]` から 1 つ読む。読んだ語の数も返す。
@@ -178,6 +305,10 @@ pub fn parse(src: &str) -> Result<Sdc> {
             } else {
                 eprintln!("警告: SDC {} 行目: set_false_path は -from・-to の get_clocks だけ（または -from の get_pins だけ）を扱う。無視する", ln + 1);
             }
+            continue;
+        }
+        if t[0] == "set_multicycle_path" {
+            multicycle(&mut res, &t, ln + 1)?;
             continue;
         }
         if t[0] == "create_generated_clock" {
@@ -373,6 +504,29 @@ mod tests {
         assert_eq!(v[2], ("dp.x".to_string(), Some(3)));
         assert!(super::glob_match("dp.sync_h.sync*", "dp.sync_h.sync"));
         assert!(!super::glob_match("dp.sync_h.sync*", "dp.sync_h.meta"));
+    }
+
+    #[test]
+    fn multicycle() {
+        use super::{McEnd, Multi};
+        let src = "set_multicycle_path -from [get_clocks {a}] -to [get_clocks {b}] -start -setup 2\n\
+                   set_multicycle_path -from [get_clocks {a}] -to [get_clocks {b}] -start -hold 1\n\
+                   set_multicycle_path 3 -setup -to [get_pins {u/r_s0/D}]\n\
+                   set_multicycle_path -from {x/y} -setup 2\n";
+        let s = super::parse(src).unwrap();
+        assert_eq!(s.multicycles.len(), 3);
+        let n = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(s.clock_multi(&n(&["a"]), &n(&["b"])), Some(Multi { setup: 2, hold: 1, start: true }));
+        assert_eq!(s.clock_multi(&n(&["b"]), &n(&["a"])), None);
+        assert_eq!(s.multicycles[1].to, McEnd::Regs(n(&["u/r_s0/D"])));
+        let r = s.reg_multis();
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].1, r[0].3.setup, r[0].3.hold), (false, 3, 0));
+        assert_eq!((r[1].1, r[1].2.to_vec(), r[1].3.setup), (true, n(&["x/y"]), 2));
+        assert_eq!(Multi::from_attr(&Multi { setup: 3, hold: 2, start: true }.to_attr()), Some(Multi { setup: 3, hold: 2, start: true }));
+        assert_eq!(Multi { setup: 2, hold: 0, start: false }.shifts(10), (10, 10));
+        assert_eq!(Multi { setup: 2, hold: 1, start: false }.shifts(10), (10, 0));
+        assert!(super::parse("set_multicycle_path 2 -through [get_pins {a}]\n").is_err());
     }
 
     #[test]
