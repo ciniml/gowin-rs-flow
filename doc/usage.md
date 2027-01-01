@@ -105,7 +105,11 @@ flip-flops with both an asynchronous set and an asynchronous reset, asynchronous
   `create_generated_clock`, net names, and Gowin EDA's automatic names for PLL outputs
   (`u_pll/PLLA_inst/CLKOUT0.default_gen_clk`). `set_false_path -from [get_clocks …] -to [get_clocks …]` (either side
   may be left out) removes the paths between those clocks. Paths between unrelated clocks are listed but not checked.
-  Crossings that are synchronized on purpose need `set_clock_groups`, as they do in Gowin EDA.
+  Crossings that are synchronized on purpose need `set_clock_groups`, as they do in Gowin EDA, except in Veryl designs:
+  there, clocks of different Veryl clock domains (`'a`, `'b`, …) are never checked against each other, because Veryl
+  only accepts a crossing between domains inside `unsafe (cdc)`. Domains are followed through the hierarchy by the
+  clock ports of each instance. To have a crossing checked (say, a PLL output that runs in step with its input),
+  declare both clocks in the same domain. The build prints the domains it found.
 - **Other SDC**: `set_false_path -from [get_pins {…/Q}]` (or `get_cells`) removes the paths that start
   at the matching flip-flops from STA and from timing-driven placement and routing. The pattern uses Gowin EDA's names
   (`/` between levels, `*` allowed, an `_s<n>` suffix on a register name, `/Q` at the end); it is matched against all

@@ -14,7 +14,10 @@ use veryl_analyzer::ir::{
     self as air, AssignDestination, Component, Declaration, Expression, Factor, Module, Op, Statement, TypeKind,
     VarId, VarKind,
 };
+use veryl_analyzer::symbol::{ClockDomain, SymbolId, SymbolKind};
+use veryl_analyzer::symbol_table;
 use veryl_analyzer::value::Value as AValue;
+use veryl_parser::resource_table::TokenId;
 use veryl_metadata::{Build, ClockType, ResetType};
 use wir::{CellId, CellKind, Design, FfReset, FlipFlop, MemRead, MemWrite, Memory, Net, Value};
 
@@ -55,8 +58,10 @@ pub fn lower_in(ir: &air::Ir, top: &str, build: &Build, dir: &std::path::Path) -
         ctx: Default::default(),
         call_depth: 0,
         dir: dir.to_path_buf(),
+        domains: var_domains(),
+        next_domain: 0,
     };
-    lw.module(m, "", None)?;
+    lw.module(m, "", None, HashMap::new())?;
     wir::clean::clean(&mut d);
     Ok(d)
 }
@@ -73,6 +78,25 @@ struct Lowerer<'a> {
     call_depth: usize,
     /// プロジェクトの場所（`$readmemh` の相対パスの起点）。
     dir: std::path::PathBuf,
+    /// 変数・ポートの宣言の字句 → クロック領域（解析器の記号表から）。
+    domains: HashMap<TokenId, ClockDomain>,
+    /// 次に割り当てる（階層をまたいだ）クロック領域の番号。
+    next_domain: u32,
+}
+
+/// クロック領域の、モジュールの中での名前（`'a` の記号。省略した領域は None）。
+type DomainKey = Option<SymbolId>;
+
+/// 記号表の変数・ポートのクロック領域を、宣言の字句で引けるようにする。
+fn var_domains() -> HashMap<TokenId, ClockDomain> {
+    symbol_table::get_all()
+        .into_iter()
+        .filter_map(|s| match &s.kind {
+            SymbolKind::Variable(v) => Some((s.token.id, v.clock_domain)),
+            SymbolKind::Port(p) => Some((s.token.id, p.clock_domain)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// 作りかけのメモリ。読み出しは Buf の仮配線にしておき、モジュールの最後に Mem セルを作って埋める。
@@ -121,6 +145,8 @@ struct Scope<'m> {
     top: bool,
     prefix: String,
     slots: HashMap<VarId, Slot>,
+    /// クロックの変数の、階層をまたいだ領域の番号。
+    cdom: HashMap<VarId, u32>,
 }
 
 /// always_ff の中の `let` で宣言した変数か（モジュールの `let` は always_ff の中で代入されない）。always_ff の中でも
@@ -150,8 +176,15 @@ impl Default for Env {
 
 impl<'a> Lowerer<'a> {
     /// モジュールを下ろす。`inputs` は子インスタンスとして呼ばれたときの入力ポートの値。
-    fn module<'m>(&mut self, m: &'m Module, prefix: &str, inputs: Option<&HashMap<VarId, Value>>) -> Result<Scope<'m>> {
+    fn module<'m>(
+        &mut self,
+        m: &'m Module,
+        prefix: &str,
+        inputs: Option<&HashMap<VarId, Value>>,
+        mut dmap: HashMap<DomainKey, u32>,
+    ) -> Result<Scope<'m>> {
         let is_top = inputs.is_none();
+        let mut cdom = HashMap::new();
         let mut slots = HashMap::new();
         let not_mem = non_memory_vars(m);
         // 変数を決まった順で並べる（出力の決定性のため）
@@ -191,8 +224,18 @@ impl<'a> Lowerer<'a> {
                 }
             };
             slots.insert(*id, slot);
+            if v.r#type.is_clock() && !matches!(v.kind, VarKind::Param | VarKind::Const) {
+                let key = self.var_domain(m, v);
+                let next = &mut self.next_domain;
+                let gid = *dmap.entry(key).or_insert_with(|| {
+                    *next += 1;
+                    *next - 1
+                });
+                cdom.insert(*id, gid);
+                self.d.clock_domains.insert(format!("{prefix}{}", path_str(&v.path)), gid);
+            }
         }
-        let mut sc = Scope { m, top: is_top, prefix: prefix.to_string(), slots };
+        let mut sc = Scope { m, top: is_top, prefix: prefix.to_string(), slots, cdom };
         // 関数の引数・戻り値の変数（m.ports に入っているが、モジュールのポートではない）
         let fn_vars: HashSet<VarId> = m
             .functions
@@ -675,7 +718,8 @@ impl<'a> Lowerer<'a> {
             let v = self.eval(sc, &env, &i.expr, w)?;
             inputs.insert(i.id, v);
         }
-        let child_scope = self.module(child, &prefix, Some(&inputs))?;
+        let dmap = self.child_domains(sc, child, inst);
+        let child_scope = self.module(child, &prefix, Some(&inputs), dmap)?;
         let outs: Vec<(Vec<AssignDestination>, Value)> = inst
             .outputs
             .iter()
@@ -687,6 +731,42 @@ impl<'a> Lowerer<'a> {
             self.assign_dsts(sc, &mut env, &dst, &v)?;
         }
         self.commit(sc, &env, |_, v| Ok(v.clone()))
+    }
+
+    /// 変数のクロック領域（ポートは port_types、それ以外は記号表）。
+    fn var_domain(&self, m: &Module, v: &air::Variable) -> DomainKey {
+        let cd = match m.port_types.get(&v.path) {
+            Some((_, cd)) => *cd,
+            None => self.domains.get(&v.token.beg.id).copied().unwrap_or_default(),
+        };
+        cd.domain_id()
+    }
+
+    /// 子のインスタンスの領域を、クロックのポートにつないだ親の変数の領域につなぐ（つながらない領域は新しい番号）。
+    fn child_domains(&self, sc: &Scope, child: &Module, inst: &air::InstDeclaration) -> HashMap<DomainKey, u32> {
+        let mut dmap = HashMap::new();
+        let mut link = |cid: VarId, pid: VarId| {
+            let Some(cv) = child.variables.get(&cid) else { return };
+            if !cv.r#type.is_clock() {
+                return;
+            }
+            if let Some(g) = sc.cdom.get(&pid) {
+                dmap.entry(self.var_domain(child, cv)).or_insert(*g);
+            }
+        };
+        for i in &inst.inputs {
+            if let Expression::Term(f) = &i.expr
+                && let Factor::Variable(pid, ..) = f.as_ref()
+            {
+                link(i.id, *pid);
+            }
+        }
+        for o in &inst.outputs {
+            if let [d] = o.dst.as_slice() {
+                link(o.id, d.id);
+            }
+        }
+        dmap
     }
 
     /// プリミティブのラッパーのインスタンスを、Gowin のセル（WIR の Target）にする。

@@ -485,6 +485,9 @@ pub struct Design {
     pub instances: BTreeMap<String, String>,
     /// `names` のうち、下位のモジュールの入力ポート（駆動が親の側にある名前）。
     pub inner_inputs: BTreeSet<String>,
+    /// クロックの変数（階層名）→ Veryl のクロック領域の番号（階層をまたいでつないだもの）。領域の違うクロックの
+    /// あいだは Veryl の検査で `unsafe (cdc)` を通したもの（意図した乗り換え）なので、STA で見ない。SV では空。
+    pub clock_domains: BTreeMap<String, u32>,
 }
 
 impl Design {

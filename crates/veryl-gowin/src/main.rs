@@ -258,6 +258,42 @@ fn constraints(cfg: &gowin_front::GowinConfig, dir: &std::path::Path) -> Result<
     Ok((cst, sdc))
 }
 
+/// Veryl のクロック領域の違うクロックのあいだの経路を見ない（Veryl の検査で、領域をまたぐ代入は `unsafe (cdc)` の
+/// 中にしか書けない。つまり意図した乗り換え）。同じ領域のクロック（PLL の出力を入力と同じ領域で宣言したものなど）の
+/// あいだは、関係があれば検査する。
+fn veryl_domains(sdc: &mut gowin_sta::sdc::Sdc, doms: &std::collections::BTreeMap<String, u32>) {
+    let mut by: std::collections::BTreeMap<u32, Vec<String>> = Default::default();
+    for (n, g) in doms {
+        by.entry(*g).or_default().push(n.clone());
+    }
+    if by.len() < 2 {
+        return;
+    }
+    let groups: Vec<Vec<String>> = by.into_values().collect();
+    for (i, a) in groups.iter().enumerate() {
+        for (j, b) in groups.iter().enumerate() {
+            if i != j {
+                sdc.false_clocks.push((a.clone(), b.clone()));
+            }
+        }
+    }
+    // 表示は上の階層の名前を 3 つまで
+    let show = |g: &Vec<String>| {
+        let mut v: Vec<&String> = g.iter().collect();
+        v.sort_by_key(|n| (n.matches('.').count(), n.len()));
+        let mut s = v.iter().take(3).map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
+        if v.len() > 3 {
+            s.push_str(&format!(" ほか {}", v.len() - 3));
+        }
+        format!("{{{s}}}")
+    };
+    eprintln!(
+        "タイミング: Veryl のクロック領域 {} 個（{}）のあいだの経路は見ない（unsafe (cdc) の乗り換え）",
+        groups.len(),
+        groups.iter().map(show).collect::<Vec<_>>().join("・")
+    );
+}
+
 /// .sdc の `set_false_path -from [get_pins {…}]` の対象（ファイル, 行, パターン）。
 fn false_path_froms(cfg: &gowin_front::GowinConfig, dir: &std::path::Path) -> Result<Vec<(String, usize, String)>> {
     let mut res = Vec::new();
@@ -956,7 +992,8 @@ fn main() -> Result<()> {
                 std::fs::write(&o, wir::yosys_json::to_string(&d))?;
             }
             print!("{}", estimate::size_report(&d, cfg.family.as_deref().is_some_and(|f| f.starts_with("GW5A"))));
-            let sdc = constraints(&cfg, &dir)?.1;
+            let mut sdc = constraints(&cfg, &dir)?.1;
+            veryl_domains(&mut sdc, &d.clock_domains);
             let (arch, mut dm) = model;
             let froms = false_path_froms(&cfg, &dir)?;
             print!("{}", estimate::timing_report(&d, &fam, &arch, &mut dm, &sdc, period, paths, &froms)?);
@@ -1047,7 +1084,8 @@ fn main() -> Result<()> {
             model.gpu = gpu;
             let model = model;
             lap("デバイスの表の残り", &mut laps);
-            let (cst, sdc) = constraints(&cfg, &dir)?;
+            let (cst, mut sdc) = constraints(&cfg, &dir)?;
+            veryl_domains(&mut sdc, &d.clock_domains);
             let froms = false_path_froms(&cfg, &dir)?;
             let out_dir = dir.join("build/gowin");
             std::fs::create_dir_all(&out_dir)?;
