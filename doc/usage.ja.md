@@ -69,6 +69,9 @@ SystemVerilog として使えます。
 
 - **CST**: `IO_LOC`（ピン）と `IO_PORT`（IO の規格、プルアップ・プルダウン、駆動の強さなど）を読みます。
   文の終わりは `;` でも行の終わりでもかまいません。ほかの文は、警告を出して読み飛ばします。
+- **外から入れる基準電圧**（GW5A。CST）: `USE_VREF_DRIVER vref_b1 E5;` でピン E5 から基準電圧 `vref_b1` を入れ、
+  `IO_PORT "x" IO_TYPE=SSTL33_I VREF=vref_b1;` で SSTL・HSTL の入力がそれと比べます（Gowin EDA と同じ）。GW5AT-60B で
+  Gowin EDA 1.9.12 のビットストリームと比べて確かめました。
 - **内蔵の SDRAM**（SDRAM 入りの GW1NR-9。GW1NR-LV9QN88C6/I5 など。PSRAM の QN88P は除く）: Gowin EDA と同じく、
   上位のポートを `O_sdram_clk`・`O_sdram_cke`・`O_sdram_cs_n`・`O_sdram_ras_n`・`O_sdram_cas_n`・`O_sdram_wen_n`・
   `O_sdram_dqm[1:0]`・`O_sdram_addr[11:0]`・`O_sdram_ba[1:0]`・`IO_sdram_dq[15:0]` という名前にすると、`IO_LOC` なしで

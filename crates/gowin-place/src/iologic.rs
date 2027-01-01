@@ -314,7 +314,10 @@ pub fn pack(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> 
         fixed.push(Fixed { cell: c, x, y });
 
         // 2 サイトを使う種類: もう片方のサイトに IOLOGIC_DUMMY
-        if matches!(t.as_str(), "OSER8" | "OSER10" | "IDES8" | "IDES10") {
+        // GW5A の OSER8・IDES8 は 1 サイト（公式ツールは対の A・B の両方に IDES8 を置く。GW5AT-60B の 32 個の IDES8 で、
+        // IO ロジックのヒューズが公式ツールと同じになるのを確かめた。Apicula には OSER8 の B 側のヒューズがない）
+        let gw5a_single = dev.family.starts_with("GW5A") && matches!(t.as_str(), "OSER8" | "IDES8");
+        if matches!(t.as_str(), "OSER8" | "OSER10" | "IDES8" | "IDES10") && !gw5a_single {
             let other = if site == "A" { "B" } else { "A" };
             let diff = param_str(&d.cells[iob], "DIFF_TYPE").is_some() || d.cells[iob].params.contains_key("PSEUDO_DIFF");
             let busy = d.cells.iter().any(|o| !o.dead && o.bel == Some((x, y, format!("IOB{other}"))));

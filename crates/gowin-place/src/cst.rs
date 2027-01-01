@@ -16,6 +16,8 @@ pub struct Cst {
     pub regions: Vec<Region>,
     /// INS_LOC: インスタンスのパターン → 場所（`R10C56` など）。
     pub ins_loc: Vec<(String, String)>,
+    /// USE_VREF_DRIVER: 基準電圧の名前 → それを入れるピン（外から SSTL・HSTL の入力の基準電圧を入れる）。
+    pub vref_drivers: BTreeMap<String, String>,
 }
 
 /// 配置の領域の制約。パターンに合うセルを矩形のどれかの中に置く。`exclusive` なら、ほかのセルを矩形の中に置かない。
@@ -126,6 +128,14 @@ impl Cst {
                     locs.push(r);
                     continue;
                 }
+                "USE_VREF_DRIVER" => {
+                    let mut it = rest.split_whitespace().map(|t| t.trim_matches('"'));
+                    let (Some(name), Some(pin), None) = (it.next(), it.next(), it.next()) else {
+                        bail!("CST の USE_VREF_DRIVER の形式が不正（名前とピン）: {stmt}");
+                    };
+                    cst.vref_drivers.insert(name.to_string(), pin.to_string());
+                    continue;
+                }
                 "IO_LOC" | "IO_PORT" | "INS_LOC" => {}
                 _ => {
                     log::warn!("CST の {kw} にはまだ対応していないので読み飛ばす: {stmt}");
@@ -177,7 +187,7 @@ mod tests {
 
     #[test]
     fn region() {
-        let c = Cst::parse("GROUP g = { \"*u_trace_tx/u_*\" };\nGRP_LOC g R[2:18]C[40:55] R5C7 exclusive;\nINS_LOC \"x\" R1C1;").unwrap();
+        let c = Cst::parse("GROUP g = { \"*u_trace_tx/u_*\" };\nGRP_LOC g R[2:18]C[40:55] R5C7 exclusive;\nINS_LOC \"x\" R1C1;\nUSE_VREF_DRIVER vref_b1 E5;").unwrap();
         let r = &c.regions[0];
         assert_eq!(r.rects, vec![(39, 54, 1, 17), (6, 6, 4, 4)]);
         assert!(r.exclusive);
@@ -185,5 +195,6 @@ mod tests {
         assert!(!r.matches("u_trace_tx.enc_ent[0]"));
         assert!(r.contains(40, 2) && !r.contains(38, 2));
         assert_eq!(c.ins_loc, vec![("x".to_string(), "R1C1".to_string())]);
+        assert_eq!(c.vref_drivers["vref_b1"], "E5");
     }
 }

@@ -385,6 +385,17 @@ impl Device {
             .ok_or_else(|| anyhow!("{partno} にピン {pin} がない"))
     }
 
+    /// 型番のパッケージのピンの、IO の位置名 → 兼用の機能（`D11`・`PUDC_B` など。機能のないピンは入らない）。
+    pub fn loc_funcs(&self, partno: &str) -> HashMap<String, Vec<String>> {
+        let Some((pkg, variant, _)) = self.packages.get(partno) else { return HashMap::new() };
+        let Some(pins) = self.pinout.get(variant).and_then(|m| m.get(pkg)) else { return HashMap::new() };
+        pins.iter()
+            .filter_map(|(pin, loc)| {
+                self.pin_funcs.get(&(variant.clone(), pkg.clone(), pin.clone())).map(|fs| (loc.clone(), fs.clone()))
+            })
+            .collect()
+    }
+
     /// 既定では普通の IO に使えない兼用ピンなら、その種類（`JTAG`・`SSPI`・`MSPI`・`READY`・`DONE`）。
     /// Gowin の公式ツールで、機能の付いたピンすべてに出力を置いて PR2017 "dedicated pin" になったもの
     /// （GW1NR-9C の QN88P と GW2A-18C の PG256 で同じ）。RECONFIG_N・MODE・DOUT・FASTRD_N・クロックや PLL の入力は使える。

@@ -49,6 +49,8 @@ pub struct PnrNetlist {
     pub partno: String,
     /// 普通の IO に使う兼用ピンの種類（`packer.gpio_pins`。`SSPI,READY,DONE` など）。
     pub gpio_pins: Vec<String>,
+    /// CST の USE_VREF_DRIVER のピン（IO の名前。`packer.vref_drivers`）。
+    pub vref_drivers: Vec<String>,
     pub cells: Vec<PlacedCell>,
     pub pips: Vec<Pip>,
     /// クロックの分割列で切り離すワイヤ (x, y, 名前)。
@@ -72,6 +74,10 @@ impl PnrNetlist {
         let chipdb = m["settings"]["packer.chipdb"].as_str().unwrap_or_default().to_string();
         let partno = m["settings"]["packer.partno"].as_str().unwrap_or_default().to_string();
         let gpio_pins = m["settings"]["packer.gpio_pins"]
+            .as_str()
+            .map(|s| s.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
+            .unwrap_or_default();
+        let vref_drivers = m["settings"]["packer.vref_drivers"]
             .as_str()
             .map(|s| s.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
             .unwrap_or_default();
@@ -169,6 +175,6 @@ impl PnrNetlist {
                 }
             }
         }
-        Ok(PnrNetlist { chipdb, partno, gpio_pins, cells, pips, isolate })
+        Ok(PnrNetlist { chipdb, partno, gpio_pins, vref_drivers, cells, pips, isolate })
     }
 }

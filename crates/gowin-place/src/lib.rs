@@ -66,6 +66,20 @@ pub fn place_netlist(
     if !opts.gpio_pins.is_empty() {
         json["modules"][&d.top]["settings"]["packer.gpio_pins"] = serde_json::Value::String(opts.gpio_pins.join(","));
     }
+    // USE_VREF_DRIVER のピン（IO の名前 `IOL12A` などで渡す）。ほかの IO と同じピンは使えない
+    if !cst.vref_drivers.is_empty() {
+        let mut locs = Vec::new();
+        for (name, pin) in &cst.vref_drivers {
+            let loc = dev.pin_location(partno, pin)?;
+            let (x, y, idx) = dev.io_loc_to_xy(&loc)?;
+            let bel = (x, y, format!("IOB{idx}"));
+            if let Some(c) = d.cells.iter().find(|c| !c.dead && c.bel.as_ref() == Some(&bel)) {
+                anyhow::bail!("USE_VREF_DRIVER {name} のピン {pin} に IO {} も置かれている", c.name);
+            }
+            locs.push(loc);
+        }
+        json["modules"][&d.top]["settings"]["packer.vref_drivers"] = serde_json::Value::String(locs.join(","));
+    }
     let est_period = est.iter().map(|c| c.1).max().unwrap_or(0);
     let est_clocks = est.into_iter().map(|(n, p)| (d.nets[n].name.clone(), p)).collect();
     Ok(PlaceResult { json, cost, luts, pass_luts, alus, ffs, io_ffs, est_period, est_clocks })
