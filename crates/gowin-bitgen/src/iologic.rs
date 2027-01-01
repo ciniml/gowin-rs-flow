@@ -295,8 +295,9 @@ pub fn attrvals(db: &ChipDb, c: &PlacedCell, main: &PlacedCell) -> Result<HashSe
 /// GW5A-25A の IO ロジック（`GW5A_25A.common_iologic_handler`・`get_out_iologic_attrs`・`get_in_iologic_attrs`）。
 /// `None` はヒューズなし（OSER8 の B 側の `IOLOGIC_DUMMY`）。
 pub fn attrvals_gw5a(db: &ChipDb, c: &PlacedCell, main: &PlacedCell) -> Result<Option<HashSet<i64>>> {
-    if c.attrs.contains_key("IODELAY") {
-        bail!("GW5A の IODELAY は未対応");
+    let iodelay = c.attrs.get("IODELAY").map(|s| s.trim().to_string());
+    if iodelay.as_deref().is_some_and(|v| v != "IN" && v != "OUT") {
+        bail!("IODELAY={} は不正", iodelay.as_deref().unwrap_or(""));
     }
     let t = c.typ.as_str();
     // OSER8 の B 側は公式ツールでも使わない（`GW5A_25A.get_IOLOGIC_DUMMY_fuses`）
@@ -385,6 +386,8 @@ pub fn attrvals_gw5a(db: &ChipDb, c: &PlacedCell, main: &PlacedCell) -> Result<O
                 push("LSROMUX_0", "0");
                 push("OCLKCE", "CE");
             }
+            // 中身のない IO ロジック（出力の IODELAY だけ）: 公式ツール（GW5AT-60B）は LSR を切るだけ
+            "EMPTY" => push("LSROMUX_0", "0"),
             _ => {}
         }
     } else if main_in != Some("DDRENABLE") {
@@ -415,7 +418,55 @@ pub fn attrvals_gw5a(db: &ChipDb, c: &PlacedCell, main: &PlacedCell) -> Result<O
     for (a, v) in av {
         db.add_attr_val("IOLOGIC", "iologic", a, &v, &mut set)?;
     }
+    if let Some(dir) = &iodelay {
+        gw5a_iodelay(db, c, dir == "OUT", t == "IOLOGICO_EMPTY", &mut set)?;
+    }
     Ok(Some(set))
+}
+
+/// GW5A 系の IO ロジックの中の IODELAY の属性値。GW5AT-60B の公式ツール（1.9.12）のビットストリームから決めた
+/// （Apicula には名前のない属性 `IOLOGIC_UNKNOWN*` しかない）。
+/// - 共通: UNKNOWN123=0・UNKNOWN126=112
+/// - 入力の遅延: INDEL・UNKNOWN91=98。出力の遅延: OUTDEL・UNKNOWN91=78・UNKNOWN136=119、OSER などを通さない
+///   （`IOLOGICO_EMPTY`）ときは UNKNOWN122=78 も
+/// - 静的な遅延 C_STATIC_DLY（0〜255）: UNKNOWN118 = 1 なら '1'、2 以上なら 1000 + 値
+/// - 動的な遅延（DYN_DLY_EN="TRUE"。DLYSTEP[7:0] で遅延を決める）: UNKNOWN77・UNKNOWN78=85・UNKNOWN135・UNKNOWN105
+fn gw5a_iodelay(db: &ChipDb, c: &PlacedCell, out: bool, empty: bool, set: &mut HashSet<i64>) -> Result<()> {
+    if db.dev.family != "GW5AT-60B" {
+        bail!("{}: {} の IODELAY は未対応（GW5A 系は GW5AT-60B だけ確かめた）", c.name, db.dev.family);
+    }
+    let ids = "iologic";
+    db.add_attr_val("IOLOGIC", ids, "IOLOGIC_UNKNOWN123", "0", set)?;
+    db.add_attr_num("IOLOGIC", ids, "IOLOGIC_UNKNOWN126", 112, set)?;
+    if out {
+        db.add_attr_val("IOLOGIC", ids, "OUTDEL", "ENABLE", set)?;
+        db.add_attr_num("IOLOGIC", ids, "IOLOGIC_UNKNOWN91", 78, set)?;
+        db.add_attr_num("IOLOGIC", ids, "IOLOGIC_UNKNOWN136", 119, set)?;
+        if empty {
+            db.add_attr_num("IOLOGIC", ids, "IOLOGIC_UNKNOWN122", 78, set)?;
+        }
+    } else {
+        db.add_attr_val("IOLOGIC", ids, "INDEL", "ENABLE", set)?;
+        db.add_attr_num("IOLOGIC", ids, "IOLOGIC_UNKNOWN91", 98, set)?;
+    }
+    let dly = match c.params.get("C_STATIC_DLY").map(|s| s.trim()) {
+        None => 0,
+        Some(v) if v.len() > 3 && v.chars().all(|ch| ch == '0' || ch == '1') => u32::from_str_radix(v, 2)?,
+        Some(v) => v.parse::<u32>().map_err(|_| anyhow!("C_STATIC_DLY {v} が不正"))?,
+    };
+    match dly {
+        0 => {}
+        1 => db.add_attr_val("IOLOGIC", ids, "IOLOGIC_UNKNOWN118", "1", set)?,
+        2..=255 => db.add_attr_num("IOLOGIC", ids, "IOLOGIC_UNKNOWN118", 1000 + dly as i64, set)?,
+        _ => bail!("C_STATIC_DLY {dly} は 0〜255"),
+    }
+    if c.params.get("DYN_DLY_EN").is_some_and(|v| v.trim().trim_matches('"') == "TRUE") {
+        db.add_attr_val("IOLOGIC", ids, "IOLOGIC_UNKNOWN77", "ENABLE", set)?;
+        db.add_attr_num("IOLOGIC", ids, "IOLOGIC_UNKNOWN78", 85, set)?;
+        db.add_attr_val("IOLOGIC", ids, "IOLOGIC_UNKNOWN135", "TRUE", set)?;
+        db.add_attr_val("IOLOGIC", ids, "IOLOGIC_UNKNOWN105", "ENABLE", set)?;
+    }
+    Ok(())
 }
 
 /// IO ロジックの BEL の添字（`AO`・`BI` など）から A/B を取り出す。

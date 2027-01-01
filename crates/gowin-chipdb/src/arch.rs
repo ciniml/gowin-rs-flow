@@ -42,6 +42,9 @@ impl Strs {
     }
 }
 
+/// GW5AT-60B の IO ロジックの BEL の、IODELAY の DLYSTEP[i] のピンの名前。
+pub const DLYSTEP_PINS: [&str; 8] = ["DLYSTEP0", "DLYSTEP1", "DLYSTEP2", "DLYSTEP3", "DLYSTEP4", "DLYSTEP5", "DLYSTEP6", "DLYSTEP7"];
+
 /// 遅延がファンアウトで変わるワイヤの種類と、`timing` の `fanout` 群での名前（`X0Fan`、`X0FanNum`）。
 pub const FANOUT_CLASSES: [(&str, &str); 7] = [
     ("X0", "X0Fan"),
@@ -638,11 +641,23 @@ impl Arch {
                                 _ => ("CE1", "Q0"),
                             };
                             let ce_w = gw5b.map_or((x, y, ce.to_string()), |(bx, by)| (bx, by, ce.to_string()));
+                            // GW5AT-60B の IODELAY の動的な遅延 DLYSTEP[0..7]（Apicula の portmap にない。公式ツールの
+                            // ビットストリームで 4 辺とも確かめた）。A はこのタイル、B は隣のタイル（fuse_cell_offset）のワイヤ
+                            let mut dly = Vec::new();
+                            if dev.family == "GW5AT-60B" {
+                                let (ws, (wx, wy)) = match gw5b {
+                                    Some(t) => (["A5", "A1", "D7", "B0", "B1", "B2", "B3", "B4"], t),
+                                    None => (["A5", "A1", "D7", "SEL0", "B1", "B2", "B3", "B4"], (x, y)),
+                                };
+                                dly = ws.iter().enumerate().map(|(i, w)| (DLYSTEP_PINS[i], (wx, wy, w.to_string()))).collect();
+                            }
                             let mut ipins = pins.clone();
                             ipins.push(("IREG_Q", q.to_string()));
-                            b.bel_ext(x, y, &format!("{name}I"), BelType::Iologic, &ipins, &[("IREG_CE", ce_w.clone())]);
+                            let mut iext = vec![("IREG_CE", ce_w.clone())];
+                            iext.extend(dly.iter().cloned());
+                            b.bel_ext(x, y, &format!("{name}I"), BelType::Iologic, &ipins, &iext);
                             // 出力の FF（OREG_*）の D は IOB の I と同じワイヤ
-                            let mut ext = Vec::new();
+                            let mut ext = dly;
                             if let Some(w) = tile.bels.get(&format!("IOB{site}")).and_then(|b| b.portmap.get("I")) {
                                 pins.push(("OREG_D", w.clone()));
                                 ext.push(("OREG_CE", ce_w));

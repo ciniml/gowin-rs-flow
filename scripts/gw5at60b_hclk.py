@@ -185,7 +185,10 @@ for r in range(ROWS):
 io2hclk = {}
 for r in range(ROWS):
     for c in range(COLS):
-        if not any(b.startswith('IOLOGIC') for b in db.tiles[db.grid[r][c]].bels):
+        # 左下の角（IOB1A・IOB1B のタイル）は Apicula に IO ロジックの BEL がないが、ヒューズの表はある（本ツールが BEL を足す。
+        # ベンダーで DDR3 の DQ の形を置いて確かめた）。ほかの角（右上は JTAG のピン）は確かめていないので入れない
+        t = db.grid[r][c]
+        if not any(b.startswith('IOLOGIC') for b in db.tiles[t].bels) and (r, c) != (ROWS - 1, 0):
             continue
         h = hclk_of_io(r, c)
         if h is None:

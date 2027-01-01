@@ -89,6 +89,11 @@ def verilog_port(p):
     return f'{m.group(1)} {rng}{m.group(3)}'
 
 
+# ファミリーでポートの違うプリミティブ（GW5A の IODELAY は SETN がなく DLYSTEP[7:0] がある）。宣言を作らず、
+# ファミリーごとに分けてある Yosys のセルのライブラリの宣言（gowin_prims_yosys.v）を使う
+PER_FAMILY = {'IODELAY'}
+
+
 def main():
     src = sys.argv[1]
     stubs = {}
@@ -137,7 +142,7 @@ def main():
                 if not mm or mm.group(1) != mm.group(2) or mm.group(1) not in portdecl:
                     sys.exit(f'{f}: {prim} のポート {x} はそのままつないでいない')
                 out_c.append(portdecl[mm.group(1)])
-            if prim in stubs:
+            if prim in stubs or prim in PER_FAMILY:
                 continue
             out_p = [verilog_param(p) for p in out_p]
             out_c = [verilog_port(p) for p in out_c]

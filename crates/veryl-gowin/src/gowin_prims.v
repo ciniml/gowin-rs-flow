@@ -116,18 +116,6 @@ module IDES8 #(
 );
 endmodule
 
-module IODELAY #(
-    parameter C_STATIC_DLY = 0
-) (
-    input DI,
-    input SDTAP,
-    input SETN,
-    input VALUE,
-    output DF,
-    output DO
-);
-endmodule
-
 module MULT12X12 #(
     parameter AREG_CLK = "BYPASS",
     parameter AREG_CE = "CE0",

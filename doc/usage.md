@@ -138,7 +138,7 @@ bodies, and the tool turns them into Gowin cells.
 | Group | Primitives |
 |---|---|
 | Clock | `rPLL`, `PLLA` (GW5A), `OSCA` (GW5A; OSCOUT = 210 MHz / FREQ_DIV, and STA uses that period), `CLKDIV`, `CLKDIV2` (GW5AT-60B), `DCS` (GW1N; a logical DCS becomes one hardware DCS for each quadrant whose spine the clock uses), `DHCE` (only with `CEN` tied to 0; it becomes a wire) |
-| IO logic | `OSER4`, `OSER8`, `OSER10`, `ODDR`, `IDES4`, `IDES8`, `IDES10`, `IDDR`, `IODELAY` (input or output, static delay; GW1N/GW2A) |
+| IO logic | `OSER4`, `OSER8`, `OSER10`, `ODDR`, `IDES4`, `IDES8`, `IDES10`, `IDDR`, `IODELAY` (input or output, static delay on GW1N/GW2A/GW5AT-60B, plus the dynamic DLYSTEP delay on GW5AT-60B; an input delay must feed an IDES/IDDR) |
 | Differential IO | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF`, `ELVDS_IOBUF`, `TLVDS_IOBUF` (`IO` and `IOB` connected straight to top-level inout ports) |
 | Memory | `SDPB`, `pROM` (inferred memories need no wrapper; see below) |
 | DSP | `MULTALU18X18`, `MULTADDALU18X18` (multiplications are inferred); GW5A: `MULT12X12`, `MULTALU27X18`, `MULTADDALU12X12`, `MULT27X36` (operator chains CASO → CASI, and MULTALU27X18 shift chains of the A input SOA → SIA, are placed in adjacent DSP tiles; multiplications are inferred) |

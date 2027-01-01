@@ -130,10 +130,45 @@ fn remove_port(d: &mut Design, c: CellId, port: &str) {
     d.cells[c].ports.retain(|p| p.name != port);
 }
 
+/// GW5A 系の IODELAY（`dl`）の動的な遅延（DYN_DLY_EN・DLYSTEP[7:0]・SDTAP）の、IO ロジックのピンとネット。静的なら空。
+/// 公式ツール（GW5AT-60B）と同じく、動的なら DLYSTEP の 8 本と SDTAP を全部つなぎ（つながっていないものは 0）、
+/// 静的なら何もつながない。VALUE は ADAPT_EN="FALSE" では公式ツールも配線しない。
+fn gw5a_iodelay_dyn(d: &Design, dev: &Device, dl: CellId) -> Result<Vec<(&'static str, usize)>> {
+    let name = &d.cells[dl].name;
+    let p = |k: &str| param_str(&d.cells[dl], k).map(|v| v.trim_matches('"').to_string());
+    if p("ADAPT_EN").is_some_and(|v| v == "TRUE") {
+        bail!("{name}: IODELAY の ADAPT_EN=\"TRUE\" は未対応");
+    }
+    if !p("DYN_DLY_EN").is_some_and(|v| v == "TRUE") {
+        return Ok(Vec::new());
+    }
+    if dev.family != "GW5AT-60B" {
+        bail!("{name}: {} の IODELAY の動的な遅延（DYN_DLY_EN）は未対応（GW5AT-60B だけ）", dev.family);
+    }
+    // DLYSTEP[i] は読み込みで DLYSTEP{i} の名前になっている（BEL のピンと同じ）
+    let mut v: Vec<(&'static str, usize)> = gowin_chipdb::arch::DLYSTEP_PINS
+        .iter()
+        .enumerate()
+        .map(|(i, pin)| (*pin, d.cells[dl].port(&format!("DLYSTEP{i}")).unwrap_or(d.gnd)))
+        .collect();
+    v.push(("SDTAP", d.cells[dl].port("SDTAP").unwrap_or(d.gnd)));
+    Ok(v)
+}
+
+/// [`gw5a_iodelay_dyn`] のピンを IO ロジックのセル `c` につなぐ。
+fn connect_dyn(d: &mut Design, c: CellId, pins: &[(&'static str, usize)]) {
+    if !pins.is_empty() {
+        d.cells[c].params.insert("DYN_DLY_EN".into(), json!("TRUE"));
+    }
+    for (pin, n) in pins {
+        d.connect(c, pin, Dir::In, *n);
+    }
+}
+
 /// 出力の IODELAY（DO がパッドの出力のバッファの I だけにつながるもの）を、IO ロジックの中の遅延にする（nextpnr の
 /// pack_iodelay と同じ）。DI を出力の IO ロジック（ODDR など）が駆動していればそのセルの遅延にし、そうでなければ
 /// 中身のない IO ロジック `IOLOGICO_EMPTY`（OUTMODE=EMPTY）を同じ IO に置いて、DI のネットをバッファの I へ直接つなぐ。
-/// 遅延は C_STATIC_DLY の固定の値だけ（SDTAP・VALUE・SETN は定数のときだけ）。
+/// GW1N・GW2A の遅延は C_STATIC_DLY の固定の値だけ（SDTAP・VALUE・SETN は定数のときだけ）。GW5A 系は DLYSTEP の動的な遅延も。
 fn output_iodelay(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>, used: &mut HashSet<(usize, usize, String)>) -> Result<()> {
     let (drv, users) = d.net_users();
     for c in 0..d.cells.len() {
@@ -150,8 +185,10 @@ fn output_iodelay(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>, used: &m
         if d.cells[c].port("DF").is_some_and(|f| !users[f].is_empty()) {
             bail!("{name} の DF は未対応");
         }
+        let gw5a = dev.family.starts_with("GW5A");
+        let dyn_pins = if gw5a { gw5a_iodelay_dyn(d, dev, c)? } else { Vec::new() };
         for p in ["SDTAP", "VALUE", "SETN"] {
-            if d.cells[c].port(p).is_some_and(|n| n != d.gnd && n != d.vcc) {
+            if !gw5a && d.cells[c].port(p).is_some_and(|n| n != d.gnd && n != d.vcc) {
                 bail!("{name}: 出力の IODELAY の動的な遅延（{p}）は未対応");
             }
         }
@@ -166,6 +203,7 @@ fn output_iodelay(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>, used: &m
             d.connect(u, &q, Dir::Out, n_do);
             d.cells[u].params.insert("C_STATIC_DLY".into(), dly);
             d.cells[u].attrs.insert("IODELAY".into(), json!("OUT"));
+            connect_dyn(d, u, &dyn_pins);
             d.cells[c].ports.clear();
             d.cells[c].dead = true;
             continue;
@@ -190,6 +228,7 @@ fn output_iodelay(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>, used: &m
         e.params.insert("C_STATIC_DLY".into(), dly);
         e.attrs.insert("IODELAY".into(), json!("OUT"));
         e.bel = Some((x, y, bel));
+        connect_dyn(d, c, &dyn_pins);
         fixed.push(Fixed { cell: c, x, y });
     }
     Ok(())
@@ -263,9 +302,14 @@ pub fn pack(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> 
             remove_port(d, ibf, "O");
             // IODELAY は同じ IO ロジックの中の遅延にする（制御の SDTAP・VALUE・SETN は IO ロジックのピン）
             if let Some(dl) = dly {
-                for p in ["SDTAP", "VALUE", "SETN"] {
-                    if let Some(n) = d.cells[dl].port(p) {
-                        d.connect(c, p, Dir::In, n);
+                if dev.family.starts_with("GW5A") {
+                    let pins = gw5a_iodelay_dyn(d, dev, dl)?;
+                    connect_dyn(d, c, &pins);
+                } else {
+                    for p in ["SDTAP", "VALUE", "SETN"] {
+                        if let Some(n) = d.cells[dl].port(p) {
+                            d.connect(c, p, Dir::In, n);
+                        }
                     }
                 }
                 let v = d.cells[dl].params.get("C_STATIC_DLY").cloned().unwrap_or(json!(0));
@@ -340,6 +384,13 @@ pub fn pack(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> 
             d.cells[aux].bel = Some((x, y, abel));
             fixed.push(Fixed { cell: aux, x, y });
         }
+    }
+    // 残った IODELAY（入力の遅延の DO を IDES・IDDR でなく論理につなぐものなど）は置けない
+    if let Some(c) = d.cells.iter().find(|c| !c.dead && c.typ == "IODELAY") {
+        bail!(
+            "{}: IODELAY は、DO を出力のバッファの I だけにつなぐか、DI をパッドの入力のバッファから取って DO を IDES・IDDR の D だけにつなぐときだけ対応",
+            c.name
+        );
     }
     if dev.clkdiv2_5a.is_empty()
         && let Some(c) = d.cells.iter().find(|c| !c.dead && c.typ == "CLKDIV2")

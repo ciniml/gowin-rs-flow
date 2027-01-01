@@ -150,3 +150,51 @@ pub fn gw5at60b_jtag() -> Result<Jtag> {
         pad_bits,
     })
 }
+
+/// GW5AT-60B の左下の角のタイル（IOB1A・IOB1B、ttyp 48）に IO ロジックの BEL を足す。Apicula には IOLOGICA・IOLOGICB の
+/// ヒューズの表はあるが BEL がない。ベンダーのツールで DDR3 の DQ の形（OSER8・IOBUF・IODELAY・IDES8）を置くと、入力の
+/// ワイヤがほかの下の辺の IO のタイル（ttyp 247）と同じだったので、その BEL のピンと、B のピンの別名（`IOLOGIC*` →
+/// 隣のタイルのワイヤ）のノードを写す。
+pub fn add_gw5at60b_corner_iologic(dev: &mut Device) {
+    let (rows, cols) = (dev.rows(), dev.cols());
+    let (r, c) = (rows - 1, 0usize);
+    let corner = dev.ttyp(c, r);
+    // 写し元: 同じ行の、IO ロジックの BEL のある最初の IO のタイル
+    let Some(sx) = (1..cols).find(|&x| dev.tile(x, r).bels.get("IOLOGICA").is_some_and(|b| !b.portmap.is_empty())) else { return };
+    if dev.tile(c, r).bels.contains_key("IOLOGICA") || dev.tile(c, r).bels.get("IOBB").and_then(|b| b.fuse_cell_offset) != Some((0, 1)) {
+        return;
+    }
+    let src = dev.ttyp(sx, r);
+    let copies: Vec<(String, HashMap<String, String>)> =
+        ["IOLOGICA", "IOLOGICB"].iter().filter_map(|n| Some((n.to_string(), dev.tiles.get(&src)?.bels.get(*n)?.portmap.clone()))).collect();
+    let Some(t) = dev.tiles.get_mut(&corner) else { return };
+    for (n, portmap) in copies {
+        t.bels.insert(n, crate::Bel { portmap, ..Default::default() });
+    }
+    // B のピンの別名: 写し元の (r, sx, IOLOGICw) と (r, sx + 1, w) のノード → (r, 0, IOLOGICw) を (r, 1, w) のノードに入れる
+    let (r32, sx32) = (r as u32, sx as u32);
+    let aliases: Vec<String> = dev
+        .nodes
+        .iter()
+        .flat_map(|(_, ws)| {
+            ws.iter()
+                .filter(|w| w.0 == r32 && w.1 == sx32 && w.2.starts_with("IOLOGIC"))
+                .filter(|w| ws.iter().any(|v| v.0 == r32 && v.1 == sx32 + 1 && Some(v.2.as_str()) == w.2.strip_prefix("IOLOGIC")))
+                .map(|w| w.2.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for a in aliases {
+        let w = a.strip_prefix("IOLOGIC").unwrap_or(&a).to_string();
+        let own = (r32, 1u32, w.clone());
+        let me = (r32, 0u32, a.clone());
+        match dev.nodes.iter_mut().find(|(_, ws)| ws.contains(&own)) {
+            Some((_, ws)) => {
+                if !ws.contains(&me) {
+                    ws.push(me);
+                }
+            }
+            None => dev.nodes.push((format!("X{r}Y1/{w}"), vec![own, me])),
+        }
+    }
+}

@@ -133,7 +133,7 @@ SystemVerilog として使えます。
 | 種類 | プリミティブ |
 |---|---|
 | クロック | `rPLL`、`PLLA`（GW5A）、`OSCA`（GW5A。OSCOUT = 210 MHz / FREQ_DIV で、STA はこの周期を使います）、`CLKDIV`、`CLKDIV2`（GW5AT-60B）、`DCS`（GW1N。論理の DCS 1 個を、クロックが通る象限のスパインごとのハードウェアの DCS にします）、`DHCE`（`CEN` を 0 につないだものだけ。素通しの線にします） |
-| IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY`（入力・出力、固定の遅延。GW1N・GW2A） |
+| IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY`（入力・出力、固定の遅延。GW1N・GW2A・GW5AT-60B。GW5AT-60B は DLYSTEP の動的な遅延も。入力の遅延は IDES・IDDR に入れるときだけ） |
 | 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF`、`ELVDS_IOBUF`、`TLVDS_IOBUF`（`IO`・`IOB` はトップの inout ポートに直接つなぐ） |
 | メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |
 | DSP | `MULTALU18X18`、`MULTADDALU18X18`（乗算は推論します）。GW5A: `MULT12X12`、`MULTALU27X18`、`MULTADDALU12X12`、`MULT27X36`（演算子の鎖 CASO → CASI と、MULTALU27X18 の A の入力のシフトの鎖 SOA → SIA は、続いた DSP のタイルに置きます。乗算は推論します） |

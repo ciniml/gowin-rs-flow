@@ -374,6 +374,9 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     if family == "GW5AT-60B" && dev.hclk_pips.is_empty() {
         crate::aux::merge_gw5at60b_hclk(&mut dev).context("GW5AT-60B の HCLK の補助データ")?;
     }
+    if family == "GW5AT-60B" {
+        crate::aux::add_gw5at60b_corner_iologic(&mut dev);
+    }
     if family == "GW5AT-60B" && dev.gtr.is_empty() {
         crate::aux::merge_gw5at60b_gtr(&mut dev).context("GW5AT-60B の SerDes の補助データ")?;
     }
