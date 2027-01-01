@@ -58,7 +58,10 @@ pub fn map_memories(d: &mut Design, opts: &SynthOptions) -> Result<(), String> {
         let old = d.output(id);
         // 小さいメモリは、BSRAM にできても SSRAM を先に選ぶ（公式ツールと同じく 512 ビットまで）
         let small = use_ssram(&m, opts) && m.width * m.depth <= opts.ssram_pref_max_bits;
-        let new = if !small && use_bsram(&m, opts) {
+        let new = if small_ff(&m, opts) {
+            log::info!("メモリ {}（{} 語 × {} ビット）は小さいので FF にする", m.name, m.depth, m.width);
+            map_ffs(d, &m)?
+        } else if !small && use_bsram(&m, opts) {
             log::info!("メモリ {}（{} 語 × {} ビット）を BSRAM にする", m.name, m.depth, m.width);
             match pipeline_ff(d, &m, &old) {
                 Some((ff, oce)) => {
@@ -189,7 +192,7 @@ fn merge_memories(d: &mut Design, opts: &SynthOptions) {
     for (i, c) in d.cells.iter().enumerate() {
         let CellKind::Mem(m) = &c.kind else { continue };
         let small = use_ssram(m, opts) && m.width * m.depth <= opts.ssram_pref_max_bits;
-        if small || !use_bsram(m, opts) {
+        if small || small_ff(m, opts) || !use_bsram(m, opts) {
             continue;
         }
         let k = shape(m);
@@ -511,6 +514,7 @@ pub fn absorb_read_addr(d: &mut Design, opts: &SynthOptions) {
         let CellKind::Mem(m) = &c.kind else { continue };
         if use_ssram(m, opts)
             && ((m.depth <= 16 && m.width <= opts.ssram_async_max_width) || m.width * m.depth <= opts.ssram_pref_max_bits)
+            || small_ff(m, opts)
         {
             continue;
         }
@@ -1116,6 +1120,12 @@ fn map_ffs(d: &mut Design, m: &Memory) -> Result<Value, String> {
         out = out.concat(&v);
     }
     Ok(out)
+}
+
+/// SSRAM がなく、BSRAM にするには小さすぎるので FF にするメモリ（[`SynthOptions::small_mem_ff_max_bits`]）。
+fn small_ff(m: &Memory, opts: &SynthOptions) -> bool {
+    let [w] = m.writes.as_slice() else { return false };
+    !opts.ssram && w.posedge && m.width > 0 && !m.reads.is_empty() && m.width * m.depth <= opts.small_mem_ff_max_bits
 }
 
 fn use_ssram(m: &Memory, opts: &SynthOptions) -> bool {

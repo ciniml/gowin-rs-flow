@@ -112,6 +112,10 @@ pub struct SynthOptions {
     pub ssram_pref_max_bits: usize,
     /// 16 語以下・この幅以下の非同期読み出しのメモリは、番地の FF を取り込んで BSRAM にすることをせず、SSRAM にする。
     pub ssram_async_max_width: usize,
+    /// SSRAM を使わないとき（`ssram = false`）、書き込み 1 個でこのビット数以下のメモリは BSRAM にせず FF にする（0 なら使わない）。
+    /// GW5AT-60B の公式ツールは 4 語 × 96 ビットを FF、256 語 × 75 ビットを BSRAM にする。
+    /// 調べもの用（環境変数 GOWIN_SYNTH_OPTS="small_mem_ff_max_bits=512"）。SLogic32U3 では uclk が上がり pclk が下がったので、既定では使わない。
+    pub small_mem_ff_max_bits: usize,
     /// 乗算を DSP の乗算器にする。
     pub dsp: bool,
     /// 使える 9x9 の乗算器の数（MULT18X18 は 2 つ使う。GW1N-9C は 40）。
@@ -160,6 +164,7 @@ impl Default for SynthOptions {
             ssram_max_depth: 128,
             ssram_pref_max_bits: 512,
             ssram_async_max_width: 16,
+            small_mem_ff_max_bits: 0,
             dsp: true,
             dsp_mult9_slots: 40,
             dsp_min_width: 4,
@@ -198,6 +203,7 @@ impl SynthOptions {
                 "wide_luts" => self.wide_luts = b()?,
                 "ssram" => self.ssram = b()?,
                 "ssram_pref_max_bits" => self.ssram_pref_max_bits = n()?,
+                "small_mem_ff_max_bits" => self.small_mem_ff_max_bits = n()?,
                 "dsp" => self.dsp = b()?,
                 "dsp_regs" => self.dsp_regs = b()?,
                 "dsp_alu" => self.dsp_alu = b()?,
