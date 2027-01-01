@@ -115,6 +115,8 @@ pub enum BelType {
     Gtr,
     /// クロックの切り替え器（`DCS0`・`DCS1`。出力は象限のスパイン）。
     Dcs,
+    /// HCLK の線のクロックの止め（GW5AT-60B の `DHCE0`〜`DHCE3`。ピンは CEN だけ。クロックは HCLK の線をそのまま通る）。
+    Dhce,
 }
 
 #[derive(Clone, Debug)]
@@ -854,6 +856,12 @@ impl Arch {
                     pins.extend(c.clksel.iter().enumerate().map(|(i, w)| (format!("CLKSEL{i}"), w.clone())));
                     let pins: Vec<(&str, String)> = pins.iter().map(|(k, w)| (k.as_str(), w.clone())).collect();
                     b.bel(x, y, &format!("DCS{}", c.idx), BelType::Dcs, &pins);
+                }
+                // GW5AT-60B の DHCE（HCLK のタイルに線ごとに 1 つ）
+                if dev.dhce_sites().iter().any(|s| (s.col as usize, s.row as usize) == (x, y)) {
+                    for (k, w) in crate::DHCE_CEN_WIRES.iter().enumerate() {
+                        b.bel(x, y, &format!("DHCE{k}"), BelType::Dhce, &[("CEN", w.to_string())]);
+                    }
                 }
                 // GW5A 系の PLLA（gowin_arch_gen の extra_func の 'pll'。BEL の名前は nextpnr と同じ PLL）
                 if let Some(p) = dev.plla.iter().find(|p| (p.col as usize, p.row as usize) == (x, y)) {

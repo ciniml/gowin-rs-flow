@@ -139,7 +139,7 @@ bodies, and the tool turns them into Gowin cells.
 
 | Group | Primitives |
 |---|---|
-| Clock | `rPLL`, `PLLA` (GW5A; dynamic phase shift with `DYN_DPA_EN`, other dynamic settings not supported), `OSCA` (GW5A; OSCOUT = 210 MHz / FREQ_DIV, and STA uses that period), `CLKDIV`, `CLKDIV2` (GW5AT-60B), `DCS` (GW1N; a logical DCS becomes one hardware DCS for each quadrant whose spine the clock uses), `DHCE` (only with `CEN` tied to 0; it becomes a wire) |
+| Clock | `rPLL`, `PLLA` (GW5A; dynamic phase shift with `DYN_DPA_EN`, other dynamic settings not supported), `OSCA` (GW5A; OSCOUT = 210 MHz / FREQ_DIV, and STA uses that period), `CLKDIV`, `CLKDIV2` (GW5AT-60B), `DCS` (GW1N; a logical DCS becomes one hardware DCS for each quadrant whose spine the clock uses), `DHCE` (`CEN` tied to 0: it becomes a wire; `CEN` from a signal: GW5AT-60B only, for clocks that go to IO logic FCLK or CLKDIV; a logical DHCE becomes one hardware DHCE on each HCLK the clock uses, and the clock is kept on that HCLK line) |
 | IO logic | `OSER4`, `OSER8`, `OSER10`, `ODDR`, `IDES4`, `IDES8`, `IDES10`, `IDDR`, `IODELAY` (input or output, static delay on GW1N/GW2A/GW5AT-60B, plus the dynamic DLYSTEP delay on GW5AT-60B; an input delay must feed an IDES/IDDR) |
 | Differential IO | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF`, `ELVDS_IOBUF`, `TLVDS_IOBUF` (`IO` and `IOB` connected straight to top-level inout ports) |
 | Memory | `SDPB`, `pROM` (inferred memories need no wrapper; see below) |

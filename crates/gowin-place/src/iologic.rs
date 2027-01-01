@@ -18,7 +18,7 @@ use anyhow::{Result, anyhow, bail};
 use gowin_chipdb::Device;
 use serde_json::{Value, json};
 
-use crate::design::{CellId, Design, Dir};
+use crate::design::{CellId, Design, Dir, NetId};
 use crate::pack::Fixed;
 
 /// パラメータの文字列（数は 10 進の文字列にする）。
@@ -978,4 +978,109 @@ pub fn absorb_inverters(d: &mut Design) -> usize {
         }
     }
     n_abs
+}
+
+/// CEN が信号の DHCE（[`Design::from_json`] で CEN だけのセルにしたもの）を、止めるクロック（パラメータ `DHCE_CLK`）が
+/// 届く HCLK ごとに、その HCLK の線 k の DHCE（`DHCE{k}`）に置く（GW5AT-60B。公式ツールも、HCLK の線ごとに DHCE を使う）。
+/// 線は、そのクロックの CLKDIV がその HCLK にあればその線、なければ、ほかのクロックの CLKDIV と DHCE が使わず、クロックの
+/// 源（パッド）から HCLK の配線で届く線。配線では、そのクロックにその HCLK のほかの線を使わせない（属性 `DHCE_HCLK`・
+/// `DHCE_LINE`）
+pub fn place_dhce(d: &mut Design, dev: &Device, fixed: &mut Vec<Fixed>) -> Result<()> {
+    let cells: Vec<CellId> = (0..d.cells.len()).filter(|&c| !d.cells[c].dead && d.cells[c].typ == "DHCE").collect();
+    if cells.is_empty() {
+        return Ok(());
+    }
+    if dev.dhce_sites().is_empty() {
+        bail!("DHCE {} は CEN を 0 につないだものだけを扱う（CEN が信号の DHCE は GW5AT-60B だけ）", d.cells[cells[0]].name);
+    }
+    let side_of = |d: &Design, c: CellId| -> Option<u8> {
+        let (x, y, _) = d.cells[c].bel.clone()?;
+        dev.io2hclk.get(&(y as u32, x as u32)).copied()
+    };
+    // CLKDIV・CLKDIV2 の (HCLK, 線) と、その入力のネット
+    let mut divs: Vec<(u8, u8, NetId)> = Vec::new();
+    for c in 0..d.cells.len() {
+        let cell = &d.cells[c];
+        if cell.dead || !matches!(cell.typ.as_str(), "CLKDIV" | "CLKDIV2") {
+            continue;
+        }
+        let (Some((x, y, bel)), Some(hin)) = (cell.bel.clone(), cell.port("HCLKIN")) else { continue };
+        let sites = if cell.typ == "CLKDIV2" { &dev.clkdiv2_5a } else { &dev.clkdiv5a };
+        let idx = bel.rsplit('_').next().and_then(|i| i.parse::<u8>().ok());
+        if let Some(b) = sites.iter().find(|b| (b.col as usize, b.row as usize, Some(b.idx)) == (x, y, idx)) {
+            divs.push((b.hclk, b.idx, hin));
+        }
+    }
+    let (drivers, users) = d.net_users();
+    let mut taken: HashSet<(u8, u8)> = HashSet::new();
+    for &c in &cells {
+        let name = d.cells[c].name.clone();
+        let clk_name = d.cells[c].params.get("DHCE_CLK").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let Some(clk) = d.nets.iter().position(|n| n.name == clk_name) else {
+            bail!("DHCE {name} の止めるクロック {clk_name} がない");
+        };
+        // クロックが届く HCLK: FCLK に使う IO ロジックと、CLKDIV の HCLK
+        let mut hclks: BTreeSet<u8> = BTreeSet::new();
+        for u in 0..d.cells.len() {
+            if !d.cells[u].dead
+                && (is_out(&d.cells[u].typ) || is_in(&d.cells[u].typ))
+                && d.cells[u].port("FCLK") == Some(clk)
+                && let Some(h) = side_of(d, u)
+            {
+                hclks.insert(h);
+            }
+        }
+        hclks.extend(divs.iter().filter(|v| v.2 == clk).map(|v| v.0));
+        // 止めるクロックを使うものがなければ、DHCE は要らない
+        if users[clk].is_empty() && d.ports.values().all(|(_, nets)| !nets.contains(&clk)) {
+            log::info!("DHCE {name} のクロック {clk_name} を使うものがないので、DHCE を消す");
+            d.cells[c].dead = true;
+            continue;
+        }
+        if hclks.is_empty() {
+            bail!("DHCE {name} のクロック {clk_name} は HCLK を通らない（IO ロジックの FCLK と CLKDIV の HCLKIN だけを止められる）");
+        }
+        // 源がパッドなら、HCLK の配線で届く線だけ
+        let reach = drivers[clk].as_ref().and_then(|(dc, port)| {
+            let (x, y, bel) = d.cells[*dc].bel.clone()?;
+            let w = dev.tile(x, y).bels.get(&bel)?.portmap.get(port)?.clone();
+            Some(hclk_reach(dev, (y as u32, x as u32, w)))
+        });
+        let mut first = true;
+        for h in hclks {
+            let site = dev.dhce_sites().iter().find(|s| s.hclk == h).ok_or_else(|| anyhow!("HCLK {h} に DHCE がない"))?;
+            let own = divs.iter().find(|v| v.0 == h && v.2 == clk).map(|v| v.1);
+            let k = match own {
+                Some(k) => k,
+                None => (0..4u8)
+                    .find(|&k| {
+                        !taken.contains(&(h, k))
+                            && !divs.iter().any(|v| v.0 == h && v.1 == k && v.2 != clk)
+                            && reach.as_ref().is_none_or(|r| r.iter().any(|(_, _, w)| *w == format!("HCLK{h}{k}")))
+                    })
+                    .ok_or_else(|| anyhow!("DHCE {name}（{clk_name}）に使える線が HCLK {h} に空いていない"))?,
+            };
+            if !taken.insert((h, k)) {
+                bail!("DHCE {name}（{clk_name}）の HCLK {h} の線 {k} は、ほかの DHCE が使う");
+            }
+            let u = if first {
+                c
+            } else {
+                let u = d.add_cell(&format!("{name}$hclk{h}"), "DHCE");
+                let cen = d.cells[c].port("CEN").ok_or_else(|| anyhow!("DHCE {name} の CEN がない"))?;
+                d.connect(u, "CEN", Dir::In, cen);
+                d.cells[u].params = d.cells[c].params.clone();
+                u
+            };
+            first = false;
+            let (x, y) = (site.col as usize, site.row as usize);
+            d.cells[u].bel = Some((x, y, format!("DHCE{k}")));
+            d.cells[u].attrs.insert("DHCE_CLK".into(), json!(clk_name));
+            d.cells[u].attrs.insert("DHCE_HCLK".into(), json!(h));
+            d.cells[u].attrs.insert("DHCE_LINE".into(), json!(k));
+            fixed.push(Fixed { cell: u, x, y });
+            log::info!("DHCE {name}（{clk_name}）: HCLK {h} の線 {k}（X{x}Y{y}/DHCE{k}）");
+        }
+    }
+    Ok(())
 }

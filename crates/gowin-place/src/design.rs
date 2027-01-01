@@ -202,16 +202,29 @@ impl Design {
             }
             c.dead = true;
         }
-        // いつも通す DHCE（CEN = 0）は素通しにする（HCLK の入口のクロックの止め。Apicula の DB には GW5A の DHCEN がない）
+        // DHCE（HCLK の線のクロックの止め。Apicula の DB には GW5A の DHCEN がない）のクロックは素通しにする。いつも通す
+        // もの（CEN = 0）は消し、CEN が信号のものは CEN だけのセルとして残し、パッキングで HCLK の線ごとの
+        // DHCE に置く（止めるクロックのネットの名前を DHCE_CLK に持つ）
         let gnd = d.gnd;
-        for c in d.cells.iter_mut().filter(|c| !c.dead && c.typ == "DHCE") {
+        let mut dyn_dhce: Vec<(CellId, NetId)> = Vec::new();
+        for (ci, c) in d.cells.iter_mut().enumerate().filter(|(_, c)| !c.dead && c.typ == "DHCE") {
             let off = c.port("CEN").is_none_or(|n| n == gnd || remap.get(&n) == Some(&gnd));
-            let (Some(i), Some(o), true) = (c.port("CLKIN"), c.port("CLKOUT"), off) else {
-                bail!("DHCE {} は CEN を 0 につないだものだけを扱う", c.name);
+            let (Some(i), Some(o)) = (c.port("CLKIN"), c.port("CLKOUT")) else {
+                bail!("DHCE {} の CLKIN か CLKOUT がつながっていない", c.name);
             };
-            log::info!("DHCE {} は CEN = 0 なので素通しにする", c.name);
             remap.insert(o, i);
-            c.dead = true;
+            if off {
+                log::info!("DHCE {} は CEN = 0 なので素通しにする", c.name);
+                c.dead = true;
+            } else {
+                c.ports.retain(|p| p.name == "CEN");
+                dyn_dhce.push((ci, i));
+            }
+        }
+        for (ci, i) in dyn_dhce {
+            let clk = remap.get(&i).copied().unwrap_or(i);
+            let name = d.nets[clk].name.clone();
+            d.cells[ci].params.insert("DHCE_CLK".into(), Value::String(name));
         }
         if !remap.is_empty() {
             for c in d.cells.iter_mut().filter(|c| !c.dead) {

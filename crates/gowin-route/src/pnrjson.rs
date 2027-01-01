@@ -79,6 +79,16 @@ pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
             }
             bail!("セル {cname}（{typ}）の BEL X{x}Y{y}/{belname} がモデルにない");
         };
+        // DHCE（GW5AT-60B）: 止めるクロックに、その HCLK のほかの線を使わせない（線 k の DHCE は線 k だけを止める）
+        if typ == "DHCE"
+            && let (Some(clk), Some(h), Some(k)) =
+                (c["attributes"]["DHCE_CLK"].as_str(), c["attributes"]["DHCE_HCLK"].as_u64(), c["attributes"]["DHCE_LINE"].as_u64())
+        {
+            for other in (0..4).filter(|&o| o != k) {
+                let node = arch.node(x, y, &format!("HCLK{h}{other}")).ok_or_else(|| anyhow!("X{x}Y{y} に HCLK{h}{other} がない"))?;
+                forbid.entry(clk.to_string()).or_default().extend(arch.uphill(node).iter().copied());
+            }
+        }
         // DCS の写し: 出力のスパインを、元の DCS の CLKOUT のネットの出発点に足す
         if typ == "DCS"
             && let Some(n) = c["attributes"]["DCS_CLKOUT_NET"].as_str()

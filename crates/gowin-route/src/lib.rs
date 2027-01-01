@@ -82,6 +82,8 @@ pub fn bel_pin<'a>(cell_type: &str, port: &'a str) -> Option<&'a str> {
         "DCS" => Some(p),
         // GW5A 系の内蔵発振器
         "OSCA" => same(&["OSCOUT", "OSCEN"]),
+        // GW5AT-60B の DHCE（パッキングで CEN だけにしたもの）
+        "DHCE" => same(&["CEN"]),
         // nextpnr のパッキング後の BSRAM（ピン名は DO0、ADA3、CLKB など）
         "SP" | "SDP" | "DP" | "ROM" => Some(p),
         // SSRAM（ピン名は nextpnr と同じく DI[0]、RAD[3] など。バスのポートは呼び出し側でビットごとの名前にする）

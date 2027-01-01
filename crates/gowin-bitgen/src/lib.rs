@@ -973,6 +973,18 @@ impl Packer<'_> {
                 }
             }
             "DCS" => self.dcs(c)?,
+            // GW5AT-60B の DHCE: 線 k の有効化のヒューズ（CEN は配線で入口のワイヤに入る）
+            "DHCE" => {
+                let k: usize = c.idx.parse().map_err(|_| anyhow!("DHCE の BEL の番号が不正: {}", c.idx))?;
+                let site = self
+                    .db
+                    .dev
+                    .dhce_sites()
+                    .iter()
+                    .find(|s| (s.col as usize, s.row as usize) == (c.x, c.y) && k < 4)
+                    .ok_or_else(|| anyhow!("X{}Y{}/DHCE{k} は DHCE の場所ではない", c.x, c.y))?;
+                self.fuses.set(self.db, c.x, c.y, [site.enable[k]]);
+            }
             "CLKDIV" => {
                 let av = iologic::clkdiv_attrvals(self.db, self.series, c)?;
                 let b = self.db.shortval_fuses(self.db.dev.ttyp(c.x, c.y), &av, "HCLK")?;

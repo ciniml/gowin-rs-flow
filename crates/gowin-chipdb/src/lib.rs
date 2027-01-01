@@ -416,6 +416,11 @@ impl Device {
         })
     }
 
+    /// GW5AT-60B の DHCE（HCLK の線ごとのクロックの止め）の場所。他のデバイスは空。
+    pub fn dhce_sites(&self) -> &'static [DhceSite] {
+        if self.family == "GW5AT-60B" { GW5AT60B_DHCE } else { &[] }
+    }
+
     /// GW5A 系の PLLA の専用のクロック入力: IO の位置名から、その IO をつなげる PLLA の場所 (row, col) と、
     /// `A_CLKIN_SEL` の番号（CLKIN0 は一般の配線）、追加で立てるヒューズ (x, y, 行, 列)。
     pub fn plla_pin_input(&self, io: &str) -> Option<PllaPinInput> {
@@ -613,6 +618,30 @@ impl ChipDb {
         Ok(table_fuses(av, t.iter().map(|(k, f)| (k.as_slice(), f.as_slice()))))
     }
 }
+
+/// HCLK の 1 つ（辺の 4 本の線）の DHCE。線 k の DHCE は、有効化のヒューズ `enable[k]`（タイルの (行, 列)）を立て、
+/// CEN をタイルのワイヤ [`DHCE_CEN_WIRES`]`[k]` に入れる。
+#[derive(Clone, Copy, Debug)]
+pub struct DhceSite {
+    /// HCLK の番号（`io2hclk` と同じ）。
+    pub hclk: u8,
+    pub row: u32,
+    pub col: u32,
+    pub enable: [(u16, u16); 4],
+}
+
+/// DHCE の CEN の入口（線 0〜3。5 つの HCLK のタイルで同じ名前）。
+pub const DHCE_CEN_WIRES: [&str; 4] = ["B0", "B1", "C2", "C3"];
+
+/// GW5AT-60B の DHCE。公式ツール 1.9.12 の試験回路（CEN を FF から取る DHCE を 1〜4 個、5 つの HCLK の全部の線）で測った。
+/// 有効化のヒューズは本ツールの HCLK のデータの `HCLK{n}_UNK64`〜`67` の PIP と同じだが、HCLK 3 の線 3 だけは (6,127) でなく (6,129)
+const GW5AT60B_DHCE: &[DhceSite] = &[
+    DhceSite { hclk: 0, row: 0, col: 109, enable: [(1, 14), (0, 49), (11, 118), (0, 74)] },
+    DhceSite { hclk: 1, row: 73, col: 36, enable: [(32, 56), (33, 76), (33, 15), (33, 107)] },
+    DhceSite { hclk: 2, row: 46, col: 0, enable: [(7, 0), (12, 8), (9, 7), (4, 6)] },
+    DhceSite { hclk: 3, row: 37, col: 146, enable: [(10, 132), (11, 133), (12, 119), (6, 129)] },
+    DhceSite { hclk: 4, row: 73, col: 109, enable: [(32, 56), (33, 76), (33, 15), (33, 107)] },
+];
 
 /// [`Device::plla_pin_input`] の結果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

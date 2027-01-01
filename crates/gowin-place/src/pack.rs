@@ -333,6 +333,7 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
     }
     // IO ロジック（パッドのバッファの隣）と CLKDIV（HCLK）
     crate::iologic::pack(d, dev, &mut fixed)?;
+    crate::iologic::place_dhce(d, dev, &mut fixed)?;
     if io_ff {
         // 入力と出力の両方に入れられる FF（パッドからパッドへ）は、公式ツールと同じく、D が双方向のピンなら入力の側、
         // 入力だけのピンなら出力の側に入れる
