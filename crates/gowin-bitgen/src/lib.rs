@@ -55,7 +55,8 @@ fn vcc_io(io_type: &str) -> Option<&'static str> {
     Some(match io_type {
         "LVCMOS10" => "1.0",
         "LVCMOS12" | "LVCMOS12D" => "1.2",
-        "LVCMOS15" | "LVCMOS15D" | "SSTL15" | "SSTL15D" | "HSTL15" | "HSTL15_I" | "HSTL15D" | "HSTL15D_I" => "1.5",
+        "LVCMOS15" | "LVCMOS15D" | "SSTL15" | "SSTL15D" | "SSTL15_I" | "SSTL15D_I" | "HSTL15" | "HSTL15_I" | "HSTL15_II"
+        | "HSTL15D" | "HSTL15D_I" | "HSTL15D_II" => "1.5",
         "LVCMOS18" | "LVCMOS18D" | "SSTL18_I" | "SSTL18_II" | "SSTL18D_I" | "SSTL18D_II" | "HSTL18_I" | "HSTL18_II"
         | "HSTL18D_I" | "HSTL18D_II" => "1.8",
         "LVCMOS25" | "LVCMOS25D" | "LVDS25" | "LVDS25E" | "SSTL25_I" | "SSTL25_II" | "SSTL25D_I" | "SSTL25D_II" | "MIPI"
@@ -64,6 +65,18 @@ fn vcc_io(io_type: &str) -> Option<&'static str> {
         | "LVPECL33" | "LVPECL33E" => "3.3",
         _ => return None,
     })
+}
+
+/// 擬似差動の規格のシングルエンドの名前: `SSTL_D` → `SSTL`、`SSTL15D_I` → `SSTL15_I`、`SSTL15D` → `SSTL15`。
+fn pseudo_diff_base(t: &str) -> String {
+    if let Some(b) = t.strip_suffix("_D") {
+        return b.into();
+    }
+    let (head, tail) = t.split_at(t.find('_').unwrap_or(t.len()));
+    match head.strip_suffix('D') {
+        Some(h) if h.ends_with(|c: char| c.is_ascii_digit()) => format!("{h}{tail}"),
+        _ => t.into(),
+    }
 }
 
 fn volts(v: &str) -> f64 {
@@ -400,7 +413,7 @@ impl Bank {
 
     fn io_type_vccio(&self, io_type: &str, bel: Option<usize>) -> Result<String> {
         // 擬似差動の IO がバンクの規格を決めたときは、バンクの規格は `_D` を除いたもの
-        let same = |t: &str| t == io_type || t.strip_suffix("_D") == Some(io_type);
+        let same = |t: &str| t == io_type || pseudo_diff_base(t) == io_type;
         if let Some(b) = bel.map(|i| &self.bels[i])
             && b.attrs.get("IO_TYPE").is_some_and(|t| same(t))
             && let Some(v) = b.io_type_vccio
@@ -490,7 +503,7 @@ impl Bank {
             // 擬似差動（SSTL_D・HSTL_D）のバンクの規格は、シングルエンドのもの（公式ツールは SSTL15 と SSTL15D の混ざった
             // バンクを IO_TYPE=SSTL にする）
             if let Some(t) = self.bels[i].attrs.get("IO_TYPE").cloned() {
-                let base = t.strip_suffix("_D").unwrap_or(&t).to_string();
+                let base = pseudo_diff_base(&t);
                 self.check_or_set_val(i, "IO_TYPE", base)?;
             }
         } else {
@@ -1472,9 +1485,14 @@ impl Packer<'_> {
             let mut av = HashSet::new();
             // GW5A-25A の公式ツールの使っていない IO: バンクの電圧の LVCMOS、DRIVE=8、HYSTERESIS=ON、入力バッファ（PADDI）なし
             let unused_25a = only_25a.then(|| lvcmos_of_vccio(bank.bank_vccio().unwrap())).flatten();
+            // GW5AT-60B の SSTL・HSTL のバンクの使っていない IO の規格は、バンクの電圧の LVCMOS（公式ツール 1.9.12 の SSTL15 で比べた）
+            let unused_60b = (db.dev.family == GW5AT_60B && bank.io_type().is_some_and(|t| t.starts_with("SSTL") || t.starts_with("HSTL")))
+                .then(|| lvcmos_of_vccio(bank.bank_vccio().unwrap()))
+                .flatten();
+            let unused_io_type = unused_25a.or(unused_60b).unwrap_or(bank.io_type().unwrap());
             if self.series == Series::Gw5a {
                 // `GW5A.get_unused_io_attrvals`
-                let io_type = unused_25a.unwrap_or(bank.io_type().unwrap());
+                let io_type = unused_io_type;
                 let drive = if io_type == "LVCMOS10" { "4" } else { "8" };
                 let mut attrs = vec![("OPENDRAIN", "OFF"), ("IO_TYPE", io_type), ("DRIVE", drive), ("DRIVE_LEVEL", drive)];
                 // GW5AT-60B の公式ツール（1.9.12）の使っていない IO は DRIVE なし（UG225 の全ピンで比べた）
@@ -1512,7 +1530,7 @@ impl Packer<'_> {
                     db.add_attr_val("IOB", "iob", a, v, &mut av)?;
                 }
             }
-            db.add_attr_val("IOB", "iob", "IO_TYPE", unused_25a.unwrap_or(bank.io_type().unwrap()), &mut av)?;
+            db.add_attr_val("IOB", "iob", "IO_TYPE", unused_io_type, &mut av)?;
             db.add_attr_val("IOB", "iob", "BANK_VCCIO", bank.bank_vccio().unwrap(), &mut av)?;
             let (fx, fy, b) = iob_fuses(db, x, y, &idx, &av)?;
             self.fuses.set(db, fx, fy, b);
@@ -1635,11 +1653,17 @@ impl Packer<'_> {
                     self.series.io_defaults(&bel.typ).collect()
                 };
                 let mut av = HashSet::new();
+                let is_60b = db.dev.family == GW5AT_60B;
+                let sstl = bel.orig_io_type.as_ref().is_some_and(|t| t.starts_with("SSTL") || t.starts_with("HSTL"));
+                // GW5AT-60B の公式ツール（1.9.12）: 擬似差動の IOBUF（DDR3 の DQS）は、P 側に 100 Ω の差動の終端を付ける
+                let diff_term = is_60b && bel.pseudo_diff && bel.typ == "IOBUF" && bel.idx == "A";
                 for &&(a, v) in &defaults {
                     // GW1N の出力の SLEWRATE は、Gowin の公式ツールでは指定しても無視される（NOTE CT1146 "ignore SlewRate
-                    // setting"。ヒューズは FAST のまま）
-                    let v = if a == "SLEWRATE" && self.db.dev.family == GW5AT_60B { "SLOW" } else { v };
-                    let ignore = bel.is_output && a == "SLEWRATE";
+                    // setting"。ヒューズは FAST のまま）。GW5AT-60B は、既定が SLOW で SSTL・HSTL の出力だけ FAST、CST の
+                    // SLEW_RATE に従う（SSTL15 で比べた）
+                    let v = if a == "SLEWRATE" && is_60b { if sstl && bel.is_output { "FAST" } else { "SLOW" } } else { v };
+                    let v = if a == "DIFFRESISTOR" && diff_term { "ON" } else { v };
+                    let ignore = bel.is_output && a == "SLEWRATE" && !is_60b;
                     let v = if ignore { v } else { bel.attrs.get(a).filter(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or(v) };
                     // OEN が GND（いつも出す）の TBUF は、公式ツールでは OBUF と同じく ODMUX_1 = 1（gowin_pack は UNKNOWN）
                     let v = if a == "ODMUX_1" && bel.oen.as_deref() == Some("GND") { "1" } else { v };
@@ -1664,6 +1688,18 @@ impl Packer<'_> {
                 };
                 db.add_attr_val("IOB", "iob", "IO_TYPE", &io_type, &mut av)?;
                 db.add_attr_val("IOB", "iob", "BANK_VCCIO", bank.bank_vccio().unwrap(), &mut av)?;
+                if diff_term {
+                    db.add_attr_val("IOB", "iob", "DIFF_RESISTOR_VALUE", "100", &mut av)?;
+                }
+                // GW5AT-60B の SSTL・HSTL の出力は、既定値の表に SLEWRATE がなくても FAST（CST の SLEW_RATE に従う）
+                if is_60b && sstl && bel.is_output && !defaults.iter().any(|(a, _)| *a == "SLEWRATE") {
+                    let v = bel.attrs.get("SLEWRATE").filter(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or("FAST");
+                    db.add_attr_val("IOB", "iob", "SLEWRATE", v, &mut av)?;
+                }
+                // GW5AT-60B の公式ツールは、擬似差動の IO の P・N 両側に、このビット（attrids の名前は IOB_GW5_ADC_DYN_IN）を立てる
+                if is_60b && bel.pseudo_diff {
+                    db.add_attr_val("IOB", "iob", "IOB_GW5_ADC_DYN_IN", "ENABLE", &mut av)?;
+                }
                 // GW5A-25A の公式ツールは、入力のある IO にはいつも DISELMUX を書く
                 if bel.hclk || (is_25a && matches!(bel.typ.as_str(), "IBUF" | "IOBUF")) {
                     db.add_attr_val("IOB", "iob", "IOB_UNKNOWN67", "DISELMUX", &mut av)?;
@@ -1950,5 +1986,20 @@ mod hclk_twin_tests {
         assert!(x0y1["L2HCLK22"].contains(&(10, 4)));
         // 1 つのタイルにしか載っていない MUX は対象外
         assert!(!twins.contains_key(&(1, 0, "HCLK_MUX_BETA21".to_string())));
+    }
+}
+
+#[cfg(test)]
+mod pseudo_diff_tests {
+    use super::pseudo_diff_base;
+
+    #[test]
+    fn base_names() {
+        assert_eq!(pseudo_diff_base("SSTL_D"), "SSTL");
+        assert_eq!(pseudo_diff_base("SSTL15D_I"), "SSTL15_I");
+        assert_eq!(pseudo_diff_base("HSTL18D_II"), "HSTL18_II");
+        assert_eq!(pseudo_diff_base("SSTL15D"), "SSTL15");
+        assert_eq!(pseudo_diff_base("SSTL15_I"), "SSTL15_I");
+        assert_eq!(pseudo_diff_base("LVDS25"), "LVDS25");
     }
 }
