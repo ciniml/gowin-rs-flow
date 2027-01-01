@@ -96,6 +96,9 @@ pub struct PlaceOptions {
     /// 大域配置をしたときの焼きなましの初期温度の係数（`t0_scale` の代わり）と、探索範囲の初期値（デバイスの大きさに対する割合）。
     pub global_t0: f64,
     pub global_rlim: f64,
+    /// 前の配置（`hint`）から始めるときの初期温度と探索範囲（`global_t0`・`global_rlim` と同じ尺度）。
+    pub hint_t0: f64,
+    pub hint_rlim: f64,
     /// 普通の IO に使う兼用ピンの種類（`SSPI`・`MSPI`・`READY`・`DONE`・`JTAG`。公式ツールの use_sspi_as_gpio など）。
     pub gpio_pins: Vec<String>,
     /// 焼きなましの LC の移動を GPU（CUDA）で試す。feature `gpu` でビルドしたときだけ使える。
@@ -106,6 +109,9 @@ pub struct PlaceOptions {
     /// クロックのネットの名前と制約の周期（ps。SDC と、PLL などで作ったものはその設定から）。配置の見積もりの良さを、
     /// ビルドの STA と同じ尺度（クロックごとの「必要な周期 / 制約」の最大。制約のないクロックは 1 µs で割る）で比べるのに使う。
     pub clock_periods: Vec<(String, i64)>,
+    /// 前の配置（セルの名前 → タイルとタイルの中の場所。場所が分からなければ u8::MAX）。
+    /// あれば大域配置の代わりにそこから始める（複製のあとのやり直しなど）。
+    pub hint: Option<std::sync::Arc<HashMap<String, (u16, u16, u8)>>>,
 }
 
 impl PlaceOptions {
@@ -134,9 +140,12 @@ impl Default for PlaceOptions {
             global_opts: GlobalOptions::default(),
             global_t0: 0.5,
             global_rlim: 0.15,
+            hint_t0: 0.05,
+            hint_rlim: 0.03,
             gpio_pins: Vec::new(),
             cross: Vec::new(),
             clock_periods: Vec::new(),
+            hint: None,
             cooling: 3.0,
             gpu: false,
         }
@@ -1466,16 +1475,24 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         }
     }
     let nunits = p.lcs.len() + p.chains.len() + p.wides.len() + p.ssrams.len() + pl.dsp_movable.len();
-    let global = opts.global.unwrap_or(nunits >= GLOBAL_UNITS) && global::place(&mut pl, opts.seed, &opts.global_opts);
+    let hinted = opts.hint.as_ref().is_some_and(|h| global::from_hint(&mut pl, h, opts.seed));
+    let global = hinted || (opts.global.unwrap_or(nunits >= GLOBAL_UNITS) && global::place(&mut pl, opts.seed, &opts.global_opts));
     pl.net_cost = (0..pl.d.nets.len()).map(|n| pl.compute_net(n)).collect();
     pl.init_big_nets();
     pl.init_flat();
+    log::debug!("焼きなましの前の配線長の費用: {:.0}", pl.total());
 
     // 焼きなまし
     if nunits > 0 {
         let mut rng = Rng(opts.seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
         // 大域配置のあとは、配置を壊さないように狭い範囲・低い温度から
-        let mut rlim = if global { (cols.max(rows) as f64 * opts.global_rlim).max(3.0) } else { cols.max(rows) as f64 };
+        let mut rlim = if hinted {
+            (cols.max(rows) as f64 * opts.hint_rlim).max(3.0)
+        } else if global {
+            (cols.max(rows) as f64 * opts.global_rlim).max(3.0)
+        } else {
+            cols.max(rows) as f64
+        };
         let wide = opts.wide.unwrap_or(nunits > WIDE_UNITS || opts.effort > 1.0);
         pl.median = if wide { MEDIAN_SHARE } else { 0.0 };
         // 広い探索が要るほど大きな設計では、試行を減らすと配線できなくなる
@@ -1494,7 +1511,13 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
             }
             let m = deltas.iter().sum::<f64>() / deltas.len().max(1) as f64;
             let v = deltas.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / deltas.len().max(1) as f64;
-            (if global { opts.global_t0 } else { opts.t0_scale }) * v.sqrt().max(0.1)
+            (if hinted {
+                opts.hint_t0
+            } else if global {
+                opts.global_t0
+            } else {
+                opts.t0_scale
+            }) * v.sqrt().max(0.1)
         };
         let rmax = cols.max(rows) as f64;
         let t0 = std::time::Instant::now();

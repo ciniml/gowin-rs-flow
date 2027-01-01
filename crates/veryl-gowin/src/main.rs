@@ -157,6 +157,9 @@ enum Cmd {
         /// 配置の焼きなましの LC の移動を GPU（CUDA）で試す（feature `gpu` でビルドしたときだけ。doc/gpu.md）
         #[arg(long)]
         gpu: bool,
+        /// この配置済みネットリストの位置から始める（大域配置の代わり。焼きなましの試行は減らす）
+        #[arg(long)]
+        start: Option<PathBuf>,
     },
     /// 配置配線済みネットリストの静的タイミング解析
     Sta {
@@ -734,11 +737,22 @@ fn pnr(
     ticket: Option<&Ticket>,
     sdc: &gowin_sta::sdc::Sdc,
     cross: &ClockInfo,
+    start: Option<&Start>,
 ) -> Result<(serde_json::Value, Vec<String>)> {
     let mut log = Vec::new();
     let t = std::time::Instant::now();
-    let mut opts =
-        gowin_place::PlaceOptions { seed, effort, io_ff: model.io_ff, gpio_pins: model.gpio_pins.clone(), gpu: model.gpu, cross: cross.0.clone(), clock_periods: cross.1.clone(), ..Default::default() };
+    let effort = if start.is_some() { effort * START_EFFORT } else { effort };
+    let mut opts = gowin_place::PlaceOptions {
+        seed,
+        effort,
+        io_ff: model.io_ff,
+        gpio_pins: model.gpio_pins.clone(),
+        gpu: model.gpu,
+        cross: cross.0.clone(),
+        clock_periods: cross.1.clone(),
+        hint: start.map(|s| s.pos.clone()),
+        ..Default::default()
+    };
     if fast {
         opts = opts.fast();
     }
@@ -768,6 +782,8 @@ fn pnr(
                 "global" => opts.global = Some(v > 0.0),
                 "global_t0" => opts.global_t0 = v,
                 "global_rlim" => opts.global_rlim = v,
+                "hint_t0" => opts.hint_t0 = v,
+                "hint_rlim" => opts.hint_rlim = v,
                 "density" => opts.global_opts.density = v,
                 "global_iters" => opts.global_opts.iters = v as usize,
                 _ => anyhow::bail!("GOWIN_PLACE_OPTS: 知らない設定 {k}"),
@@ -821,6 +837,37 @@ type CrossRel = (String, gowin_sta::delay::Edge, String, gowin_sta::delay::Edge,
 /// 関係のあるクロックの組と、クロックのネットの名前と制約の周期（[`gowin_place::PlaceOptions::clock_periods`]）。
 type ClockInfo = (Vec<CrossRel>, Vec<(String, i64)>);
 
+/// 複製のあと、前の配置から始めた結果が制約に届かないときに、最初からの配置も試す上限（最初の配置配線の秒数）。
+const FRESH_RETRY_SECS: f64 = 120.0;
+
+/// 前の配置から始めるときの焼きなましの試行の倍率。
+const START_EFFORT: f64 = 0.25;
+
+/// 前の配置（[`gowin_place::PlaceOptions::hint`]）。
+struct Start {
+    pos: Arc<std::collections::HashMap<String, (u16, u16, u8)>>,
+}
+
+impl Start {
+    /// 配置済みネットリストのセルの NEXTPNR_BEL（`X<x>Y<y>/...`）から。
+    fn from_placed(placed: &serde_json::Value) -> Start {
+        let mut pos = std::collections::HashMap::new();
+        for m in placed["modules"].as_object().into_iter().flat_map(|m| m.values()) {
+            for (name, c) in m["cells"].as_object().into_iter().flatten() {
+                let Some(bel) = c["attributes"]["NEXTPNR_BEL"].as_str() else { continue };
+                let Some((xy, b)) = bel.split_once('/') else { continue };
+                let Some((x, y)) = xy.strip_prefix('X').and_then(|r| r.split_once('Y')) else { continue };
+                // タイルの中の場所（LUT3・DFF3 などの末尾の数字）。なければ u8::MAX
+                let z = b.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(u8::MAX);
+                if let (Ok(x), Ok(y)) = (x.parse(), y.parse()) {
+                    pos.insert(name.clone(), (x, y, z));
+                }
+            }
+        }
+        Start { pos: Arc::new(pos) }
+    }
+}
+
 /// 合成したネットリストから、関係のあるクロックの組とクロックの制約を求める（配置の前に 1 回）。
 fn cross_rels(model: &PnrModel, netlist: &serde_json::Value, sdc: &gowin_sta::sdc::Sdc) -> Result<ClockInfo> {
     let t = gowin_sta::pnr::load(&model.arch, &model.dm, netlist, &|c, p| gowin_route::bel_pin(c, p))?;
@@ -871,15 +918,16 @@ fn pnr_best(
     tries: usize,
     fast: bool,
     sdc: &gowin_sta::sdc::Sdc,
+    start: Option<&Start>,
 ) -> Result<(serde_json::Value, gowin_sta::pnr::PnrTiming, gowin_sta::graph::Analysis)> {
     let mut effort = 1.0;
-    let mut r = pnr_seeds(model, netlist, top, cst, device, seed, tries, fast, effort, sdc);
+    let mut r = pnr_seeds(model, netlist, top, cst, device, seed, tries, fast, effort, sdc, start);
     if let Err(e) = &r
         && e.is::<gowin_route::router::Congested>()
     {
         eprintln!("{e}。配置の試行を {RETRY_EFFORT} 倍にしてやり直す");
         effort = RETRY_EFFORT;
-        r = pnr_seeds(model, netlist, top, cst, device, seed, tries, fast, effort, sdc);
+        r = pnr_seeds(model, netlist, top, cst, device, seed, tries, fast, effort, sdc, start);
     }
     // IO ロジックのリセットの到着が FCLK の周期の倍数に近いと、IO ごとに動き出す拍がずれることがある（実機の DDR3）。
     // 近すぎればシードを変えてやり直す
@@ -910,7 +958,7 @@ fn pnr_best(
             "IO ロジックのリセットの到着が FCLK の周期の倍数に近い（{:.3} ns 未満）ので、シード {next} からやり直す",
             gowin_sta::pnr::RESET_EDGE_GUARD as f64 / 1000.0
         );
-        r = pnr_seeds(model, netlist, top, cst, device, next, tries, fast, effort, sdc);
+        r = pnr_seeds(model, netlist, top, cst, device, next, tries, fast, effort, sdc, start);
         round += 1;
     }
     r
@@ -950,6 +998,7 @@ fn pnr_seeds(
     fast: bool,
     effort: f64,
     sdc: &gowin_sta::sdc::Sdc,
+    start: Option<&Start>,
 ) -> Result<(serde_json::Value, gowin_sta::pnr::PnrTiming, gowin_sta::graph::Analysis)> {
     let tries = tries.max(1);
     let t = std::time::Instant::now();
@@ -965,7 +1014,7 @@ fn pnr_seeds(
                 let lost = runner.clone();
                 let ticket = gate.as_ref().map(|g| g.ticket(k as usize));
                 let h = s.spawn(move || -> Result<_> {
-                    let (routed, log) = pnr(model, netlist, top, cst, device, seed + k, fast, effort, r, ticket.as_ref(), sdc, cross)?;
+                    let (routed, log) = pnr(model, netlist, top, cst, device, seed + k, fast, effort, r, ticket.as_ref(), sdc, cross, start)?;
 
                     let (tm, a) = sta_with(&model.arch, &model.dm, &routed, sdc)?;
                     if let (Some(t), Some(r)) = (&ticket, lost) {
@@ -1138,7 +1187,12 @@ fn main() -> Result<()> {
                 anyhow::bail!("配線がモデルと合わない");
             }
         }
-        Cmd::Pnr { netlist, output, cst, device, family, top, seed, gpio_pins, sdc, tries, route, gpu } => {
+        Cmd::Pnr { netlist, output, cst, device, family, top, seed, gpio_pins, sdc, tries, route, gpu, start } => {
+            let start = match start {
+                Some(f) => Some(Start::from_placed(&serde_json::from_str(&std::fs::read_to_string(f)?)?)),
+                None => None,
+            };
+            let start = start.as_ref();
             let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&netlist)?)?;
             let mut model = PnrModel::load(&family, &device)?;
             model.gpio_pins = gpio_pins;
@@ -1157,12 +1211,12 @@ fn main() -> Result<()> {
             };
             if tries > 1 {
                 let cst = std::fs::read_to_string(&cst)?;
-                let (routed, _, _) = pnr_seeds(&model, &json, top.as_deref(), &cst, &device, seed, tries, false, 1.0, &sdc)?;
+                let (routed, _, _) = pnr_seeds(&model, &json, top.as_deref(), &cst, &device, seed, tries, false, 1.0, &sdc, start)?;
                 std::fs::write(&output, serde_json::to_string(&routed)?)?;
                 return Ok(());
             }
             let cross = cross_rels(&model, &json, &sdc)?;
-            let (placed, log) = pnr(&model, &json, top.as_deref(), &std::fs::read_to_string(&cst)?, &device, seed, false, 1.0, None, None, &sdc, &cross)?;
+            let (placed, log) = pnr(&model, &json, top.as_deref(), &std::fs::read_to_string(&cst)?, &device, seed, false, 1.0, None, None, &sdc, &cross, start)?;
             for l in log {
                 eprintln!("{l}");
             }
@@ -1224,12 +1278,13 @@ fn main() -> Result<()> {
                 std::fs::write(out_dir.join("mapped.json"), if tagged { serde_json::to_string(&mapped)? } else { mapped_s })?;
                 Ok(mapped)
             };
-            let place = |d: &wir::Design, tries: usize, fast: bool| -> Result<_> {
+            let place_from = |d: &wir::Design, tries: usize, fast: bool, start: Option<&Start>| -> Result<_> {
                 check(d)?;
                 eprintln!("合成: {}", d.stats().iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("、"));
                 let mapped = write_mapped(d)?;
-                pnr_best(&model, &mapped, Some(&d.top), &cst, &device, seed, tries, fast, &sdc)
+                pnr_best(&model, &mapped, Some(&d.top), &cst, &device, seed, tries, fast, &sdc, start)
             };
+            let place = |d: &wir::Design, tries: usize, fast: bool| place_from(d, tries, fast, None);
             let full = tries.unwrap_or(8);
             // 制約に余裕があれば、最大周波数を伸ばすための探索は要らない
             let quick = relaxed && tries.is_none() && !fast;
@@ -1276,8 +1331,26 @@ fn main() -> Result<()> {
                 if let Some(r) = replicate::replicate(&mut d2, routed, t, &sdc) {
                     eprintln!("タイミング: 違反の経路の上のファンアウトの大きいネット {} 本の元のセルを複製した（写し {} 個）。配置配線をやり直す", r.nets, r.copies);
                     let before = timing_score(a);
-                    let res2 = place(&d2, full, fast);
+                    // 複製の組分けは今の配置の位置で決めたので、今の配置から始める（写しはつながる先の重心へ）
+                    let start = Start::from_placed(routed);
+                    let mut res2 = place_from(&d2, full, fast, Some(&start));
                     lap("配置配線（複製のあと）", &mut laps);
+                    // 前の配置から始めると、探索が狭いので良くならないことがある。そのときは最初から配置し直して、良い方を採る
+                    let score2 = |r: &Result<(serde_json::Value, gowin_sta::pnr::PnrTiming, gowin_sta::graph::Analysis)>| r.as_ref().map_or(f64::INFINITY, |(_, _, a)| timing_score(a));
+                    // 最初の配置配線が短い（小さな設計）なら、制約に届かないときも最初からの配置を試す
+                    let first_secs: f64 = laps.iter().filter(|x| x.0.starts_with("配置配線")).map(|x| x.1).sum();
+                    let short = first_secs <= FRESH_RETRY_SECS && res2.as_ref().is_ok_and(|(_, _, a)| violates(a));
+                    if score2(&res2) >= before || short {
+                        eprintln!(
+                            "前の配置から始めた結果が{}ので、最初から配置し直す",
+                            if score2(&res2) >= before { "複製の前より良くない" } else { "制約に届かず、最初からの配置も短い" }
+                        );
+                        let res3 = place(&d2, full, fast);
+                        lap("配置配線（複製のあと、最初から）", &mut laps);
+                        if score2(&res3) < score2(&res2) {
+                            res2 = res3;
+                        }
+                    }
                     match &res2 {
                         Ok((_, _, a2)) if timing_score(a2) < before => {
                             eprintln!("複製した結果を使う");

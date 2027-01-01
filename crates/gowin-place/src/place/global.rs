@@ -13,6 +13,7 @@
 //! 置けなければ（ほとんど埋まった設計など）何も変えずに false を返し、もとの初期配置のまま焼きなます。
 
 use super::{Occ, Placer, Unit};
+use std::collections::HashMap;
 use crate::region;
 
 /// 大域配置の設定。
@@ -47,7 +48,24 @@ pub(super) fn place(pl: &mut Placer, seed: u64, o: &GlobalOptions) -> bool {
     ok
 }
 
-fn place_inner(pl: &mut Placer, seed: u64, o: &GlobalOptions) -> bool {
+/// ネット: 変数の並びと、固定の点の和と数。
+struct Net {
+    vars: Vec<usize>,
+    fx: f64,
+    fy: f64,
+    nf: f64,
+    w: f64,
+}
+
+/// 位置の変数・動かすサイトの組・ネットと、変数ごとのネット。
+struct Setup {
+    vars: Vec<Var>,
+    site_vars: Vec<usize>,
+    nets: Vec<Net>,
+    var_nets: Vec<Vec<usize>>,
+}
+
+fn setup(pl: &Placer) -> Option<Setup> {
     let (nl, nc, nw) = (pl.p.lcs.len(), pl.p.chains.len(), pl.p.wides.len());
     // DSP の鎖があれば DSP のサイトは動かさない（鎖の向きの制約）。BSRAM（種類 1）は動かす
     let dsp_cas = pl.p.dsp.cas.iter().any(|c| c.0 || c.1);
@@ -64,7 +82,7 @@ fn place_inner(pl: &mut Placer, seed: u64, o: &GlobalOptions) -> bool {
     vars.extend(site_vars.iter().map(|_| Var::Site));
     let nv = vars.len();
     if nv < 2 {
-        return false;
+        return None;
     }
     // 単位 → 変数（なければ固定の位置）
     let mut group_var = vec![usize::MAX; pl.p.dsp.sites.len()];
@@ -83,14 +101,6 @@ fn place_inner(pl: &mut Placer, seed: u64, o: &GlobalOptions) -> bool {
             _ => None,
         }
     };
-    // ネット: (変数の並び, 固定の点の和と数)
-    struct Net {
-        vars: Vec<usize>,
-        fx: f64,
-        fy: f64,
-        nf: f64,
-        w: f64,
-    }
     let mut nets = Vec::new();
     for (n, us) in pl.net_units.iter().enumerate() {
         if us.len() < 2 {
@@ -120,6 +130,41 @@ fn place_inner(pl: &mut Placer, seed: u64, o: &GlobalOptions) -> bool {
             var_nets[v].push(i);
         }
     }
+    Some(Setup { vars, site_vars, nets, var_nets })
+}
+
+/// ネットの重心 `cents` から、変数 `v` を引く先（錨 `(ax, ay)` を重み `alpha` で含む）。
+fn pull(s: &Setup, cents: &[(f64, f64)], v: usize, anchor: (f64, f64, f64)) -> Option<(f64, f64)> {
+    let (mut sx, mut sy, mut sw) = (anchor.2 * anchor.0, anchor.2 * anchor.1, anchor.2);
+    for &i in &s.var_nets[v] {
+        let w = s.nets[i].w;
+        sx += w * cents[i].0;
+        sy += w * cents[i].1;
+        sw += w;
+    }
+    (sw > 0.0).then(|| (sx / sw, sy / sw))
+}
+
+fn centroids(s: &Setup, px: &[f64], py: &[f64]) -> Vec<(f64, f64)> {
+    s.nets
+        .iter()
+        .map(|n| {
+            let (mut sx, mut sy) = (n.fx, n.fy);
+            for &v in &n.vars {
+                sx += px[v];
+                sy += py[v];
+            }
+            let k = n.vars.len() as f64 + n.nf;
+            (sx / k, sy / k)
+        })
+        .collect()
+}
+
+fn place_inner(pl: &mut Placer, seed: u64, o: &GlobalOptions) -> bool {
+    let (nl, nc, nw) = (pl.p.lcs.len(), pl.p.chains.len(), pl.p.wides.len());
+    let Some(st) = setup(pl) else { return false };
+    let (vars, site_vars) = (&st.vars, &st.site_vars);
+    let nv = vars.len();
     // 面積（LC の場所の数）と、領域の制約
     let area = |v: usize| -> f64 {
         match vars[v] {
@@ -196,28 +241,10 @@ fn place_inner(pl: &mut Placer, seed: u64, o: &GlobalOptions) -> bool {
     for it in 0..o.iters {
         // 下限: ネットの重心へ
         for _ in 0..if it == 0 { 30 } else { 6 } {
-            let cents: Vec<(f64, f64)> = nets
-                .iter()
-                .map(|n| {
-                    let (mut sx, mut sy) = (n.fx, n.fy);
-                    for &v in &n.vars {
-                        sx += px[v];
-                        sy += py[v];
-                    }
-                    let k = n.vars.len() as f64 + n.nf;
-                    (sx / k, sy / k)
-                })
-                .collect();
+            let cents = centroids(&st, &px, &py);
             for v in 0..nv {
-                let (mut sx, mut sy, mut sw) = (alpha * ax[v], alpha * ay[v], alpha);
-                for &i in &var_nets[v] {
-                    let w = nets[i].w;
-                    sx += w * cents[i].0;
-                    sy += w * cents[i].1;
-                    sw += w;
-                }
-                if sw > 0.0 {
-                    (px[v], py[v]) = clamp_reg(v, (sx / sw, sy / sw));
+                if let Some(q) = pull(&st, &cents, v, (ax[v], ay[v], alpha)) {
+                    (px[v], py[v]) = clamp_reg(v, q);
                 }
             }
         }
@@ -239,7 +266,7 @@ fn place_inner(pl: &mut Placer, seed: u64, o: &GlobalOptions) -> bool {
 
     // 置く。失敗したら元に戻す
     let saved = (pl.occ.clone(), pl.lc_loc.clone(), pl.chain_loc.clone(), pl.wide_loc.clone(), pl.dsp_site.clone());
-    if legalize(pl, &vars, &ax, &ay, &mut rng) {
+    if legalize(pl, vars, &ax, &ay, &[], &mut rng) {
         let sites = assign_sites(pl, &site_vars, &(nl + nc + nw..nv).map(|v| (ax[v], ay[v])).collect::<Vec<_>>());
         apply_sites(pl, &site_vars, &sites);
         true
@@ -433,7 +460,99 @@ fn around(x: f64, y: f64, cols: usize, rows: usize, mut f: impl FnMut(usize, usi
     false
 }
 
-fn legalize(pl: &mut Placer, vars: &[Var], ax: &[f64], ay: &[f64], rng: &mut super::Rng) -> bool {
+/// 前の配置（セルの名前 → タイル）から始める。前の配置にない単位（複製した写しなど）は、つながる単位の位置の重心へ。
+/// 前の配置にある LC を先に置くので、それらはほぼ元のタイルに戻る。置けなければ何も変えずに false。
+pub(super) fn from_hint(pl: &mut Placer, hint: &HashMap<String, (u16, u16, u8)>, seed: u64) -> bool {
+    let t0 = std::time::Instant::now();
+    let Some(st) = setup(pl) else { return false };
+    let nv = st.vars.len();
+    let at = |c: crate::design::CellId| hint.get(&pl.d.cells[c].name).map(|&(x, y, _)| (x as f64, y as f64));
+    let mean = |ps: Vec<(f64, f64)>| (!ps.is_empty()).then(|| (ps.iter().map(|p| p.0).sum::<f64>() / ps.len() as f64, ps.iter().map(|p| p.1).sum::<f64>() / ps.len() as f64));
+    let mut k = 0;
+    let known: Vec<Option<(f64, f64)>> = st
+        .vars
+        .iter()
+        .map(|&v| match v {
+            Var::Lc(i) => at(pl.p.lcs[i].lut).or_else(|| pl.p.lcs[i].ff.and_then(at)),
+            // チェーンは先頭の ALU のタイル（legalize は中央を目標にするので、その分ずらす）
+            Var::Chain(i) => {
+                let c = &pl.p.chains[i];
+                c.alus.first().and_then(|&a| at(a)).map(|(x, y)| (x + (c.tiles() as f64 - 1.0) / 2.0, y))
+            }
+            // MUX2_LUT の組は基準の LUT のタイル
+            Var::Wide(i) => pl.p.wides[i].luts.first().and_then(|&c| at(c)),
+            Var::Site => {
+                let g = pl.dsp_movable[st.site_vars[k]];
+                k += 1;
+                mean(pl.dsp_group[g].iter().filter_map(|&j| at(pl.p.dsp.cells[j].0)).collect())
+            }
+        })
+        .collect();
+    let nknown = known.iter().filter(|p| p.is_some()).count();
+    if nknown * 2 < nv {
+        log::info!("前の配置: 単位 {nv} のうち {nknown} しか見つからないので使わない");
+        return false;
+    }
+    let (cx, cy) = (pl.cols as f64 / 2.0, pl.rows as f64 / 2.0);
+    let mut px: Vec<f64> = known.iter().map(|p| p.map_or(cx, |p| p.0)).collect();
+    let mut py: Vec<f64> = known.iter().map(|p| p.map_or(cy, |p| p.1)).collect();
+    // 前の配置にないものだけ、つながるものの重心へ（前の配置にあるものは動かさない）
+    for _ in 0..30 {
+        let cents = centroids(&st, &px, &py);
+        for v in (0..nv).filter(|&v| known[v].is_none()) {
+            if let Some(q) = pull(&st, &cents, v, (0.0, 0.0, 0.0)) {
+                (px[v], py[v]) = q;
+            }
+        }
+    }
+    // LC は前の配置のタイルの中の場所を先に試す（FF を置けない場所や制御信号の組のそろい方を保つ）
+    let first: Vec<Option<usize>> = st
+        .vars
+        .iter()
+        .zip(&known)
+        .map(|(&v, k)| {
+            k.as_ref()?;
+            if let Var::Wide(i) = v {
+                let z = pl.p.wides[i].luts.first().and_then(|&c| hint.get(&pl.d.cells[c].name)).map(|h| h.2).filter(|&z| z < 8);
+                return Some(z.map_or(usize::MAX, |z| z as usize));
+            }
+            let Var::Lc(i) = v else { return Some(usize::MAX) };
+            let l = &pl.p.lcs[i];
+            let z = hint.get(&pl.d.cells[l.lut].name).map(|h| h.2).filter(|&z| z < 8).or_else(|| l.ff.and_then(|f| hint.get(&pl.d.cells[f].name)).map(|h| h.2).filter(|&z| z < 8));
+            Some(z.map_or(usize::MAX, |z| z as usize))
+        })
+        .collect();
+    let mut rng = super::Rng(seed.wrapping_mul(0xD1B54A32D192ED03) | 1);
+    let saved = (pl.occ.clone(), pl.lc_loc.clone(), pl.chain_loc.clone(), pl.wide_loc.clone(), pl.dsp_site.clone());
+    let ok = legalize(pl, &st.vars, &px, &py, &first, &mut rng);
+    if ok {
+        let sites = assign_sites(pl, &st.site_vars, &(nv - st.site_vars.len()..nv).map(|v| (px[v], py[v])).collect::<Vec<_>>());
+        apply_sites(pl, &st.site_vars, &sites);
+        let (mut moved, mut dist) = (0usize, 0.0f64);
+        for (v, &u) in st.vars.iter().enumerate() {
+            let (Some((hx, hy)), Var::Lc(i)) = (known[v], u) else { continue };
+            let (x, y, _) = pl.lc_loc[i];
+            let d = (x as f64 - hx).abs() + (y as f64 - hy).abs();
+            if d > 0.0 {
+                moved += 1;
+                dist += d;
+            }
+        }
+        log::info!("前の配置から始める: 元のタイルから動いた LC {moved}（平均 {:.1} タイル）", dist / moved.max(1) as f64);
+    } else {
+        (pl.occ, pl.lc_loc, pl.chain_loc, pl.wide_loc, pl.dsp_site) = saved;
+    }
+    log::info!(
+        "前の配置から始める: {}（単位 {nv}、前の配置にないもの {}、{:.2} 秒）",
+        if ok { "済み" } else { "置けないので使わない" },
+        nv - nknown,
+        t0.elapsed().as_secs_f64()
+    );
+    ok
+}
+
+/// `first` が Some の LC を先に置き、その値（8 未満なら）のタイルの中の場所を先に試す（空なら全部ばらばらの順）。
+fn legalize(pl: &mut Placer, vars: &[Var], ax: &[f64], ay: &[f64], first: &[Option<usize>], rng: &mut super::Rng) -> bool {
     let (cols, rows) = (pl.cols, pl.rows);
     for o in pl.occ.iter_mut().flatten().flatten() {
         if matches!(o, Occ::Lc(_) | Occ::Chain(_) | Occ::Wide(_)) {
@@ -467,8 +586,9 @@ fn legalize(pl: &mut Placer, vars: &[Var], ax: &[f64], ay: &[f64], rng: &mut sup
         let Var::Wide(i) = vars[v] else { unreachable!() };
         let step = pl.p.wides[i].step();
         let mut at = None;
+        let pz = first.get(v).copied().flatten().filter(|&z| z < 8 && z % step == 0);
         around(ax[v], ay[v], cols, rows, |tx, ty| {
-            for z0 in (0..8).step_by(step) {
+            for z0 in pz.into_iter().chain((0..8).step_by(step).filter(|&z| Some(z) != pz)) {
                 if pl.wide_in_range(i, (tx, ty, z0)) && pl.wide_slots(i, (tx, ty, z0)).iter().all(|&(x, y, z)| pl.occ[y][x][z] == Occ::Free) {
                     at = Some((tx, ty, z0));
                     return true;
@@ -487,14 +607,18 @@ fn legalize(pl: &mut Placer, vars: &[Var], ax: &[f64], ay: &[f64], rng: &mut sup
     for k in (1..lcs.len()).rev() {
         lcs.swap(k, rng.below(k + 1));
     }
+    if !first.is_empty() {
+        lcs.sort_by_key(|&v| first[v].is_none());
+    }
     for v in lcs {
         let Var::Lc(i) = vars[v] else { unreachable!() };
         let mut at = None;
+        let pz = first.get(v).copied().flatten().filter(|&z| z < 8);
         around(ax[v], ay[v], cols, rows, |tx, ty| {
             if !pl.logic[ty][tx] || !pl.lc_reg_ok(i, tx, ty) {
                 return false;
             }
-            for z in 0..8 {
+            for z in pz.into_iter().chain((0..8).filter(|&z| Some(z) != pz)) {
                 if pl.occ[ty][tx][z] == Occ::Free && pl.lc_can_go(i, tx, ty, z) {
                     pl.occ[ty][tx][z] = Occ::Lc(i);
                     if pl.slice_ok(tx, ty, z) {
