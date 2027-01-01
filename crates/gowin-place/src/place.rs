@@ -14,7 +14,8 @@ use crate::pack::{Packed, ff_key};
 use crate::region;
 use crate::timing::{DelayTable, build_graph};
 use gowin_sta::delay::{Delay, DelayModel};
-use gowin_sta::graph::TimingGraph;
+use gowin_sta::delay::Edge;
+use gowin_sta::graph::{Domain, Rel, TimingGraph};
 
 mod global;
 pub use global::GlobalOptions;
@@ -99,6 +100,9 @@ pub struct PlaceOptions {
     pub gpio_pins: Vec<String>,
     /// 焼きなましの LC の移動を GPU（CUDA）で試す。feature `gpu` でビルドしたときだけ使える。
     pub gpu: bool,
+    /// 関係のあるクロックの組（送り側のネットの名前・端、受け側のネットの名前・端、端の関係）。
+    /// またぐ経路の重要度を、端の間隔に対する必要な間隔の割合にする（[`gowin_sta::pnr::PnrTiming::relations`]）。
+    pub cross: Vec<(String, Edge, String, Edge, Rel)>,
 }
 
 impl PlaceOptions {
@@ -128,6 +132,7 @@ impl Default for PlaceOptions {
             global_t0: 0.5,
             global_rlim: 0.15,
             gpio_pins: Vec::new(),
+            cross: Vec::new(),
             cooling: 3.0,
             gpu: false,
         }
@@ -789,7 +794,12 @@ impl Placer<'_> {
             self.wires[i].delay = v;
             route[self.conns[i].pin] = Delay { min: v as i64, max: v as i64 };
         }
-        let a = g.analyze(&route, &|_| None, &|_, _| None);
+        let d = self.d;
+        let rel = |a: Domain, b: Domain| {
+            let (na, nb) = (&d.nets[a.net].name, &d.nets[b.net].name);
+            opts.cross.iter().find(|x| x.1 == a.edge && x.3 == b.edge && &x.0 == na && &x.2 == nb).map(|x| x.4)
+        };
+        let a = g.analyze(&route, &|_| None, &rel);
         let mut tc = 0.0;
         for (c, w) in self.conns.iter().zip(&mut self.wires) {
             w.crit = (a.crit[c.pin] as f64).powf(exp);

@@ -570,12 +570,12 @@ fn route_timing(
     nets: &[gowin_route::router::RouteNet],
     runner: Option<Arc<Runner>>,
     fast: bool,
+    sdc: &gowin_sta::sdc::Sdc,
 ) -> Result<Vec<gowin_route::router::NetRoute>> {
     use std::collections::HashMap;
     let (arch, dm) = (&model.arch, &model.dm);
     let mut t = gowin_sta::pnr::load(arch, dm, placed, &|c, p| gowin_route::bel_pin(c, p))?;
     let by_name: HashMap<String, usize> = t.net_names.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
-    let none = gowin_sta::sdc::Sdc::default();
     let mut opts = gowin_route::router::RouterOptions { quiet: runner.is_some(), runner, ..Default::default() };
     if fast {
         opts.refine_iters = 1;
@@ -602,7 +602,8 @@ fn route_timing(
                 t.set_net_route(arch, dm, n, &r.pips);
             }
         }
-        let a = t.analyze(&none);
+        // 重要度は関係のあるクロックをまたぐ経路も含む（制約は、それを見つけるのに使う）
+        let a = t.analyze(sdc);
         nets.iter()
             .map(|net| {
                 let mut m: HashMap<_, f32> = HashMap::new();
@@ -633,12 +634,14 @@ fn pnr(
     fast: bool,
     effort: f64,
     runner: Option<Arc<Runner>>,
-    gate: Option<(&Ticket, &gowin_sta::sdc::Sdc)>,
+    ticket: Option<&Ticket>,
+    sdc: &gowin_sta::sdc::Sdc,
+    cross: &[CrossRel],
 ) -> Result<(serde_json::Value, Vec<String>)> {
     let mut log = Vec::new();
     let t = std::time::Instant::now();
     let mut opts =
-        gowin_place::PlaceOptions { seed, effort, io_ff: model.io_ff, gpio_pins: model.gpio_pins.clone(), gpu: model.gpu, ..Default::default() };
+        gowin_place::PlaceOptions { seed, effort, io_ff: model.io_ff, gpio_pins: model.gpio_pins.clone(), gpu: model.gpu, cross: cross.to_vec(), ..Default::default() };
     if fast {
         opts = opts.fast();
     }
@@ -680,7 +683,7 @@ fn pnr(
         log.push(format!("配置後の見積もり: {:.2} MHz", 1e6 / pr.est_period as f64));
     }
     let mut placed = pr.json;
-    if let Some((ticket, sdc)) = gate
+    if let Some(ticket) = ticket
         && !ticket.wait(estimate_score(model, &placed, &pr.est_clocks, sdc)?)
     {
         return Err(Passed.into());
@@ -708,11 +711,20 @@ fn pnr(
     ));
     let nets = gowin_route::pnrjson::extract_nets(arch, &placed)?;
     let t = std::time::Instant::now();
-    let routes = route_timing(model, &placed, &nets.nets, runner, fast)?;
+    let routes = route_timing(model, &placed, &nets.nets, runner, fast, sdc)?;
     let npips: usize = routes.iter().map(|r| r.pips.len()).sum();
     log.push(format!("配線: ネット {}、PIP {}（{:.2} 秒）", nets.nets.len(), npips, t.elapsed().as_secs_f64()));
     gowin_route::pnrjson::write_routing(arch, &mut placed, &nets.nets, &routes);
     Ok((placed, log))
+}
+
+/// 関係のあるクロックの組（[`gowin_place::PlaceOptions::cross`]）。
+type CrossRel = (String, gowin_sta::delay::Edge, String, gowin_sta::delay::Edge, gowin_sta::graph::Rel);
+
+/// 合成したネットリストから、関係のあるクロックの組を求める（配置の前に 1 回）。
+fn cross_rels(model: &PnrModel, netlist: &serde_json::Value, sdc: &gowin_sta::sdc::Sdc) -> Result<Vec<CrossRel>> {
+    let t = gowin_sta::pnr::load(&model.arch, &model.dm, netlist, &|c, p| gowin_route::bel_pin(c, p))?;
+    Ok(t.relations(sdc))
 }
 
 /// 配置後の見積もりの良さ（[`timing_score`] と同じ尺度。小さいほど良い）。
@@ -839,6 +851,8 @@ fn pnr_seeds(
     let t = std::time::Instant::now();
     let race = Race::new();
     let gate = model.route_best.filter(|&n| n < tries).map(|n| Gate::new(tries, n));
+    let cross = cross_rels(model, netlist, sdc)?;
+    let cross = &cross;
     let results: Vec<(u64, Option<Arc<Runner>>, Result<_>)> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..tries as u64)
             .map(|k| {
@@ -847,7 +861,7 @@ fn pnr_seeds(
                 let lost = runner.clone();
                 let ticket = gate.as_ref().map(|g| g.ticket(k as usize));
                 let h = s.spawn(move || -> Result<_> {
-                    let (routed, log) = pnr(model, netlist, top, cst, device, seed + k, fast, effort, r, ticket.as_ref().map(|t| (t, sdc)))?;
+                    let (routed, log) = pnr(model, netlist, top, cst, device, seed + k, fast, effort, r, ticket.as_ref(), sdc, cross)?;
 
                     let (tm, a) = sta_with(&model.arch, &model.dm, &routed, sdc)?;
                     if let (Some(t), Some(r)) = (&ticket, lost) {
@@ -1026,17 +1040,18 @@ fn main() -> Result<()> {
             model.gpio_pins = gpio_pins;
             model.route_best = route;
             model.gpu = gpu;
+            let sdc = match sdc {
+                Some(f) => gowin_sta::sdc::parse(&std::fs::read_to_string(f)?)?,
+                None => Default::default(),
+            };
             if tries > 1 {
-                let sdc = match sdc {
-                    Some(f) => gowin_sta::sdc::parse(&std::fs::read_to_string(f)?)?,
-                    None => Default::default(),
-                };
                 let cst = std::fs::read_to_string(&cst)?;
                 let (routed, _, _) = pnr_seeds(&model, &json, top.as_deref(), &cst, &device, seed, tries, false, 1.0, &sdc)?;
                 std::fs::write(&output, serde_json::to_string(&routed)?)?;
                 return Ok(());
             }
-            let (placed, log) = pnr(&model, &json, top.as_deref(), &std::fs::read_to_string(&cst)?, &device, seed, false, 1.0, None, None)?;
+            let cross = cross_rels(&model, &json, &sdc)?;
+            let (placed, log) = pnr(&model, &json, top.as_deref(), &std::fs::read_to_string(&cst)?, &device, seed, false, 1.0, None, None, &sdc, &cross)?;
             for l in log {
                 eprintln!("{l}");
             }
@@ -1331,7 +1346,7 @@ fn main() -> Result<()> {
                 let model = PnrModel::load(&family, &device)?;
                 let nets = gowin_route::pnrjson::extract_nets(&model.arch, &json)?;
                 let t = std::time::Instant::now();
-                let routes = route_timing(&model, &json, &nets.nets, None, false)?;
+                let routes = route_timing(&model, &json, &nets.nets, None, false, &Default::default())?;
                 let npips: usize = routes.iter().map(|r| r.pips.len()).sum();
                 eprintln!("ネット {}、PIP {}（{:.2} 秒）", nets.nets.len(), npips, t.elapsed().as_secs_f64());
                 gowin_route::pnrjson::write_routing(&model.arch, &mut json, &nets.nets, &routes);

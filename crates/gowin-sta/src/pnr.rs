@@ -605,6 +605,24 @@ impl PnrTiming {
         Some(Rel { setup, hold, shift: ba.lat - bb.lat })
     }
 
+    /// 関係のあるクロックの領域の組と端の関係（ネットの名前で。配置を始める前に、合成したネットリストから求めて
+    /// 配置に渡す）。
+    pub fn relations(&self, clocks: &Sdc) -> Vec<(String, Edge, String, Edge, Rel)> {
+        let sdcd = self.sdc_derived(clocks);
+        let ds = &self.graph.domains;
+        let mut v = Vec::new();
+        for &a in ds {
+            for &b in ds {
+                if a.net != b.net
+                    && let Some(r) = self.relation(clocks, &sdcd, a, b)
+                {
+                    v.push((self.net_names[a.net].clone(), a.edge, self.net_names[b.net].clone(), b.edge, r));
+                }
+            }
+        }
+        v
+    }
+
     /// 制約のうち、どのクロックにも当てはまらないもの。
     pub fn unused_constraints<'a>(&self, clocks: &'a Sdc) -> Vec<&'a str> {
         // クロックの領域のネットか、PLL・CLKDIV の入力のネット

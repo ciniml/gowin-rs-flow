@@ -494,7 +494,15 @@ impl TimingGraph {
                 for c in 0..nd {
                     let r = req[at(p, c)];
                     let (dl, dc) = (self.domains[l], self.domains[c]);
-                    if r == i64::MIN || dl.net != dc.net {
+                    if r == i64::MIN {
+                        continue;
+                    }
+                    if dl.net != dc.net {
+                        // 関係のあるクロックをまたぐ経路: 端の間隔に対する必要な間隔の割合
+                        if let Some(x) = relm[l * nd + c] {
+                            let need = a.max + r + x.shift;
+                            *cr = cr.max((need as f32 / x.setup.max(1) as f32).clamp(0.0, 1.0));
+                        }
                         continue;
                     }
                     let need = (a.max + r) * if dl.edge == dc.edge { 1 } else { 2 };
