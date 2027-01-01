@@ -733,12 +733,12 @@ fn pnr(
     runner: Option<Arc<Runner>>,
     ticket: Option<&Ticket>,
     sdc: &gowin_sta::sdc::Sdc,
-    cross: &[CrossRel],
+    cross: &ClockInfo,
 ) -> Result<(serde_json::Value, Vec<String>)> {
     let mut log = Vec::new();
     let t = std::time::Instant::now();
     let mut opts =
-        gowin_place::PlaceOptions { seed, effort, io_ff: model.io_ff, gpio_pins: model.gpio_pins.clone(), gpu: model.gpu, cross: cross.to_vec(), ..Default::default() };
+        gowin_place::PlaceOptions { seed, effort, io_ff: model.io_ff, gpio_pins: model.gpio_pins.clone(), gpu: model.gpu, cross: cross.0.clone(), clock_periods: cross.1.clone(), ..Default::default() };
     if fast {
         opts = opts.fast();
     }
@@ -818,10 +818,17 @@ fn pnr(
 /// 関係のあるクロックの組（[`gowin_place::PlaceOptions::cross`]）。
 type CrossRel = (String, gowin_sta::delay::Edge, String, gowin_sta::delay::Edge, gowin_sta::graph::Rel);
 
-/// 合成したネットリストから、関係のあるクロックの組を求める（配置の前に 1 回）。
-fn cross_rels(model: &PnrModel, netlist: &serde_json::Value, sdc: &gowin_sta::sdc::Sdc) -> Result<Vec<CrossRel>> {
+/// 関係のあるクロックの組と、クロックのネットの名前と制約の周期（[`gowin_place::PlaceOptions::clock_periods`]）。
+type ClockInfo = (Vec<CrossRel>, Vec<(String, i64)>);
+
+/// 合成したネットリストから、関係のあるクロックの組とクロックの制約を求める（配置の前に 1 回）。
+fn cross_rels(model: &PnrModel, netlist: &serde_json::Value, sdc: &gowin_sta::sdc::Sdc) -> Result<ClockInfo> {
     let t = gowin_sta::pnr::load(&model.arch, &model.dm, netlist, &|c, p| gowin_route::bel_pin(c, p))?;
-    Ok(t.relations(sdc))
+    let mut nets: Vec<usize> = t.graph.domains.iter().map(|d| d.net).collect();
+    nets.sort();
+    nets.dedup();
+    let periods = nets.into_iter().filter_map(|n| Some((t.net_names[n].clone(), t.period(sdc, n)?))).collect();
+    Ok((t.relations(sdc), periods))
 }
 
 /// 配置後の見積もりの良さ（[`timing_score`] と同じ尺度。小さいほど良い）。

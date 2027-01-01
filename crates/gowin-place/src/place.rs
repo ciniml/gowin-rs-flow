@@ -103,6 +103,9 @@ pub struct PlaceOptions {
     /// 関係のあるクロックの組（送り側のネットの名前・端、受け側のネットの名前・端、端の関係）。
     /// またぐ経路の重要度を、端の間隔に対する必要な間隔の割合にする（[`gowin_sta::pnr::PnrTiming::relations`]）。
     pub cross: Vec<(String, Edge, String, Edge, Rel)>,
+    /// クロックのネットの名前と制約の周期（ps。SDC と、PLL などで作ったものはその設定から）。配置の見積もりの良さを、
+    /// ビルドの STA と同じ尺度（クロックごとの「必要な周期 / 制約」の最大。制約のないクロックは 1 µs で割る）で比べるのに使う。
+    pub clock_periods: Vec<(String, i64)>,
 }
 
 impl PlaceOptions {
@@ -133,6 +136,7 @@ impl Default for PlaceOptions {
             global_rlim: 0.15,
             gpio_pins: Vec::new(),
             cross: Vec::new(),
+            clock_periods: Vec::new(),
             cooling: 3.0,
             gpu: false,
         }
@@ -222,6 +226,8 @@ struct Placer<'a> {
     w_time: f64,
     /// 直前の [`Placer::update_timing`] の、クロックごとの必要な周期（ps）。
     periods: Vec<i64>,
+    /// 直前の [`Placer::update_timing`] の見積もりの良さ（[`PlaceOptions::clock_periods`] の尺度。小さいほど良い）。
+    score: f64,
     /// DSP: 中身の組（最初のサイトの番号）→ いまのサイト。
     dsp_site: Vec<usize>,
     /// 中身の組 → セル（`DspPlan::cells` の番号）。
@@ -809,6 +815,15 @@ impl Placer<'_> {
         // 費用全体を配線長の単位（総配線長）にそろえる
         (self.w_wire, self.w_time) = if opts.timing > 0.0 && tc > 0.0 { (1.0 - opts.timing, opts.timing * wc / tc) } else { (1.0, 0.0) };
         self.periods = a.clocks.iter().map(|c| c.min_period).collect();
+        self.score = a
+            .clocks
+            .iter()
+            .map(|c| {
+                let name = &self.d.nets[c.net].name;
+                let limit = opts.clock_periods.iter().find(|x| &x.0 == name).map_or(1_000_000, |x| x.1);
+                c.min_period as f64 / limit.max(1) as f64
+            })
+            .fold(0.0, f64::max);
         a.clocks.iter().map(|c| (c.net, c.min_period)).collect()
     }
 
@@ -1297,6 +1312,7 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         w_wire: 1.0,
         w_time: 0.0,
         periods: Vec::new(),
+        score: 0.0,
         dsp_site: (0..ngroups).collect(),
         dsp_group,
         dsp_pin_dx,
@@ -1576,13 +1592,21 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         // 貪欲な入れ替えで、そのとき重要でなかった LC が遠くへ追い出されることがある（USB3 の seed 18 で、相手から 77 タイル
         // 離れた LUT が最長経路になった）。重要度を計算し直して、もう一度戻す。接続の多い LC は、相手の中央値が重要な相手の
         // 位置を表さない（seed 9 で、CE の LUT が、重要でない別のクロックのカウンタの方へ 65 タイル動いた）ので動かさない。
-        // 重要な接続のない LC も動かさない。戻したあとの見積もりで、どれかのクロックの必要な周期が延びれば取り消す
+        // 重要な接続のない LC も動かさない。戻したあとの見積もりが悪くなれば取り消す。良さは、クロックの制約が分かれば
+        // ビルドの STA と同じ尺度（必要な周期 / 制約 の最大）で比べ、分からなければ、どれかのクロックの必要な周期が
+        // 延びれば悪いとする（USB3 の seed 9 で、戻すと uclk が 18.9 → 9.1 ns になるのに、制約のない xdrp_clk が
+        // 5.1 → 5.4 ns に延びるので取り消し、52.9 MHz のまま残った）
         pl.update_timing(&graph, opts, opts.crit_exp);
-        let (before, saved) = (pl.periods.clone(), pl.clone());
+        let (before, before_score, saved) = (pl.periods.clone(), pl.score, pl.clone());
         let late = rescue_strays(&mut pl, &mut rng, true);
         if late > 0 {
             pl.update_timing(&graph, opts, opts.crit_exp);
-            if pl.periods.iter().zip(&before).any(|(a, b)| a > b) {
+            let worse = if opts.clock_periods.is_empty() {
+                pl.periods.iter().zip(&before).any(|(a, b)| a > b)
+            } else {
+                pl.score > before_score
+            };
+            if worse {
                 log::debug!("貪欲な移動のあとに取り残された LC を {late} 個戻すと見積もりが悪くなる（{before:?} → {:?} ps）ので取り消す", pl.periods);
                 pl = saved;
             } else {
