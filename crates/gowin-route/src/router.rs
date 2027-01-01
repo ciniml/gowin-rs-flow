@@ -245,7 +245,14 @@ struct NodeState {
     y: u16,
     /// グローバルクロック網のワイヤ（[`is_global_wire`]）。
     global: bool,
+    /// グローバル網の線の入口（GW5A の `PCLK<n>A`）。
+    entry: bool,
 }
+
+/// グローバル網の線の入口（`PCLK<n>A`）に、木の外から入る費用。線は 8 本しかなく、クロックが 2 本目の線に入ると
+/// ほかのクロックが一般配線になる（SLogic32U3 で pclk が PCLK3 と PCLK5 を使い、ref_clk が一般配線で 4.8 ns 遅れた）。
+/// 混雑の履歴の費用よりずっと大きくし、いまの線の空いた幹を使わせる
+const GLOBAL_ENTRY: f32 = 1000.0;
 
 /// 他のネットが使っているグローバル網のノードに入る費用の倍率。クロックのネットは終点が多く、1 本の幹を取り合うと
 /// 枝の全部が重なる（SLogic32U3 で pclk と uclk が SPINE4 の 271 ノードで重なり、丸ごと引き直すたびに同じ幹を選んだ）。
@@ -579,7 +586,7 @@ impl State<'_> {
                     continue;
                 }
                 let share = if s.global && s.occ > 0 { GLOBAL_SHARE } else { 1.0 };
-                let node_cost = (1.0 + s.hist) * (1.0 + share * self.pres * s.occ as f32);
+                let node_cost = (1.0 + s.hist) * (1.0 + share * self.pres * s.occ as f32) + if s.entry { GLOBAL_ENTRY } else { 0.0 };
                 let ng = g + crit * e.delay + (1.0 - crit) * node_cost + extra_cost(e.usable);
                 if s.stamp == cur && s.cost <= ng {
                     continue;
@@ -633,7 +640,12 @@ impl State<'_> {
                 }
                 // もう使っているノードに入る費用はかからない
                 let ng = g
-                    + if free { 0.0 } else { (1.0 + s.hist) * (1.0 + if s.global { GLOBAL_SHARE } else { 1.0 } * self.pres * s.occ as f32) }
+                    + if free {
+                        0.0
+                    } else {
+                        (1.0 + s.hist) * (1.0 + if s.global { GLOBAL_SHARE } else { 1.0 } * self.pres * s.occ as f32)
+                            + if s.entry { GLOBAL_ENTRY } else { 0.0 }
+                    }
                     + extra_cost(self.model.usable[p as usize]);
                 if s.stamp == cur && s.cost <= ng {
                     continue;
@@ -725,11 +737,14 @@ pub fn route_timing(
         nodes: arch
             .node_root
             .iter()
-            .map(|&(x, y, w)| NodeState { cost: 0.0, prev: NONE, stamp: 0, owner: 0, hist: 0.0, occ: 0, x, y, global: {
+            .map(|&(x, y, w)| {
                 let w = arch.strs.name(w);
+                let pclk = w.strip_prefix("PCLK").is_some_and(|r| r.trim_end_matches('A').parse::<u8>().is_ok());
                 // 幹の入口（左右の半分の PCLK0〜7。上下の SPINE で共有）も
-                is_global_wire(w) || w.strip_prefix("PCLK").is_some_and(|r| r.trim_end_matches('A').parse::<u8>().is_ok())
-            } })
+                let global = is_global_wire(w) || pclk;
+                let entry = pclk && w.ends_with('A');
+                NodeState { cost: 0.0, prev: NONE, stamp: 0, owner: 0, hist: 0.0, occ: 0, x, y, global, entry }
+            })
             .collect(),
         pres: opts.pres_fac,
         cur: 0,

@@ -40,6 +40,9 @@ pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
     let mut drv: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
     let mut snk: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
     let mut clock: std::collections::HashSet<String> = Default::default();
+    // 定数（VCC・GND）のネット。CLK・PLL の CLKFB などにつながっても、クロックの扱いにしない（グローバル網の線を 1 本
+    // 取ってしまう。SLogic32U3 で、4 つの PLLA の CLKFB の GND が PCLK を 1 本使い、ref_clk が一般配線になった）
+    let mut constant: std::collections::HashSet<String> = Default::default();
     // ネット → 使わせない PIP（FCLK は IOLOGIC_FCLK の HCLK_OUT からだけ取る）
     let mut forbid: HashMap<String, Vec<gowin_chipdb::arch::PipId>> = HashMap::new();
     // IO ロジック（シリアライザなど）のリセットの終点（LW に載せるネットを選ぶのに使う）
@@ -60,12 +63,14 @@ pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
         match typ {
             "GOWIN_VCC" => {
                 for n in net_of("V") {
+                    constant.insert(n.clone());
                     drv.entry(n).or_default().extend(&vcc);
                 }
                 continue;
             }
             "GOWIN_GND" => {
                 for n in net_of("G") {
+                    constant.insert(n.clone());
                     drv.entry(n).or_default().extend(&gnd);
                 }
                 continue;
@@ -159,7 +164,7 @@ pub fn extract_nets(arch: &Arch, json: &Value) -> Result<Nets> {
     for (name, sinks) in snk {
         // 行き先があるのに出どころのピンがないネットは、セルの出力のポートを `bel_pin` が知らない（配線されずに残る）
         let Some(sources) = drv.get(&name) else { bail!("ネット {name} の出どころのピンがない（bel_pin が知らないセルの出力か）") };
-        let is_clock = clock.contains(&name);
+        let is_clock = clock.contains(&name) && !constant.contains(&name);
         let forbid = forbid.remove(&name).unwrap_or_default();
         nets.push(RouteNet { name, sources: sources.clone(), sinks, is_clock, forbid, lw: None });
     }
