@@ -395,11 +395,17 @@ pub fn parse(src: &str) -> Result<Sdc> {
             }
         }
         let period = period.filter(|p| *p > 0.0).ok_or_else(|| anyhow!("SDC {} 行目: -period がない", ln + 1))?;
-        // 波形はデューティ 50%（0 で上がり、半周期で下がる）だけ
-        if let Some(w) = waveform
-            && !matches!(w, (Some(r), Some(f)) if r == 0.0 && (f * 2.0 - period).abs() < 0.002)
-        {
-            bail!("SDC {} 行目: -waveform はデューティ 50%（{{0 {}}}）だけを扱う", ln + 1, period / 2.0);
+        // 波形はデューティ 50%（上がりから半周期で下がる）だけ。上がりの位置（位相）は、create_clock のクロックは
+        // それぞれが別の源なので、検査には効かない（関係のあるクロックの位相は、PLL などの設定から決める）
+        if let Some(w) = waveform {
+            match w {
+                (Some(r), Some(f)) if ((f - r) * 2.0 - period).abs() < 0.002 => {
+                    if r != 0.0 {
+                        eprintln!("警告: SDC {} 行目: -waveform の上がりの位置 {r} ns は使わない", ln + 1);
+                    }
+                }
+                _ => bail!("SDC {} 行目: -waveform はデューティ 50%（{{0 {}}}）だけを扱う", ln + 1, period / 2.0),
+            }
         }
         let target = target.or(name.clone()).ok_or_else(|| anyhow!("SDC {} 行目: 対象がない", ln + 1))?;
         res.names.push((name.unwrap_or_else(|| target.clone()), target.clone()));
@@ -569,6 +575,9 @@ set_false_path -from [get_clocks {a}] -to [get_clocks {b}]
         let m = super::parse("create_clock -name c -period 37.037 -waveform {0 18.518} [get_ports {clk27}]").unwrap();
         assert_eq!(m["clk27"], 37037);
         assert!(super::parse("create_clock -period 10 -waveform {0 3} [get_ports a]").is_err());
+        // 上がりの位置をずらしたデューティ 50% の波形は、位置を使わずに受け付ける
+        assert_eq!(super::parse("create_clock -period 6.4 -waveform {0.618 3.818} [get_ports a]").unwrap()["a"], 6400);
+        assert!(super::parse("create_clock -period 10 -waveform {1 3} [get_ports a]").is_err());
         assert!(super::parse("create_clock [get_ports a]").is_err());
         let m = super::parse("create_clock -name a -period 10 [get_ports x]\ncreate_clock -name b -period 20 [get_nets y]\nset_clock_groups -asynchronous -group [get_clocks {a}] -group [get_clocks {b}]").unwrap();
         assert_eq!((m["x"], m["y"]), (10000, 20000));

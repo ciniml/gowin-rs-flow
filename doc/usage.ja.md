@@ -86,7 +86,7 @@ SystemVerilog として使えます。
 - **PLL の場所**（CST）: `INS_LOC "u_pll" R10C56;` で、rPLL のインスタンス `u_pll`（`*` が使えます）を、その
   タイルの PLL に置きます。指さなければ、空いている場所に順に置きます。GW2A-18C の上の 2 か所（R10C1・R10C56）は
   Apicula の DB で使えないことになっているので、`INS_LOC` で指したときだけ使います（Gowin EDA はそこにも置きます）。
-- **SDC**: `create_clock` を読みます（`-period`、`-name`、デューティ 50% の `-waveform`、`[get_ports …]`、
+- **SDC**: `create_clock` を読みます（`-period`、`-name`、デューティ 50% の `-waveform`（上がりの位置は警告を出して使わない）、`[get_ports …]`、
   `[get_nets …]`。階層の区切りは Gowin EDA と同じく `/` でもかまいません）。PLL・CLKDIV・CLKDIV2・DCS の出力の
   周期は、入力のクロックとパラメータから決めます。`create_generated_clock`（`-source`・`-multiply_by`・
   `-divide_by`・`-invert`。対象は `[get_pins {inst/sub/CLKOUT0}]`・`[get_ports …]`・`[get_nets …]`）で比と名前を
@@ -129,7 +129,7 @@ SystemVerilog として使えます。
 
 | 種類 | プリミティブ |
 |---|---|
-| クロック | `rPLL`、`PLLA`（GW5A）、`OSCA`（GW5A。OSCOUT = 210 MHz / FREQ_DIV で、STA はこの周期を使います）、`CLKDIV`、`CLKDIV2`（GW5AT-60B）、`DCS`（GW1N。論理の DCS 1 個を、クロックが通る象限のスパインごとのハードウェアの DCS にします） |
+| クロック | `rPLL`、`PLLA`（GW5A）、`OSCA`（GW5A。OSCOUT = 210 MHz / FREQ_DIV で、STA はこの周期を使います）、`CLKDIV`、`CLKDIV2`（GW5AT-60B）、`DCS`（GW1N。論理の DCS 1 個を、クロックが通る象限のスパインごとのハードウェアの DCS にします）、`DHCE`（`CEN` を 0 につないだものだけ。素通しの線にします） |
 | IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY`（入力・出力、固定の遅延。GW1N・GW2A） |
 | 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF`、`ELVDS_IOBUF`、`TLVDS_IOBUF`（`IO`・`IOB` はトップの inout ポートに直接つなぐ） |
 | メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |
@@ -246,6 +246,7 @@ Apicula の DB にあれば使えます。
 | `YOSYS` | Yosys の実行ファイル（`VERYL_GOWIN_SV=yosys` のときだけ使う） |
 | `VERYL_GOWIN_SV` | `yosys` なら、SystemVerilog を組み込みのフロントエンドでなく Yosys で読む（比較用） |
 | `GOWIN_LOG` | 情報のメッセージも出す（値は何でもよい。`debug` ならデバッグのメッセージも） |
+| `GOWIN_ROUTE_DUMP` | 配線が混雑を解けずにあきらめるとき、取り合っているノードと、それを使うネットを出す（値は何でもよい） |
 | `GOWIN_SYNTH_OPTS`、`GOWIN_PLACE_OPTS`、`GOWIN_ROUTE_OPTS` | 試験用の調整（例: `GOWIN_SYNTH_OPTS="ssram=0,dsp=0"`） |
 
 ## 制限

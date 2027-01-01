@@ -88,7 +88,7 @@ flip-flops with both an asynchronous set and an asynchronous reset, asynchronous
 - **PLL sites** (CST): `INS_LOC "u_pll" R10C56;` puts the rPLL instance `u_pll` (`*` allowed) at the PLL site of
   that tile. Without it, PLLs take the free sites in order. On GW2A-18C, Apicula's DB marks the two top sites
   (R10C1, R10C56) unusable, so they are used only through `INS_LOC`; Gowin EDA does place PLLs there.
-- **SDC**: `create_clock` is read (`-period`, `-name`, `-waveform` with a 50% duty cycle, `[get_ports …]`
+- **SDC**: `create_clock` is read (`-period`, `-name`, `-waveform` with a 50% duty cycle (a rise offset is ignored with a warning), `[get_ports …]`
   and `[get_nets …]`, where `/` separates hierarchy levels as in Gowin EDA). The outputs of PLLs, CLKDIV, CLKDIV2
   and DCS get their periods from the input clock and the parameters. `create_generated_clock` (`-source`,
   `-multiply_by`, `-divide_by`, `-invert`; `[get_pins {inst/sub/CLKOUT0}]`, `[get_ports …]` or `[get_nets …]`)
@@ -134,7 +134,7 @@ bodies, and the tool turns them into Gowin cells.
 
 | Group | Primitives |
 |---|---|
-| Clock | `rPLL`, `PLLA` (GW5A), `OSCA` (GW5A; OSCOUT = 210 MHz / FREQ_DIV, and STA uses that period), `CLKDIV`, `CLKDIV2` (GW5AT-60B), `DCS` (GW1N; a logical DCS becomes one hardware DCS for each quadrant whose spine the clock uses) |
+| Clock | `rPLL`, `PLLA` (GW5A), `OSCA` (GW5A; OSCOUT = 210 MHz / FREQ_DIV, and STA uses that period), `CLKDIV`, `CLKDIV2` (GW5AT-60B), `DCS` (GW1N; a logical DCS becomes one hardware DCS for each quadrant whose spine the clock uses), `DHCE` (only with `CEN` tied to 0; it becomes a wire) |
 | IO logic | `OSER4`, `OSER8`, `OSER10`, `ODDR`, `IDES4`, `IDES8`, `IDES10`, `IDDR`, `IODELAY` (input or output, static delay; GW1N/GW2A) |
 | Differential IO | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF`, `ELVDS_IOBUF`, `TLVDS_IOBUF` (`IO` and `IOB` connected straight to top-level inout ports) |
 | Memory | `SDPB`, `pROM` (inferred memories need no wrapper; see below) |
@@ -256,6 +256,7 @@ multiplexers faster (up to 1.7 times), because their wires get longer in placeme
 | `YOSYS` | Yosys executable (only for `VERYL_GOWIN_SV=yosys`) |
 | `VERYL_GOWIN_SV` | `yosys` reads SystemVerilog with Yosys instead of the built-in front end, for comparison |
 | `GOWIN_LOG` | Print informational messages (any value; `debug` also prints debug messages) |
+| `GOWIN_ROUTE_DUMP` | When routing gives up on congestion, print the contested nodes and the nets that use them (any value) |
 | `GOWIN_SYNTH_OPTS`, `GOWIN_PLACE_OPTS`, `GOWIN_ROUTE_OPTS` | Tuning knobs for experiments, e.g. `GOWIN_SYNTH_OPTS="ssram=0,dsp=0"` |
 
 ## Known limitations

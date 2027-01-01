@@ -202,6 +202,17 @@ impl Design {
             }
             c.dead = true;
         }
+        // いつも通す DHCE（CEN = 0）は素通しにする（HCLK の入口のクロックの止め。Apicula の DB には GW5A の DHCEN がない）
+        let gnd = d.gnd;
+        for c in d.cells.iter_mut().filter(|c| !c.dead && c.typ == "DHCE") {
+            let off = c.port("CEN").is_none_or(|n| n == gnd || remap.get(&n) == Some(&gnd));
+            let (Some(i), Some(o), true) = (c.port("CLKIN"), c.port("CLKOUT"), off) else {
+                bail!("DHCE {} は CEN を 0 につないだものだけを扱う", c.name);
+            };
+            log::info!("DHCE {} は CEN = 0 なので素通しにする", c.name);
+            remap.insert(o, i);
+            c.dead = true;
+        }
         if !remap.is_empty() {
             for c in d.cells.iter_mut().filter(|c| !c.dead) {
                 for p in c.ports.iter_mut() {

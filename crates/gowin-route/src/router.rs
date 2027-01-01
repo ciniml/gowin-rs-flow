@@ -243,7 +243,19 @@ struct NodeState {
     occ: u16,
     x: u16,
     y: u16,
+    /// グローバルクロック網のワイヤ（[`is_global_wire`]）。
+    global: bool,
 }
+
+/// 他のネットが使っているグローバル網のノードに入る費用の倍率。クロックのネットは終点が多く、1 本の幹を取り合うと
+/// 枝の全部が重なる（SLogic32U3 で pclk と uclk が SPINE4 の 271 ノードで重なり、丸ごと引き直すたびに同じ幹を選んだ）。
+/// 最初の終点までの探索で空いた幹を選ぶように、はじめから重くする
+const GLOBAL_SHARE: f32 = 100.0;
+
+/// 終点がこれ以下のクロックのネットは、グローバル網の取り合いが続けば、CLK まで一般配線でも行けるようにする。
+/// 左右の半分の幹は 8 本（PCLK0〜7。上下の SPINE で共有）しかなく、GW5AT-60B の SLogic32U3 では小さなクロック
+/// （PLL の入力だけ、FF 数十個）までグローバル網に載せると足りなくなった（ベンダーはそうしたクロックを LW に載せる）
+const SMALL_CLOCK_SINKS: usize = 64;
 
 /// 費用 1 に相当する遅延（ps）。PIP 1 本の平均的な遅延。
 /// L2HCLK の入口の PIP（[`usable::L2H`]）に入る費用（ノードの数で）。
@@ -566,7 +578,8 @@ impl State<'_> {
                 if s.stamp == cur && s.prev == NONE {
                     continue;
                 }
-                let node_cost = (1.0 + s.hist) * (1.0 + self.pres * s.occ as f32);
+                let share = if s.global && s.occ > 0 { GLOBAL_SHARE } else { 1.0 };
+                let node_cost = (1.0 + s.hist) * (1.0 + share * self.pres * s.occ as f32);
                 let ng = g + crit * e.delay + (1.0 - crit) * node_cost + extra_cost(e.usable);
                 if s.stamp == cur && s.cost <= ng {
                     continue;
@@ -620,7 +633,7 @@ impl State<'_> {
                 }
                 // もう使っているノードに入る費用はかからない
                 let ng = g
-                    + if free { 0.0 } else { (1.0 + s.hist) * (1.0 + self.pres * s.occ as f32) }
+                    + if free { 0.0 } else { (1.0 + s.hist) * (1.0 + if s.global { GLOBAL_SHARE } else { 1.0 } * self.pres * s.occ as f32) }
                     + extra_cost(self.model.usable[p as usize]);
                 if s.stamp == cur && s.cost <= ng {
                     continue;
@@ -712,7 +725,11 @@ pub fn route_timing(
         nodes: arch
             .node_root
             .iter()
-            .map(|&(x, y, _)| NodeState { cost: 0.0, prev: NONE, stamp: 0, owner: 0, hist: 0.0, occ: 0, x, y })
+            .map(|&(x, y, w)| NodeState { cost: 0.0, prev: NONE, stamp: 0, owner: 0, hist: 0.0, occ: 0, x, y, global: {
+                let w = arch.strs.name(w);
+                // 幹の入口（左右の半分の PCLK0〜7。上下の SPINE で共有）も
+                is_global_wire(w) || w.strip_prefix("PCLK").is_some_and(|r| r.trim_end_matches('A').parse::<u8>().is_ok())
+            } })
             .collect(),
         pres: opts.pres_fac,
         cur: 0,
@@ -767,6 +784,8 @@ pub fn route_timing(
     let mut routes: Vec<NetRoute> = vec![NetRoute::default(); nets.len()];
     let mut warned: HashSet<NodeId> = HashSet::new();
     let mut nodes_of: Vec<Vec<NodeId>> = vec![Vec::new(); nets.len()];
+    // グローバル網を取り合った小さなクロック（一般配線でも CLK に行ってよい）
+    let mut relaxed = vec![false; nets.len()];
     // 最初は、配置から見積もった遅延による重要度
     let mut crit: Crits = crits(&routes);
     let stats = std::env::var_os("GOWIN_ROUTE_STATS").is_some();
@@ -882,6 +901,7 @@ pub fn route_timing(
                         }));
                 let mode = match clk_sink {
                     true if fabric_clk => usable::CLOCK | usable::FABCLK,
+                    true if relaxed[i] => usable::CLOCK | usable::DATA,
                     true => usable::CLOCK,
                     false => usable::DATA,
                 };
@@ -970,12 +990,39 @@ pub fn route_timing(
             routes[i] = r;
         }
         let over: usize = st.nodes.iter().filter(|s| s.occ > 1).count();
+        for (i, net) in nets.iter().enumerate() {
+            if net.is_clock
+                && !relaxed[i]
+                && net.sinks.len() <= SMALL_CLOCK_SINKS
+                && nodes_of[i].iter().any(|&n| st.nodes[n as usize].global && st.nodes[n as usize].occ > 1)
+            {
+                relaxed[i] = true;
+                if !st.opts.quiet {
+                    eprintln!("配線: クロック {} はグローバル網を取り合うので、一般配線でも CLK に行けるようにする", net.name);
+                }
+            }
+        }
         if !st.opts.quiet {
             eprintln!("配線 {iter}: 配線し直し {rerouted}、混雑ノード {over}（探索 {}）", st.pops);
         }
         history.push(over);
         pops += st.pops;
-        if stalled(&history) {
+        let give_up = stalled(&history);
+        // 調べもの用: あきらめるとき、取り合っているノードとネットを出す（GOWIN_ROUTE_DUMP=1）
+        if (give_up || iter + 1 == opts.max_iters) && std::env::var_os("GOWIN_ROUTE_DUMP").is_some() {
+            let mut v: Vec<String> = (0..st.nodes.len()).filter(|&k| st.nodes[k].occ > 1).map(|k| format!("{}（{}）", arch.node_name(k as NodeId), st.nodes[k].occ)).collect();
+            v.sort();
+            eprintln!("取り合っているノード: {}", v.join(" "));
+            let mut cnt: std::collections::BTreeMap<&str, usize> = Default::default();
+            for (i, ns) in nodes_of.iter().enumerate() {
+                let k = ns.iter().filter(|&&n| st.nodes[n as usize].occ > 1).count();
+                if k > 0 {
+                    *cnt.entry(nets[i].name.as_str()).or_default() += k;
+                }
+            }
+            eprintln!("取り合うネット: {cnt:?}");
+        }
+        if give_up {
             return Err(Congested { iters: iter + 1, over }.into());
         }
         let timing = !crit.is_empty();
