@@ -409,9 +409,16 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
         if hits.is_empty() {
             continue;
         }
-        let site = crate::cst::parse_rect(loc).filter(|&(x0, x1, y0, y1)| x0 == x1 && y0 == y1).map(|(x, _, y, _)| (x, y));
+        // R10C56 の形か、公式ツールの名前（GW5AT-60B の PLL_T[0] など）
+        let site = crate::cst::parse_rect(loc)
+            .filter(|&(x0, x1, y0, y1)| x0 == x1 && y0 == y1)
+            .map(|(x, _, y, _)| (x, y))
+            .or_else(|| dev.plla_names.get(loc.trim()).map(|&(r, c)| (c as usize, r as usize)));
         let Some(i) = site.and_then(|(x, y)| dev.plla.iter().position(|p| (p.col as usize, p.row as usize) == (x, y))) else {
-            let names: Vec<String> = dev.plla.iter().map(|p| format!("R{}C{}", p.row + 1, p.col + 1)).collect();
+            let mut names: Vec<String> = dev.plla.iter().map(|p| format!("R{}C{}", p.row + 1, p.col + 1)).collect();
+            let mut named: Vec<&String> = dev.plla_names.keys().collect();
+            named.sort();
+            names.extend(named.into_iter().cloned());
             bail!("CST の INS_LOC \"{pat}\" {loc} は PLLA の場所ではない（{}）", names.join("・"));
         };
         for c in hits {
@@ -452,7 +459,8 @@ pub fn pack(d: &mut Design, dev: &Device, cst: &Cst, partno: &str, io_ff: bool, 
     let taken: Vec<usize> = plla_at.values().copied().collect();
     let mid = dev.cols() as i64 / 2;
     let mut order: Vec<usize> = (0..dev.plla.len()).filter(|&i| usable(i) && !taken.contains(&i)).collect();
-    order.sort_by_key(|&i| ((dev.plla[i].col as i64 - mid).abs(), dev.plla[i].row, dev.plla[i].col));
+    // 本ツールの補助データで足した場所（GW5AT-60B）は、Apicula の DB の場所を使い切ってから
+    order.sort_by_key(|&i| (dev.plla[i].aux, (dev.plla[i].col as i64 - mid).abs(), dev.plla[i].row, dev.plla[i].col));
     let mut plla_sites = order.into_iter();
     for &c in &pllas {
         let i = match plla_at.get(&c) {

@@ -89,6 +89,8 @@ SystemVerilog として使えます。
 - **PLL の場所**（CST）: `INS_LOC "u_pll" R10C56;` で、rPLL のインスタンス `u_pll`（`*` が使えます）を、その
   タイルの PLL に置きます。指さなければ、空いている場所に順に置きます。GW2A-18C の上の 2 か所（R10C1・R10C56）は
   Apicula の DB で使えないことになっているので、`INS_LOC` で指したときだけ使います（Gowin EDA はそこにも置きます）。
+  GW5AT-60B の PLLA は、公式ツールの名前 `PLL_T[0]`〜`PLL_R[1]` でも指せます。8 か所のうち Apicula にあるのは 3 か所で、
+  残りの 5 か所は本ツールの補助データ（`scripts/gw5at60b_pll.py`）から足し、Apicula の 3 か所の後に使います。
 - **SDC**: `create_clock` を読みます（`-period`、`-name`、デューティ 50% の `-waveform`（上がりの位置は警告を出して使わない）、`[get_ports …]`、
   `[get_nets …]`。階層の区切りは Gowin EDA と同じく `/` でもかまいません）。PLL・CLKDIV・CLKDIV2・DCS の出力の
   周期は、入力のクロックとパラメータから決めます。`create_generated_clock`（`-source`・`-multiply_by`・
@@ -132,7 +134,7 @@ SystemVerilog として使えます。
 
 | 種類 | プリミティブ |
 |---|---|
-| クロック | `rPLL`、`PLLA`（GW5A）、`OSCA`（GW5A。OSCOUT = 210 MHz / FREQ_DIV で、STA はこの周期を使います）、`CLKDIV`、`CLKDIV2`（GW5AT-60B）、`DCS`（GW1N。論理の DCS 1 個を、クロックが通る象限のスパインごとのハードウェアの DCS にします）、`DHCE`（`CEN` を 0 につないだものだけ。素通しの線にします） |
+| クロック | `rPLL`、`PLLA`（GW5A。動的な位相の調整は `DYN_DPA_EN` で使え、ほかの動的な設定は未対応）、`OSCA`（GW5A。OSCOUT = 210 MHz / FREQ_DIV で、STA はこの周期を使います）、`CLKDIV`、`CLKDIV2`（GW5AT-60B）、`DCS`（GW1N。論理の DCS 1 個を、クロックが通る象限のスパインごとのハードウェアの DCS にします）、`DHCE`（`CEN` を 0 につないだものだけ。素通しの線にします） |
 | IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY`（入力・出力、固定の遅延。GW1N・GW2A・GW5AT-60B。GW5AT-60B は DLYSTEP の動的な遅延も。入力の遅延は IDES・IDDR に入れるときだけ） |
 | 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF`、`ELVDS_IOBUF`、`TLVDS_IOBUF`（`IO`・`IOB` はトップの inout ポートに直接つなぐ） |
 | メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |

@@ -198,3 +198,44 @@ pub fn add_gw5at60b_corner_iologic(dev: &mut Device) {
         }
     }
 }
+
+const GW5AT60B_PLL: &str = include_str!("../data/gw5at60b_pll.json");
+
+/// GW5AT-60B の、Apicula にない 5 つの PLLA（`data/gw5at60b_pll.json`、`scripts/gw5at60b_pll.py` で作る）と、公式ツールの
+/// PLL の場所の名前を足す。ポートのワイヤがほかのタイルにあれば、PLL のタイルに別名 `PLLA{ポート}{ワイヤ}` を作ってノードでつなぐ
+/// （Apicula の `fse_create_slot_plls` と同じ。出力も同じで、本ツールは PLL の出力を一般配線から出す）。
+pub fn merge_gw5at60b_pll(dev: &mut Device) -> Result<()> {
+    let top: Value = serde_json::from_str(GW5AT60B_PLL)?;
+    for (n, rc) in o(&top["names"])? {
+        let rc = a(rc)?;
+        dev.plla_names.insert(n.clone(), (u(&rc[0])?, u(&rc[1])?));
+    }
+    for site in a(&top["sites"])? {
+        let (row, col, slot) = (u(&site["row"])?, u(&site["col"])?, u(&site["slot"])? as u8);
+        if dev.plla.iter().any(|p| (p.row, p.col) == (row, col)) {
+            continue;
+        }
+        let mut ports = |key: &str| -> Result<Vec<(String, String)>> {
+            let mut v = Vec::new();
+            for (p, w) in o(&site[key])? {
+                let w = a(w)?;
+                let (wr, wc, wire) = (u(&w[0])?, u(&w[1])?, s(&w[2])?);
+                if (wr, wc) == (row, col) {
+                    v.push((p.clone(), wire));
+                } else {
+                    let alias = format!("PLLA{p}{wire}");
+                    dev.nodes.push((format!("X{col}Y{row}/{alias}"), vec![(row, col, alias.clone()), (wr, wc, wire)]));
+                    v.push((p.clone(), alias));
+                }
+            }
+            v.sort();
+            Ok(v)
+        };
+        let inputs = ports("inputs")?;
+        let outputs = ports("outputs")?;
+        dev.pll_slots.insert((row, col), slot);
+        dev.plla.push(crate::Plla { row, col, inputs, outputs, aux: true });
+    }
+    dev.plla.sort_by_key(|p| (p.row, p.col));
+    Ok(())
+}

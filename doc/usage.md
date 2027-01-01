@@ -91,6 +91,8 @@ flip-flops with both an asynchronous set and an asynchronous reset, asynchronous
 - **PLL sites** (CST): `INS_LOC "u_pll" R10C56;` puts the rPLL instance `u_pll` (`*` allowed) at the PLL site of
   that tile. Without it, PLLs take the free sites in order. On GW2A-18C, Apicula's DB marks the two top sites
   (R10C1, R10C56) unusable, so they are used only through `INS_LOC`; Gowin EDA does place PLLs there.
+  On GW5AT-60B the vendor names `PLL_T[0]`…`PLL_R[1]` are accepted for PLLA too. Apicula has three of its eight
+  PLLA sites; the other five come from this tool's data (`scripts/gw5at60b_pll.py`) and are used after those three.
 - **SDC**: `create_clock` is read (`-period`, `-name`, `-waveform` with a 50% duty cycle (a rise offset is ignored with a warning), `[get_ports …]`
   and `[get_nets …]`, where `/` separates hierarchy levels as in Gowin EDA). The outputs of PLLs, CLKDIV, CLKDIV2
   and DCS get their periods from the input clock and the parameters. `create_generated_clock` (`-source`,
@@ -137,7 +139,7 @@ bodies, and the tool turns them into Gowin cells.
 
 | Group | Primitives |
 |---|---|
-| Clock | `rPLL`, `PLLA` (GW5A), `OSCA` (GW5A; OSCOUT = 210 MHz / FREQ_DIV, and STA uses that period), `CLKDIV`, `CLKDIV2` (GW5AT-60B), `DCS` (GW1N; a logical DCS becomes one hardware DCS for each quadrant whose spine the clock uses), `DHCE` (only with `CEN` tied to 0; it becomes a wire) |
+| Clock | `rPLL`, `PLLA` (GW5A; dynamic phase shift with `DYN_DPA_EN`, other dynamic settings not supported), `OSCA` (GW5A; OSCOUT = 210 MHz / FREQ_DIV, and STA uses that period), `CLKDIV`, `CLKDIV2` (GW5AT-60B), `DCS` (GW1N; a logical DCS becomes one hardware DCS for each quadrant whose spine the clock uses), `DHCE` (only with `CEN` tied to 0; it becomes a wire) |
 | IO logic | `OSER4`, `OSER8`, `OSER10`, `ODDR`, `IDES4`, `IDES8`, `IDES10`, `IDDR`, `IODELAY` (input or output, static delay on GW1N/GW2A/GW5AT-60B, plus the dynamic DLYSTEP delay on GW5AT-60B; an input delay must feed an IDES/IDDR) |
 | Differential IO | `ELVDS_OBUF`, `TLVDS_OBUF`, `ELVDS_IBUF`, `TLVDS_IBUF`, `ELVDS_IOBUF`, `TLVDS_IOBUF` (`IO` and `IOB` connected straight to top-level inout ports) |
 | Memory | `SDPB`, `pROM` (inferred memories need no wrapper; see below) |

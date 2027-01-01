@@ -300,8 +300,11 @@ pub fn attrvals_plla(db: &ChipDb, parms: &BTreeMap<String, String>) -> Result<Ha
     for i in 0..7 {
         set(&format!("A_CLKOUT{i}_PE_FINE"), V::N(num(&format!("CLKOUT{i}_PE_FINE"), 0)?))?;
     }
-    // 静的な設定だけ
-    for (a, v) in [("A_DYN_DPA_EN", "FALSE"), ("A_DYN_ICP_SEL", "FALSE"), ("A_DYN_LPF_SEL", "FALSE"), ("A_LPF_CAP_SEL", "0"), ("A_SSC_EN", "0")] {
+    // 動的な位相の調整（PSSEL・PSDIR・PSPULSE）を使うか: DYN_DPA_EN（公式ツール 1.9.12、GW5AT-60B で確かめた）
+    let dpa = if get("DYN_DPA_EN", "FALSE").eq_ignore_ascii_case("TRUE") { "TRUE" } else { "FALSE" };
+    set("A_DYN_DPA_EN", V::S(dpa))?;
+    // ほかは静的な設定だけ
+    for (a, v) in [("A_DYN_ICP_SEL", "FALSE"), ("A_DYN_LPF_SEL", "FALSE"), ("A_LPF_CAP_SEL", "0"), ("A_SSC_EN", "0")] {
         set(a, V::S(v))?;
     }
     // 内部の帰還だけ

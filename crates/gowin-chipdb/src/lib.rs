@@ -118,6 +118,8 @@ pub struct Device {
     pub osc: Option<(u32, u32, String)>,
     /// GW5A 系の IO の位置 (row, col) → その IO ロジックの FCLK に届く HCLK の番号（`io2hclk`）。
     pub io2hclk: HashMap<(u32, u32), u8>,
+    /// 公式ツールの PLL の場所の名前（`PLL_T[0]` など。CST の INS_LOC で使う）→ (row, col)。GW5AT-60B だけ
+    pub plla_names: HashMap<String, (u32, u32)>,
     /// 角のタイルをどの辺の IO として扱うか。
     pub corner_tiles_io: HashMap<(u32, u32), String>,
     /// 常につながっているワイヤの組（グローバルクロックなど）。(名前, [(row, col, wire)])
@@ -224,6 +226,8 @@ pub struct Plla {
     /// ポート名 → タイルのワイヤ名。
     pub inputs: Vec<(String, String)>,
     pub outputs: Vec<(String, String)>,
+    /// 本ツールの補助データで足した場所（GW5AT-60B の、Apicula にない 5 つ）。INS_LOC がなければ DB の場所の後に使う
+    pub aux: bool,
 }
 
 /// `GW_JTAG` のセル。JTAG の 4 本のピンは専用で、パッドのポートはワイヤを持たない。

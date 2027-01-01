@@ -234,7 +234,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
                 v.sort();
                 Ok(v)
             };
-            plla.push(Plla { row: int(&k[0])? as u32, col: int(&k[1])? as u32, inputs: ports("inputs")?, outputs: ports("outputs")? });
+            plla.push(Plla { row: int(&k[0])? as u32, col: int(&k[1])? as u32, inputs: ports("inputs")?, outputs: ports("outputs")?, aux: false });
         }
         if let Ok(Value::Map(dm)) = get(fm, "dcs") {
             for (i, b) in dm {
@@ -325,6 +325,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
         },
         osc,
         io2hclk,
+        plla_names: HashMap::new(),
         corner_tiles_io,
         nodes,
         tile_types,
@@ -376,6 +377,7 @@ pub fn load_device(path: &Path, family: &str) -> Result<Device> {
     }
     if family == "GW5AT-60B" {
         crate::aux::add_gw5at60b_corner_iologic(&mut dev);
+        crate::aux::merge_gw5at60b_pll(&mut dev).context("GW5AT-60B の PLL の補助データ")?;
     }
     if family == "GW5AT-60B" && dev.gtr.is_empty() {
         crate::aux::merge_gw5at60b_gtr(&mut dev).context("GW5AT-60B の SerDes の補助データ")?;
