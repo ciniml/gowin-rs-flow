@@ -1,6 +1,6 @@
 //! 配置配線済みネットリスト（nextpnr の JSON）の解析。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use anyhow::{Result, anyhow};
@@ -66,6 +66,10 @@ pub struct PnrTiming {
     pub derived: HashMap<usize, Derived>,
     /// ネット → 駆動するピンのほかの出発点（象限ごとの DCS の写しの出力。属性 DCS_CLKOUT_NET）。
     pub extra_sources: HashMap<usize, Vec<NodeId>>,
+    /// CEN を論理で動かす DHCE が止めるクロックのネット（属性 DHCE_CLK）。
+    pub stopped: HashSet<usize>,
+    /// DHCE のセル → 止めるクロックのネット。
+    pub dhce_clk: HashMap<usize, usize>,
 }
 
 /// [`PnrTiming::iologic_spread`] の 1 行。
@@ -79,6 +83,12 @@ pub struct IologicSpread {
     pub max: i64,
     /// 届く IO ロジックの FCLK の周期（ps）。分からなければ None。
     pub fclk: Option<i64>,
+    /// FCLK が、CEN を論理で動かす DHCE を通る（公式の手順どおり、FCLK を止めている間にリセットを解き、それから動かす形）。
+    /// そのときは解く時刻に FCLK の端がないので、到着と FCLK の周期の関係は問わない。
+    pub stopped: bool,
+    /// リセットではなく、クロックを止める DHCE の CEN の到着（`fclk` は止めるクロックの周期）。CEN を解く端が DHCE ごとに
+    /// 別の拍に入ると、同じ PLL の FCLK どうし（DDR3 の fclk・fclk90 など）の動き出しがずれる。
+    pub dhce: bool,
 }
 
 /// IO ロジックのリセットの到着を FCLK の周期の整数倍から離す幅（ps）。
@@ -91,6 +101,9 @@ pub const RESET_EDGE_GUARD: i64 = 250;
 impl IologicSpread {
     /// 届く時刻の幅 [min, max] と、FCLK の周期の整数倍（1 周期目から）との距離（ps）。またいでいれば 0。
     pub fn edge_margin(&self) -> Option<i64> {
+        if self.stopped || self.dhce {
+            return None;
+        }
         let t = self.fclk.filter(|&t| t > 0)?;
         let k_hi = self.max.div_euclid(t);
         if k_hi >= 1 && k_hi * t >= self.min {
@@ -271,6 +284,8 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
     let mut derived = HashMap::new();
     let mut nodes: HashMap<(usize, String), NodeId> = HashMap::new();
     let mut extra_sources: HashMap<usize, Vec<NodeId>> = HashMap::new();
+    // DHCE: (止めるクロックのネット, CEN のネット)
+    let mut dhce: Vec<(usize, usize, usize)> = Vec::new();
     // 1 入力の LUT で作ったクロック: (出力のネット, セル, 入力のポート, 出力のポート)
     let mut lut_pins: Vec<(usize, usize, String, String)> = Vec::new();
     for (cname, c) in m["cells"].as_object().into_iter().flatten() {
@@ -289,6 +304,13 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
             && let Some(n) = net_names.iter().position(|x| x == net).or_else(|| net_aliases.iter().position(|a| a.iter().any(|x| x == net)))
         {
             extra_sources.entry(n).or_default().push(node);
+        }
+        if typ == "DHCE"
+            && let Some(clk) = c["attributes"]["DHCE_CLK"].as_str().or_else(|| c["parameters"]["DHCE_CLK"].as_str())
+            && let Some(n) = net_names.iter().position(|x| x == clk).or_else(|| net_aliases.iter().position(|a| a.iter().any(|x| x == clk)))
+            && let Some(&cen) = c["connections"]["CEN"].as_array().and_then(|b| b.first()).and_then(|b| b.as_i64()).and_then(|b| net_of.get(&b))
+        {
+            dhce.push((n, cen, cells.len()));
         }
         let ci = cells.len();
         let mut ports = Vec::new();
@@ -434,7 +456,10 @@ pub fn load(arch: &Arch, dm: &DelayModel, json: &Value, bel_pin: &dyn for<'a> Fn
 
     let nodes: HashMap<PinId, NodeId> = nodes.into_iter().map(|(k, v)| (graph.pin_index[&k], v)).collect();
     let route = vec![Delay::default(); graph.pins.len()];
-    let mut t = PnrTiming { graph, net_names, net_aliases, net_port, route, unrouted: 0, nodes, derived, extra_sources };
+    // CEN が定数（駆動するセルがない）なら止まらない
+    let stopped = dhce.iter().filter(|&&(_, cen, _)| graph.driver[cen].is_some()).map(|&(n, _, _)| n).collect();
+    let dhce_clk = dhce.iter().map(|&(n, _, c)| (c, n)).collect();
+    let mut t = PnrTiming { graph, net_names, net_aliases, net_port, route, unrouted: 0, nodes, derived, extra_sources, stopped, dhce_clk };
     for (n, r) in routing.iter().enumerate() {
         let parts: Vec<&str> = r.split(';').collect();
         let mut pips = Vec::new();
@@ -660,6 +685,16 @@ impl PnrTiming {
         };
         let arr = g.net_arrivals(&self.route);
         let mut out = Vec::new();
+        // DHCE の CEN: 同じネットが 2 つ以上の DHCE に届けば、その到着の幅
+        for (net, sinks) in g.sinks.iter().enumerate() {
+            let pins: Vec<PinId> = sinks.iter().copied().filter(|&p| g.cell_types[g.pins[p].cell] == "DHCE" && g.pins[p].port == "CEN").collect();
+            if pins.len() < 2 || g.driver[net].is_none() {
+                continue;
+            }
+            let t: Vec<i64> = pins.iter().map(|&p| arr[net] + self.route[p].max).collect();
+            let fclk = self.dhce_clk.get(&g.pins[pins[0]].cell).and_then(|&n| self.period(clocks, n));
+            out.push(IologicSpread { net, pins: pins.len(), min: *t.iter().min().unwrap(), max: *t.iter().max().unwrap(), fclk, stopped: false, dhce: true });
+        }
         for (net, sinks) in g.sinks.iter().enumerate() {
             let pins: Vec<PinId> = sinks
                 .iter()
@@ -673,8 +708,10 @@ impl PnrTiming {
                 continue;
             }
             let t: Vec<i64> = pins.iter().map(|&p| arr[net] + self.route[p].max).collect();
-            let fclk = pins.iter().find_map(|&p| fclk_net.get(&g.pins[p].cell)).and_then(|&n| self.period(clocks, n));
-            out.push(IologicSpread { net, pins: pins.len(), min: *t.iter().min().unwrap(), max: *t.iter().max().unwrap(), fclk });
+            let fclk_n = pins.iter().find_map(|&p| fclk_net.get(&g.pins[p].cell)).copied();
+            let fclk = fclk_n.and_then(|n| self.period(clocks, n));
+            let stopped = pins.iter().all(|&p| fclk_net.get(&g.pins[p].cell).is_some_and(|n| self.stopped.contains(n)));
+            out.push(IologicSpread { net, pins: pins.len(), min: *t.iter().min().unwrap(), max: *t.iter().max().unwrap(), fclk, stopped, dhce: false });
         }
         out.sort_by_key(|s| std::cmp::Reverse(s.max - s.min));
         out
@@ -778,7 +815,22 @@ impl PnrTiming {
                 ns(x.max_delay)
             );
         }
-        for sp in &a.iologic {
+        for sp in a.iologic.iter().filter(|sp| sp.dhce) {
+            let _ = writeln!(
+                s,
+                "DHCE の CEN の到着: {}（{} 個）{:.3}〜{:.3} ns、ばらつき {:.3} ns{}",
+                self.net_names[sp.net],
+                sp.pins,
+                ns(sp.min),
+                ns(sp.max),
+                ns(sp.max - sp.min),
+                match sp.fclk {
+                    Some(t) => format!("（止めるクロックの周期 {:.3} ns）", ns(t)),
+                    None => String::new(),
+                }
+            );
+        }
+        for sp in a.iologic.iter().filter(|sp| !sp.dhce) {
             let edge = match (sp.fclk, sp.edge_margin()) {
                 (Some(t), Some(m)) => format!(
                     "、FCLK（{:.3} ns）の周期の倍数まで {:.3} ns{}",
@@ -786,6 +838,7 @@ impl PnrTiming {
                     ns(m),
                     if sp.near_edge() { format!("  近すぎる（{:.3} ns 未満）", ns(RESET_EDGE_GUARD)) } else { String::new() }
                 ),
+                _ if sp.stopped => "、FCLK を DHCE で止めている間に解く形なので、FCLK の周期との関係は問わない".to_string(),
                 _ => String::new(),
             };
             let _ = writeln!(
@@ -813,7 +866,7 @@ mod reset_edge_tests {
     use super::IologicSpread;
 
     fn sp(min: i64, max: i64) -> IologicSpread {
-        IologicSpread { net: 0, pins: 2, min, max, fclk: Some(3367) }
+        IologicSpread { net: 0, pins: 2, min, max, fclk: Some(3367), stopped: false, dhce: false }
     }
 
     #[test]
@@ -831,6 +884,9 @@ mod reset_edge_tests {
         assert_eq!(sp(6600, 6700).edge_margin(), Some(34));
         // FCLK が分からなければ調べない
         assert_eq!(IologicSpread { fclk: None, ..sp(3300, 3400) }.edge_margin(), None);
+        // FCLK を DHCE で止めている間に解くなら調べない
+        assert_eq!(IologicSpread { stopped: true, ..sp(3256, 3413) }.edge_margin(), None);
+        assert!(!IologicSpread { stopped: true, ..sp(3256, 3413) }.near_edge());
     }
 }
 

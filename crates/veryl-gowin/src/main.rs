@@ -1383,7 +1383,7 @@ fn main() -> Result<()> {
                 let mods = routed["modules"].as_object().into_iter().flat_map(|m| m.values());
                 mods.filter_map(|m| m["cells"][cell]["type"].as_str()).any(|t| gowin_route::io_ff(t).is_some())
             };
-            for line in rep.lines().filter(|l| l.starts_with("IO ロジックのリセットの到着")) {
+            for line in rep.lines().filter(|l| l.starts_with("IO ロジックのリセットの到着") || l.starts_with("DHCE の CEN の到着")) {
                 eprintln!("タイミング: {line}");
             }
             for c in &a.clocks {

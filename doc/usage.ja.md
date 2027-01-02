@@ -135,7 +135,7 @@ SystemVerilog として使えます。
 
 | 種類 | プリミティブ |
 |---|---|
-| クロック | `rPLL`、`PLLA`（GW5A。動的な位相の調整は `DYN_DPA_EN` で使え、ほかの動的な設定は未対応）、`OSCA`（GW5A。OSCOUT = 210 MHz / FREQ_DIV で、STA はこの周期を使います）、`CLKDIV`、`CLKDIV2`（GW5AT-60B）、`DCS`（GW1N。論理の DCS 1 個を、クロックが通る象限のスパインごとのハードウェアの DCS にします）、`DHCE`（`CEN` を 0 につないだものは素通しの線にします。`CEN` を信号にしたものは GW5AT-60B だけで、IO ロジックの FCLK と CLKDIV に行くクロックに使えます。論理の DHCE 1 個を、クロックが通る HCLK ごとのハードウェアの DHCE にし、クロックをその HCLK の線に載せます） |
+| クロック | `rPLL`、`PLLA`（GW5A。動的な位相の調整は `DYN_DPA_EN` で使え、ほかの動的な設定は未対応）、`OSCA`（GW5A。OSCOUT = 210 MHz / FREQ_DIV で、STA はこの周期を使います）、`CLKDIV`、`CLKDIV2`（GW5AT-60B）、`DCS`（GW1N。論理の DCS 1 個を、クロックが通る象限のスパインごとのハードウェアの DCS にします）、`DHCE`（`CEN` を 0 につないだものは素通しの線にします。`CEN` を信号にしたものは GW5AT-60B だけで、IO ロジックの FCLK と CLKDIV に行くクロックに使えます。論理の DHCE 1 個を、クロックが通る HCLK ごとのハードウェアの DHCE にし、クロックをその HCLK の線に載せます。`CEN` を信号にした DHCE を通る FCLK の IO ロジックは、FCLK を止めている間にリセットを解く形とみなし、リセットの到着と FCLK の周期の関係は調べません。代わりに、複数の DHCE に届く `CEN` の到着のばらつきを報告します） |
 | IO ロジック | `OSER4`、`OSER8`、`OSER10`、`ODDR`、`IDES4`、`IDES8`、`IDES10`、`IDDR`、`IODELAY`（入力・出力、固定の遅延。GW1N・GW2A・GW5AT-60B。GW5AT-60B は DLYSTEP の動的な遅延も。入力の遅延は IDES・IDDR に入れるときだけ） |
 | 差動 IO | `ELVDS_OBUF`、`TLVDS_OBUF`、`ELVDS_IBUF`、`TLVDS_IBUF`、`ELVDS_IOBUF`、`TLVDS_IOBUF`（`IO`・`IOB` はトップの inout ポートに直接つなぐ） |
 | メモリ | `SDPB`、`pROM`（推論するメモリにはラッパーは要りません。下を参照） |
