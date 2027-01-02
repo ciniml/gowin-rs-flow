@@ -94,6 +94,9 @@ pub struct PlaceOptions {
     pub global: Option<bool>,
     pub global_opts: GlobalOptions,
     /// 大域配置をしたときの焼きなましの初期温度の係数（`t0_scale` の代わり）と、探索範囲の初期値（デバイスの大きさに対する割合）。
+    /// 0.5 では大域配置の結果が崩れる（60K の USB3 で配線長の費用が 35 万 → 165 万に上がってから焼きなまし直し、79 温度）。
+    /// 0.1 で 48 温度になり、配線長も見積もりも良い（USB3 の 8 シードの最良で制約に対する割合 1.199 → 1.058、25K の
+    /// DisplayPort の 16 シードの中央値 161 → 175 MHz）。0.02 はさらに速いが、見積もりは 0.1 より悪い
     pub global_t0: f64,
     pub global_rlim: f64,
     /// 前の配置（`hint`）から始めるときの初期温度と探索範囲（`global_t0`・`global_rlim` と同じ尺度）。
@@ -138,7 +141,7 @@ impl Default for PlaceOptions {
             io_ff: true,
             global: None,
             global_opts: GlobalOptions::default(),
-            global_t0: 0.5,
+            global_t0: 0.1,
             global_rlim: 0.15,
             hint_t0: 0.05,
             hint_rlim: 0.03,
