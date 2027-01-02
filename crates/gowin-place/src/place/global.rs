@@ -266,7 +266,7 @@ fn place_inner(pl: &mut Placer, seed: u64, o: &GlobalOptions) -> bool {
 
     // 置く。失敗したら元に戻す
     let saved = (pl.occ.clone(), pl.lc_loc.clone(), pl.chain_loc.clone(), pl.wide_loc.clone(), pl.dsp_site.clone());
-    if legalize(pl, vars, &ax, &ay, &[], &mut rng) {
+    if legalize(pl, vars, &ax, &ay, &[], &mut rng, false) || legalize(pl, vars, &ax, &ay, &[], &mut rng, true) {
         let sites = assign_sites(pl, &site_vars, &(nl + nc + nw..nv).map(|v| (ax[v], ay[v])).collect::<Vec<_>>());
         apply_sites(pl, &site_vars, &sites);
         true
@@ -524,7 +524,7 @@ pub(super) fn from_hint(pl: &mut Placer, hint: &HashMap<String, (u16, u16, u8)>,
         .collect();
     let mut rng = super::Rng(seed.wrapping_mul(0xD1B54A32D192ED03) | 1);
     let saved = (pl.occ.clone(), pl.lc_loc.clone(), pl.chain_loc.clone(), pl.wide_loc.clone(), pl.dsp_site.clone());
-    let ok = legalize(pl, &st.vars, &px, &py, &first, &mut rng);
+    let ok = legalize(pl, &st.vars, &px, &py, &first, &mut rng, false) || legalize(pl, &st.vars, &px, &py, &first, &mut rng, true);
     if ok {
         let sites = assign_sites(pl, &st.site_vars, &(nv - st.site_vars.len()..nv).map(|v| (px[v], py[v])).collect::<Vec<_>>());
         apply_sites(pl, &st.site_vars, &sites);
@@ -552,7 +552,8 @@ pub(super) fn from_hint(pl: &mut Placer, hint: &HashMap<String, (u16, u16, u8)>,
 }
 
 /// `first` が Some の LC を先に置き、その値（8 未満なら）のタイルの中の場所を先に試す（空なら全部ばらばらの順）。
-fn legalize(pl: &mut Placer, vars: &[Var], ax: &[f64], ay: &[f64], first: &[Option<usize>], rng: &mut super::Rng) -> bool {
+/// `ff_first` なら FF のある LC を先に置く（置けなかったときのやり直し用）。
+fn legalize(pl: &mut Placer, vars: &[Var], ax: &[f64], ay: &[f64], first: &[Option<usize>], rng: &mut super::Rng, ff_first: bool) -> bool {
     let (cols, rows) = (pl.cols, pl.rows);
     for o in pl.occ.iter_mut().flatten().flatten() {
         if matches!(o, Occ::Lc(_) | Occ::Chain(_) | Occ::Wide(_)) {
@@ -575,7 +576,10 @@ fn legalize(pl: &mut Placer, vars: &[Var], ax: &[f64], ay: &[f64], first: &[Opti
                 false
             }
         });
-        let Some((tx, ty)) = at else { return false };
+        let Some((tx, ty)) = at else {
+            log::debug!("大域配置の合法化: チェーン {i} を置けない");
+            return false;
+        };
         pl.set_chain(i, tx, ty, Occ::Chain(i));
         pl.chain_loc[i] = (tx, ty);
     }
@@ -596,7 +600,10 @@ fn legalize(pl: &mut Placer, vars: &[Var], ax: &[f64], ay: &[f64], first: &[Opti
             }
             false
         });
-        let Some(l) = at else { return false };
+        let Some(l) = at else {
+            log::debug!("大域配置の合法化: MUX2_LUT の組 {i} を置けない");
+            return false;
+        };
         for (x, y, z) in pl.wide_slots(i, l) {
             pl.occ[y][x][z] = Occ::Wide(i);
         }
@@ -607,9 +614,11 @@ fn legalize(pl: &mut Placer, vars: &[Var], ax: &[f64], ay: &[f64], first: &[Opti
     for k in (1..lcs.len()).rev() {
         lcs.swap(k, rng.below(k + 1));
     }
-    if !first.is_empty() {
-        lcs.sort_by_key(|&v| first[v].is_none());
-    }
+    // `ff_first` なら FF のある LC を先に: ほとんど埋まる設計（60K の USB3 の DDR3 版で LUT 93%）では、後に回った FF の
+    // ある LC の近くに制御信号の組の合う FF の空きが残らず、大域配置をまるごと捨てていた（焼きなましが初期配置の
+    // 配線長の費用 424 万から始まり、配置に 590 秒）。FF のない LC はどの空きにも入る
+    let no_ff = |v: usize| ff_first && matches!(vars[v], Var::Lc(i) if pl.p.lcs[i].ff.is_none());
+    lcs.sort_by_key(|&v| (first.get(v).is_some_and(|f| f.is_none()), no_ff(v)));
     for v in lcs {
         let Var::Lc(i) = vars[v] else { unreachable!() };
         let mut at = None;
@@ -630,7 +639,10 @@ fn legalize(pl: &mut Placer, vars: &[Var], ax: &[f64], ay: &[f64], first: &[Opti
             }
             false
         });
-        let Some(l) = at else { return false };
+        let Some(l) = at else {
+            log::debug!("大域配置の合法化: LC {i}（FF {}）を置けない", pl.p.lcs[i].ff.is_some());
+            return false;
+        };
         pl.lc_loc[i] = l;
     }
     true
