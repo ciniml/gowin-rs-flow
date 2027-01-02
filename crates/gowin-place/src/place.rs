@@ -15,7 +15,7 @@ use crate::region;
 use crate::timing::{DelayTable, build_graph};
 use gowin_sta::delay::{Delay, DelayModel};
 use gowin_sta::delay::Edge;
-use gowin_sta::graph::{Domain, Rel, TimingGraph};
+use gowin_sta::graph::{Domain, Path, Rel, TimingGraph};
 
 mod global;
 pub use global::GlobalOptions;
@@ -115,6 +115,8 @@ pub struct PlaceOptions {
     /// 前の配置（セルの名前 → タイルとタイルの中の場所。場所が分からなければ u8::MAX）。
     /// あれば大域配置の代わりにそこから始める（複製のあとのやり直しなど）。
     pub hint: Option<std::sync::Arc<HashMap<String, (u16, u16, u8)>>>,
+    /// 最後に、制約に届かない経路の上の LC を経路の前後の相手の中ほどへ動かす時間の上限（秒。0 ならしない。[`straighten`]）。
+    pub straighten: f64,
 }
 
 impl PlaceOptions {
@@ -145,6 +147,7 @@ impl Default for PlaceOptions {
             global_rlim: 0.15,
             hint_t0: 0.05,
             hint_rlim: 0.03,
+            straighten: 30.0,
             gpio_pins: Vec::new(),
             cross: Vec::new(),
             clock_periods: Vec::new(),
@@ -1340,7 +1343,7 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         reg_width: p.regions.iter().map(|r| r.rects.iter().map(|&(x0, x1, _, _)| x1 - x0 + 1).max().unwrap_or(0)).collect(),
     };
     // タイミングの対象の接続（クロック・定数・キャリー・同じ単位の中の LUT → FF を除く）
-    let (graph, ids) = build_graph(pl.d, dm);
+    let (mut graph, ids) = build_graph(pl.d, dm);
     pl.cell_unit = unit_of.iter().map(|u| u.map(|u| (u, 0))).collect();
     for ch in &p.chains {
         for (k, &a) in ch.alus.iter().enumerate() {
@@ -1641,6 +1644,15 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
         }
     }
 
+    let t_st = std::time::Instant::now();
+    let (tried, kept, before, after) = straighten(&mut pl, &mut graph, &ids, opts, &mut Rng(opts.seed.wrapping_mul(0x9E3779B97F4A7C15) | 1));
+    if tried > 0 {
+        log::debug!(
+            "経路の上の LC を {tried} 回動かして {kept} 回残した（制約に対する割合 {before:.4} → {after:.4}、{:.1} 秒）",
+            t_st.elapsed().as_secs_f64()
+        );
+    }
+
     pl.verify()?;
 
     // BEL を書き込む
@@ -1699,6 +1711,154 @@ pub fn place(d: &mut Design, p: &Packed, arch: &Arch, opts: &PlaceOptions, dm: &
 
 /// 1 回の移動を試す。受理したら費用の変化を返す（温度が無限大なら必ず受理）。
 /// LUT（と FF）を `order` の順に、空いている最初の場所へ置く。置ききれなければ false（置いた分は残るが、次に呼ぶと片づける）。
+/// [`straighten`] で見る、余裕の小さい経路の数。
+const STRAIGHTEN_PATHS: usize = 32;
+/// [`straighten`] で 1 つの LC について試す行き先の数と、行き先を探す範囲（タイル）。
+const STRAIGHTEN_SLOTS: usize = 3;
+const STRAIGHTEN_SCAN: i64 = 2;
+
+/// [`straighten`] の評価: クロックの制約で STA をして、制約に対する割合の最大、制約のあるクロックの余裕の負の和（ps）、
+/// 余裕の小さい経路を返す。
+fn eval_paths(pl: &Placer, g: &TimingGraph, opts: &PlaceOptions) -> (f64, i64, Vec<(Path, i64)>) {
+    let mut route = vec![Delay::default(); g.pins.len()];
+    for (c, w) in pl.conns.iter().zip(&pl.wires) {
+        route[c.pin] = Delay { min: w.delay as i64, max: w.delay as i64 };
+    }
+    let d = pl.d;
+    let limit = |net: usize| opts.clock_periods.iter().find(|x| x.0 == d.nets[net].name).map(|x| x.1);
+    let rel = |a: Domain, b: Domain| {
+        let (na, nb) = (&d.nets[a.net].name, &d.nets[b.net].name);
+        opts.cross.iter().find(|x| x.1 == a.edge && x.3 == b.edge && &x.0 == na && &x.2 == nb).map(|x| x.4)
+    };
+    let a = g.analyze(&route, &limit, &rel, &|_, _| None);
+    let score = a.clocks.iter().map(|c| c.min_period as f64 / limit(c.net).unwrap_or(1_000_000).max(1) as f64).fold(0.0, f64::max);
+    let tns = a.clocks.iter().filter(|c| c.period.is_some()).map(|c| c.tns).sum();
+    (score, tns, a.top_paths)
+}
+
+/// 焼きなましは配線長と「重要度 × 遅延」の和を下げるので、FF と LUT を一緒に持つ LC が、入力側の余裕が大きいのに
+/// 出力側の遠い相手から離れたまま残ることがある（60K の USB3 の DDR3 版で、pclk の最長経路の半分が 1 本の 30 タイルの
+/// 配線 4.6 ns だった。その FF の入力側の余裕は 2.3 ns、出力側は −2.0 ns）。制約に届かない経路の上の LC を、経路の
+/// 前後の相手の中ほどへ動かし、STA で、制約に対する割合の最大が下がるか、同じで余裕の負の和が減るものだけ残す。
+/// 試した数・残した数・前後の割合を返す。
+fn straighten(pl: &mut Placer, g: &mut TimingGraph, ids: &[CellId], opts: &PlaceOptions, rng: &mut Rng) -> (usize, usize, f64, f64) {
+    if opts.straighten <= 0.0 || opts.clock_periods.is_empty() {
+        return (0, 0, 0.0, 0.0);
+    }
+    let start = std::time::Instant::now();
+    g.report_paths = STRAIGHTEN_PATHS;
+    let (mut score, mut tns, mut paths) = eval_paths(pl, g, opts);
+    let first = score;
+    let (mut tried, mut kept) = (0usize, 0usize);
+    let mut done = HashSet::new();
+    // シンクのピン → 接続
+    let mut pin_conn = vec![usize::MAX; g.pins.len()];
+    for (c, x) in pl.conns.iter().enumerate() {
+        pin_conn[x.pin] = c;
+    }
+    'outer: loop {
+        // 経路の上の単位の列（続けて同じ単位のピンは 1 つにまとめる）
+        let mut cand = Vec::new();
+        for (path, slack) in &paths {
+            if *slack >= 0 {
+                break;
+            }
+            // 単位と、経路がそこへ入るピンの接続
+            let mut units: Vec<((Unit, usize), usize)> = Vec::new();
+            for &(pin, _) in &path.pins {
+                let Some(u) = pl.cell_unit[ids[g.pins[pin].cell]] else { continue };
+                if units.last().is_none_or(|l| l.0.0 != u.0) {
+                    units.push((u, pin_conn[pin]));
+                }
+            }
+            for k in 0..units.len() {
+                let Unit::Lc(i) = units[k].0.0 else { continue };
+                if done.contains(&i) {
+                    continue;
+                }
+                let prev = (k > 0).then(|| pl.loc(units[k - 1].0));
+                let next = units.get(k + 1).map(|&(u, _)| pl.loc(u));
+                let on_path: Vec<usize> = [Some(units[k].1), units.get(k + 1).map(|u| u.1)].into_iter().flatten().filter(|&c| c != usize::MAX).collect();
+                cand.push((i, prev, next, on_path));
+            }
+        }
+        if cand.is_empty() {
+            break;
+        }
+        let mut progress = false;
+        for (i, prev, next, on_path) in cand {
+            if !done.insert(i) {
+                continue;
+            }
+            let (x, y, _) = pl.lc_loc[i];
+            let mid = |a: (usize, usize), b: (usize, usize)| ((a.0 + b.0) as i64 / 2, (a.1 + b.1) as i64 / 2);
+            let (tx, ty) = match (prev, next) {
+                (Some(a), Some(b)) => mid(a, b),
+                (Some(a), None) | (None, Some(a)) => mid(a, (x, y)),
+                (None, None) => continue,
+            };
+            if (tx - x as i64).abs() + (ty - y as i64).abs() <= 1 {
+                continue;
+            }
+            // 行き先: 中ほどに近い空き、なければ LC と入れ替え
+            let (mut free, mut swap) = (Vec::new(), Vec::new());
+            for r in 0..=STRAIGHTEN_SCAN {
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if dx.abs().max(dy.abs()) != r {
+                            continue;
+                        }
+                        let (nx, ny) = (tx + dx, ty + dy);
+                        if nx < 0 || ny < 0 || nx >= pl.cols as i64 || ny >= pl.rows as i64 || !pl.logic[ny as usize][nx as usize] {
+                            continue;
+                        }
+                        let (nx, ny) = (nx as usize, ny as usize);
+                        for nz in 0..8 {
+                            match pl.occ[ny][nx][nz] {
+                                Occ::Free => free.push((nx, ny, nz)),
+                                Occ::Lc(_) => swap.push((nx, ny, nz)),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            free.truncate(STRAIGHTEN_SLOTS);
+            let slots = if free.is_empty() { swap.into_iter().take(STRAIGHTEN_SLOTS).collect() } else { free };
+            for slot in slots {
+                if start.elapsed().as_secs_f64() > opts.straighten {
+                    break 'outer;
+                }
+                let from = pl.lc_loc[i];
+                let path_delay = |pl: &Placer| on_path.iter().map(|&c| pl.wires[c].delay).sum::<f64>();
+                let before = path_delay(pl);
+                if move_lc(pl, rng, i, slot, f64::INFINITY).is_none() {
+                    continue;
+                }
+                // 経路の上の配線が短くならなければ STA をしない
+                if path_delay(pl) >= before {
+                    move_lc(pl, rng, i, from, f64::INFINITY).expect("経路の上で動かした LC を元へ戻せない");
+                    continue;
+                }
+                tried += 1;
+                let (s2, t2, p2) = eval_paths(pl, g, opts);
+                if s2 < score - 1e-9 || (s2 <= score + 1e-9 && t2 > tns) {
+                    (score, tns, paths) = (s2, t2, p2);
+                    kept += 1;
+                    progress = true;
+                    break;
+                }
+                move_lc(pl, rng, i, from, f64::INFINITY).expect("経路の上で動かした LC を元へ戻せない");
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    g.report_paths = 0;
+    (tried, kept, first, score)
+}
+
 fn place_lcs(pl: &mut Placer, tiles: &[(usize, usize)], order: Vec<usize>) -> bool {
     for o in pl.occ.iter_mut().flatten().flatten() {
         if matches!(o, Occ::Lc(_)) {

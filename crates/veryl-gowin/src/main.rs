@@ -784,6 +784,7 @@ fn pnr(
                 "global_rlim" => opts.global_rlim = v,
                 "hint_t0" => opts.hint_t0 = v,
                 "hint_rlim" => opts.hint_rlim = v,
+                "straighten" => opts.straighten = v,
                 "density" => opts.global_opts.density = v,
                 "global_iters" => opts.global_opts.iters = v as usize,
                 _ => anyhow::bail!("GOWIN_PLACE_OPTS: 知らない設定 {k}"),
